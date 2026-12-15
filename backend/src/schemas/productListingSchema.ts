@@ -8,6 +8,7 @@ export const productListingSchema = z.object({
   title: nonEmptyString,
   brand: z.string().nullable(),
   model: z.string().nullable(),
+  color: nonEmptyString.nullable(),
   priceCents: cents,
   currency: z.string().regex(/^[A-Z]{3}$/),
   shippingCents: cents.nullable(),

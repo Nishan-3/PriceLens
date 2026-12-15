@@ -28,6 +28,7 @@ const listings = fixtures.flatMap((file) => {
   assert.equal(listing.brand, "Sony", file);
   assert.equal(listing.title, "Sony WH-1000XM5", file);
   assert.equal(listing.model, "WH1000XM5/B", file);
+  assert.equal(listing.color, "Black", file);
   assert.equal(listing.condition, "NEW", file);
   return offers;
 });
