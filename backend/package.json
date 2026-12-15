@@ -6,7 +6,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "test": "node --import tsx src/scripts/testJsonLd.ts && node --import tsx src/scripts/testProductFinder.ts && node --import tsx src/scripts/testProductNormalizer.ts",
+    "test": "node --import tsx src/scripts/testJsonLd.ts && node --import tsx src/scripts/testProductFinder.ts && node --import tsx src/scripts/testProductNormalizer.ts && node --import tsx src/scripts/testPriceComparison.ts",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [],
