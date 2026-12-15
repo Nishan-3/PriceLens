@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { extractJsonLd } from "../extractors/jsonLdExtractor.js";
 import { findProducts } from "../extractors/productFinder.js";
 import { normalizeProduct } from "../normalizers/productNormalizer.js";
-import { compareListings } from "../services/priceComparison.js";
+import { compareProductListings } from "../services/productComparisonPipeline.js";
 
 const fixtures = [
   "sony-wh1000xm5.html",
@@ -34,8 +34,24 @@ const listings = fixtures.flatMap((file) => {
 });
 
 assert.equal(listings.length, 5);
-const { rankedListings, excludedListings, cheapestListings, lowestTotalCents } =
-  compareListings(listings);
+const reference = listings[0];
+assert(reference);
+const available = { ...reference, shippingCents: 0, inStock: true };
+const candidates = [
+  ...listings,
+  { ...available, retailer: "Silver offer", color: "Silver", priceCents: 18000 },
+  { ...available, retailer: "Older model", title: "Sony WH-1000XM4", model: "WH1000XM4/B", priceCents: 15000 },
+  { ...available, retailer: "Unspecified color", color: null, priceCents: 17000 },
+];
+const {
+  matchedListings, rejectedListings, uncertainListings,
+  rankedListings, excludedListings, cheapestListings, lowestTotalCents,
+} = compareProductListings(reference, candidates);
+
+assert.equal(candidates.length, 8);
+assert.deepEqual(matchedListings, listings);
+assert.deepEqual(rejectedListings.map(item => item.reasons), [["COLOR_MISMATCH"], ["MODEL_MISMATCH"]]);
+assert.deepEqual(uncertainListings.map(item => item.reasons), [["MISSING_COLOR"]]);
 
 assert.deepEqual(rankedListings.map(({ retailer, totalCents }) => [retailer, totalCents]), [
   ["Driftwave Sound", 29500],
@@ -54,8 +70,19 @@ function money(cents: number | null): string {
   return cents === null ? "Unknown" : usd.format(cents / 100);
 }
 
-console.log(`Sony WH-1000XM5 · Black · New · ${listings.length} normalized listings`);
-console.log("Ranked offers");
+console.log(`Sony WH-1000XM5 · Black · New · ${candidates.length} candidates`);
+console.log(`${matchedListings.length} matched · ${rejectedListings.length} rejected · ${uncertainListings.length} uncertain`);
+console.table([
+  ...matchedListings.map(listing => ({ listing, decision: "MATCH", reasons: [] })),
+  ...rejectedListings.map(item => ({ ...item, decision: "NO_MATCH" })),
+  ...uncertainListings.map(item => ({ ...item, decision: "UNCERTAIN" })),
+].map(({ listing, decision, reasons }) => ({
+  Retailer: listing.retailer,
+  Price: money(listing.priceCents),
+  Decision: decision,
+  Reasons: reasons.join(", "),
+})));
+console.log(`${rankedListings.length} ranked offers`);
 console.table(rankedListings.map((listing, index) => ({
   Rank: index + 1,
   Retailer: listing.retailer,
@@ -63,7 +90,7 @@ console.table(rankedListings.map((listing, index) => ({
   Shipping: money(listing.shippingCents),
   Total: money(listing.totalCents),
 })));
-console.log("Excluded offers");
+console.log(`${excludedListings.length} matched offers excluded by ranking`);
 console.table(excludedListings.map(({ listing, reasons }) => ({
   Retailer: listing.retailer,
   Price: money(listing.priceCents),
