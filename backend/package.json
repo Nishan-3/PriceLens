@@ -10,7 +10,9 @@
     "demo:scrape": "node --import tsx src/scripts/demoLiveScraping.ts",
     "demo": "node --import tsx src/scripts/demoComparison.ts",
     "typecheck": "tsc --noEmit",
-    "test:db": "node --import tsx src/scripts/testDatabaseConnection.ts"
+    "test:db": "node --import tsx src/scripts/testDatabaseConnection.ts",
+    "test:repo:products": "node --import tsx src/scripts/testProductRepository.ts",
+    "test:repo:variants": "node --import tsx src/scripts/testProductVariantRepository.ts"
   },
   "keywords": [],
   "author": "",
