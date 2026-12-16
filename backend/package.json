@@ -6,9 +6,19 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "test": "node --import tsx src/scripts/testJsonLd.ts && node --import tsx src/scripts/testProductFinder.ts && node --import tsx src/scripts/testProductNormalizer.ts && node --import tsx src/scripts/testPriceComparison.ts && npm run demo",
+    "test": "node --import tsx src/scripts/testJsonLd.ts && node --import tsx src/scripts/testProductFinder.ts && node --import tsx src/scripts/testProductNormalizer.ts && node --import tsx src/scripts/testPriceComparison.ts && node --import tsx src/scripts/testProductMatcher.ts && node --import tsx src/scripts/testProductComparisonPipeline.ts && node --import tsx src/scripts/testHttpClient.ts && npm run demo",
+    "demo:scrape": "node --import tsx src/scripts/demoLiveScraping.ts",
     "demo": "node --import tsx src/scripts/demoComparison.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:db": "node --import tsx src/scripts/testDatabaseConnection.ts",
+    "test:repo:products": "node --import tsx src/scripts/testProductRepository.ts",
+    "test:repo:variants": "node --import tsx src/scripts/testProductVariantRepository.ts",
+    "test:repo:retailers": "node --import tsx src/scripts/testRetailerRepository.ts",
+    "test:repo:listings": "node --import tsx src/scripts/testListingRepository.ts",
+    "test:repo:scrape-jobs": "node --import tsx src/scripts/testScrapeJobRepository.ts",
+    "test:repo:price-history": "node --import tsx src/scripts/testPriceHistoryRepository.ts",
+    "demo:db": "node --import tsx src/scripts/demoDatabaseComparison.ts",
+    "test:persistence": "node --import tsx src/scripts/testProductPersistence.ts"
   },
   "keywords": [],
   "author": "",
@@ -18,11 +28,13 @@
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "parse5": "^8.1.1",
+    "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   },

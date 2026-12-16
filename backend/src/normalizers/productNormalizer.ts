@@ -77,6 +77,7 @@ export function normalizeProduct(
 ): ProductListing[] {
   const listings: ProductListing[] = [];
   const brand = product.brand;
+  const color = text(product.color);
   const imageUrl = asArray(product.image).find(
     (image) => productListingSchema.shape.imageUrl.safeParse(image).success && image !== null,
   );
@@ -89,6 +90,7 @@ export function normalizeProduct(
       title: product.name,
       brand: text(isRecord(brand) ? brand.name : brand),
       model: text(product.model),
+      color,
       priceCents: parseCents(offer.price),
       currency: offer.priceCurrency,
       shippingCents: shippingCents(offer.shippingDetails),

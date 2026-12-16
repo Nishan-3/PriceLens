@@ -44,3 +44,70 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      db:
+        image: postgres:18
+        env:
+          # The bootstrap role needs no reusable password or repository secret.
+          POSTGRES_PASSWORD_FILE: /proc/sys/kernel/random/uuid
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Create temporary database and non-superuser owner
+        env:
+          DB_CONTAINER: ${{ job.services.db.id }}
+          DB_PORT: ${{ job.services.db.ports[5432] }}
+        run: |
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          docker exec -i "$DB_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres <<SQL
+          CREATE ROLE pricelens_ci LOGIN PASSWORD '$password';
+          CREATE DATABASE pricelens_test OWNER pricelens_ci;
+          SQL
+          echo "DATABASE_URL=postgresql://pricelens_ci:$password@127.0.0.1:$DB_PORT/pricelens_test" >> "$GITHUB_ENV"
+
+      - name: Apply migration and check schema constraints
+        run: |
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/001_initial_schema.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/database/test_initial_schema.sql
+
+      - name: Verify connection and repositories
+        run: |
+          npm run test:db
+          npm run test:repo:products
+          npm run test:repo:variants
+          npm run test:repo:retailers
+          npm run test:repo:listings
+          npm run test:repo:scrape-jobs
+          npm run test:repo:price-history
+
+      - name: Verify persistence and database comparison
+        run: |
+          npm run test:persistence
+          npm run demo:db

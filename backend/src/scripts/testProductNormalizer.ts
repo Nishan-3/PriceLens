@@ -13,6 +13,7 @@ assert.deepEqual(listings, [{
   title: "Sony WH-1000XM5",
   brand: "Sony",
   model: "WH1000XM5/B",
+  color: "Black",
   priceCents: 29999,
   currency: "USD",
   shippingCents: null,
@@ -39,6 +40,14 @@ const product = {
   offers: offer,
 };
 
+const withoutColor = normalizeProduct({ ...product, name: "Black Headphones" }, extractedAt);
+assert.deepEqual(withoutColor.map(listing => listing.color), [null]);
+
+for (const color of ["", "   ", undefined, null, 123, {}, []]) {
+  const normalized = normalizeProduct({ ...product, color }, extractedAt);
+  assert.deepEqual(normalized.map(listing => listing.color), [null], `Color: ${JSON.stringify(color)}`);
+}
+
 function withOffer(changes: Record<string, unknown>) {
   return normalizeProduct({ ...product, offers: { ...offer, ...changes } }, extractedAt);
 }
@@ -61,6 +70,7 @@ assert.deepEqual(withOffer({
 
 const mixed = normalizeProduct({
   ...product,
+  color: "  Silver  ",
   offers: [
     { ...offer, shippingDetails: { shippingRate: { value: 0, currency: "USD" } },
       availability: "http://schema.org/OutOfStock", itemCondition: "UsedCondition" },
@@ -76,6 +86,7 @@ assert.deepEqual(mixed.map((listing) => [
   ["Audio Shop", 29, 0, false, "USED"],
   ["Second Shop", 2500, 450, null, "REFURBISHED"],
 ]);
+assert.deepEqual(mixed.map(listing => listing.color), ["Silver", "Silver"]);
 assert.equal(mixed[0]?.brand, "Sony");
 assert.equal(mixed[0]?.imageUrl, "https://example.com/image.jpg");
 assert.equal(withOffer({ itemCondition: "DamagedCondition" })[0]?.condition, "UNKNOWN");
