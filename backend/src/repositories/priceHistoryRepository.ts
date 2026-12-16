@@ -6,7 +6,8 @@ const id = z.string().regex(/^[1-9]\d{0,18}$/).pipe(
   z.string().refine(value => BigInt(value) <= 9223372036854775807n),
 );
 const cents = z.int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-const currency = z.string().regex(/^[A-Z]{3}$/);
+const isoCurrency = z.string().regex(/^[A-Z]{3}$/);
+const observationCurrency = z.string().regex(/^([A-Z]{3}|UNKNOWN)$/);
 const timestamp = z.union([z.date(), z.iso.datetime({ offset: true })]);
 const observation = z.object({
   retailerId: id,
@@ -14,7 +15,7 @@ const observation = z.object({
   scrapeJobId: id,
   priceCents: cents,
   shippingCents: cents.nullable(),
-  currency,
+  currency: observationCurrency,
   inStock: z.boolean().nullable(),
   observedAt: timestamp,
 });
@@ -149,7 +150,7 @@ export async function findLowestHistoricalPrice(
   const result = await one(client, `SELECT ${columns} FROM price_history h
     WHERE h.listing_id = $1 AND h.currency = $2 AND h.in_stock IS TRUE AND h.shipping_cents IS NOT NULL
     ORDER BY h.price_cents + h.shipping_cents, ${newest} LIMIT 1`,
-    [validate(id, listingId), validate(currency, currencyCode)]);
+    [validate(id, listingId), validate(isoCurrency, currencyCode)]);
   if (!result || result.shippingCents === null) return null;
   return { ...result, totalCents: BigInt(result.priceCents) + BigInt(result.shippingCents) };
 }

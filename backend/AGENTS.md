@@ -36,3 +36,20 @@ After every implementation task, overwrite `CODEX_REPORT.md` in the backend proj
 18. Suggested next steps
 
 Use beginner-friendly explanations. Separate verified results from assumptions and label tests that were not run. Never claim a test passed without executing it. Omit secrets, credentials, environment values, and .env contents. Exclude node_modules, dist, and generated artifacts. Exclude the report itself from the source code and Git diff sections. Keep the work within the requested scope.
+
+## ENGINEERING METRICS MAINTENANCE
+
+After each meaningful completed feature, bug fix, performance optimization, migration, API, benchmark, ingestion milestone or architectural change:
+
+1. Check which engineering metrics changed.
+2. Collect relevant verified evidence with `npm run metrics` or a targeted test.
+3. Append a concise dated milestone in docs/ENGINEERING_METRICS.md. Use `npm run metrics:snapshot` for new measurements.
+4. Update applicable evidence-linked resume achievements and interview stories.
+5. Include raw before and after measurements for comparable workloads when available.
+6. Preserve previous milestones and snapshots. Avoid duplicates.
+7. Record the commit hash or explicitly mark uncommitted work.
+8. Never fabricate measurements or treat reported numbers as verified.
+9. Never overwrite historical results. Append corrections and run `npm run metrics:validate`.
+10. Keep updates concise, sanitized and separate from CODEX_REPORT.md. Keep .metrics/ private.
+
+Do not trigger expensive benchmarks or live ingestion for routine edits.

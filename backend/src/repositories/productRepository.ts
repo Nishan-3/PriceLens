@@ -1,6 +1,6 @@
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 import { pool } from "../config/database.js";
-import { normalizeProductIdentity } from "../services/productMatcher.js";
+import { normalizeProductIdentity, normalizeText } from "../services/productMatcher.js";
 
 const MAX_PG_BIGINT = 9223372036854775807n;
 const POSITIVE_BIGINT_PATTERN = /^[1-9]\d{0,18}$/;
@@ -28,6 +28,13 @@ export interface CreateProductInput {
 export interface ProductIdentityInput {
   brand: string;
   model: string;
+}
+
+export interface ProductSearch {
+  search?: string | undefined;
+  brand?: string | undefined;
+  page: number;
+  limit: number;
 }
 
 export interface Product {
@@ -204,6 +211,39 @@ export async function findProductById(
   );
   const row = rows[0];
   return row ? mapProductRow(row) : null;
+}
+
+export async function searchProducts(
+  { search, brand, page, limit }: ProductSearch,
+  client: DatabaseExecutor = pool,
+) {
+  const offset = (page - 1) * limit;
+  if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) ||
+      limit < 1 || limit > 100 || !Number.isSafeInteger(offset)) {
+    throw new ProductValidationError("Invalid pagination");
+  }
+
+  // One snapshot for both the count and page, including pages past the end.
+  // strpos treats SQL wildcard characters as literal search text.
+  const db: QueryExecutor = client;
+  const { rows } = await db.query<ProductRow & { total: string }>(
+    `WITH filtered AS NOT MATERIALIZED (
+       SELECT ${PRODUCT_COLUMNS} FROM products
+       WHERE ($1::text IS NULL OR strpos(lower(name), lower($1)) > 0
+              OR strpos(lower(brand), lower($1)) > 0 OR strpos(lower(model), lower($1)) > 0)
+         AND ($2::text IS NULL OR normalized_brand = $2)
+     ), paged AS (
+       SELECT * FROM filtered ORDER BY id LIMIT $3 OFFSET $4
+     )
+     SELECT paged.*, totals.total
+     FROM (SELECT count(*)::text AS total FROM filtered) totals
+     LEFT JOIN paged ON true ORDER BY paged.id`,
+    [search ?? null, brand === undefined ? null : normalizeText(brand), limit, offset],
+  );
+  const total = Number(rows[0]?.total);
+  if (!Number.isSafeInteger(total)) throw new Error("Invalid product count");
+  const products = rows.filter(row => row.id !== null).map(mapProductRow);
+  return { products, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
 }
 
 /**

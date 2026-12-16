@@ -7,6 +7,12 @@ dist/
 .DS_Store
 coverage/
 /CODEX_REPORT.md
+backups/
+data/retailer_registry.json
+data/rollout_state.json
+data/persistent_rollout_state.json
+*.dump
+*.sql.bak
 .npmrc
 .aws/
 *.pem
@@ -14,3 +20,7 @@ coverage/
 *.p12
 *.pfx
 credentials.json
+
+# Local aggregate snapshots, telemetry and atomic writer state
+/.metrics/
+/docs/ENGINEERING_METRICS.md.????????-????-????-????-????????????
