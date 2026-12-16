@@ -135,6 +135,19 @@ function sameIdentity(left: Identity, right: Identity): boolean {
 }
 
 export async function upsertListing(input: CreateListingInput, client: DatabaseExecutor = pool): Promise<Listing> {
+  return (await upsertWithOutcome(input, client)).listing;
+}
+
+// Ingestion needs the database's timestamp decision. JS Date truncates microseconds.
+export async function upsertListingForObservation(input: CreateListingInput, client: QueryExecutor) {
+  const result = await upsertWithOutcome(input, client);
+  if (!result.identityMatches) {
+    throw new ListingValidationError("Observation identity conflicts with the retained listing");
+  }
+  return result;
+}
+
+async function upsertWithOutcome(input: CreateListingInput, client: QueryExecutor) {
   const data = prepare(input);
   const db: QueryExecutor = client;
   const params = values(data);
@@ -147,7 +160,7 @@ export async function upsertListing(input: CreateListingInput, client: DatabaseE
     const previous = rows[0];
     if (previous?.stale) {
       const { stale, ...current } = previous;
-      return current;
+      return { listing: current, applied: false, identityMatches: sameIdentity(current, data) };
     }
 
     // Compare the raw identity again under the conflict lock. A changed snapshot
@@ -167,7 +180,7 @@ export async function upsertListing(input: CreateListingInput, client: DatabaseE
       ...params, previous ? sameIdentity(previous, data) : false, previous?.id ?? null,
       previous?.brand ?? null, previous?.model ?? null, previous?.color ?? null, previous?.condition ?? null,
     ]);
-    if (result) return result;
+    if (result) return { listing: result, applied: true, identityMatches: true };
   }
   throw new Error("Listing changed repeatedly during upsert");
 }

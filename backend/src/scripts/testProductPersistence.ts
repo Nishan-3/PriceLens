@@ -69,7 +69,7 @@ async function testPersistence() {
   const price = await persistClaimedOffer(claim, changed, catalog, referenceId);
   const current = await findListingById(price.listingId);
   assert.ok(current);
-  const stale = { ...aspen, color: "Silver", title: "Outdated", priceCents: 1, extractedAt: day(4).toISOString() };
+  const stale = { ...aspen, title: "Outdated", priceCents: 1, extractedAt: day(4).toISOString() };
   await persistClaimedOffer(await claimFixture(stale, day(4)), stale, catalog, referenceId);
   assert.deepEqual(await findListingById(price.listingId), current);
   const updated = await compare();
@@ -77,6 +77,39 @@ async function testPersistence() {
   assert.equal(updated.lowestTotalCents, 22000);
   assert.equal((await findPriceHistoryByListingId(price.listingId)).length, 4);
   console.log("PASS latest price changes winner and stale observation cannot replace newer data");
+
+  // An older or tied observation must never attach another identity's price.
+  const conflict = { ...changed, color: "Silver", priceCents: 1 };
+  for (const dayNumber of [4, 5]) {
+    const conflictingJob = await claimFixture(conflict, day(10 + dayNumber));
+    await assert.rejects(persistClaimedOffer(conflictingJob, {
+      ...conflict, extractedAt: day(dayNumber).toISOString(),
+    }, catalog, referenceId), /Observation identity conflicts/);
+    assert.deepEqual(await findPriceObservationsByJobId(conflictingJob.id), []);
+    assert.equal((await findScrapeJobById(conflictingJob.id))?.status, "RUNNING");
+  }
+  assert.equal((await compare()).lowestTotalCents, 22000, "Silver price must not rank as Black");
+  assert.deepEqual(await findListingById(price.listingId), current);
+  assert.equal((await findPriceHistoryByListingId(price.listingId)).length, 4);
+  console.log("PASS conflicting older and equal-time identities leave history and ranking unchanged");
+
+  const equivalent = {
+    ...changed, brand: "SONY", model: "wh‑1000 xm5/B", color: " BLACK ", priceCents: 21000,
+  };
+  const equivalentJob = await claimFixture(equivalent, day(11));
+  await assert.rejects(persistClaimedOffer(equivalentJob, {
+    ...equivalent, retailer: "Cedar Loop",
+  }, catalog, referenceId), ScrapeJobStateError);
+  await assert.rejects(persistClaimedOffer({
+    ...equivalentJob, workerId: "other-worker",
+  }, equivalent, catalog, referenceId), ScrapeJobStateError);
+  assert.deepEqual(await findPriceObservationsByJobId(equivalentJob.id), []);
+  const retries = await Promise.all([1, 2].map(() =>
+    persistClaimedOffer(equivalentJob, equivalent, catalog, referenceId)));
+  assert.deepEqual(retries[0], retries[1]);
+  assert.equal((await findPriceObservationsByJobId(equivalentJob.id)).length, 1);
+  assert.equal((await compare()).lowestTotalCents, 21000);
+  console.log("PASS retailer and worker validation, concurrent retry and equivalent identity tie");
 
   const unknown = { ...aspen, inStock: null, shippingCents: null, extractedAt: day(6).toISOString() };
   await persistClaimedOffer(await claimFixture(unknown, day(5)), unknown, catalog, referenceId);
@@ -106,6 +139,24 @@ async function testPersistence() {
   assert.deepEqual(await findListingById(price.listingId), before);
   assert.deepEqual(await findPriceObservationsByJobId(expired.id), []);
   assert.equal((await findScrapeJobById(expired.id))?.status, "RUNNING");
+  // Different jobs race on one previously unseen offer. Either identity may win.
+  const racing = [changed, conflict].map(offer => ({
+    ...offer, url: "https://example.invalid/race", extractedAt: day(9).toISOString(),
+  }));
+  const jobs: typeof claim[] = [];
+  for (const offer of racing) jobs.push(await claimFixture(offer, day(20 + jobs.length)));
+  const results = await Promise.allSettled(racing.map((offer, i) =>
+    persistClaimedOffer(jobs[i]!, offer, catalog, referenceId)));
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+  const rejected = results.find(result => result.status === "rejected");
+  assert.match(rejected?.reason.message, /Observation identity conflicts/);
+  const winner = await findListingByOfferKey(claim.retailerId, racing[0]!.url);
+  assert.ok(winner);
+  const prices = await findPriceHistoryByListingId(winner.id);
+  assert.equal(prices.length, 1);
+  assert.equal(prices[0]?.priceCents, winner.color === "Black" ? 22000 : 1);
+  assert.notEqual((await compare()).lowestTotalCents, 1);
+  console.log("PASS concurrent conflicting identities commit only the winning listing and price");
   assert.deepEqual(await findRetailerById(control.id), control);
   assert.equal(pool.idleCount, pool.totalCount);
   console.log("PASS expired lease rolls back listing and price, unrelated data preserved, clients returned");

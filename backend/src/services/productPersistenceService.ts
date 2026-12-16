@@ -4,7 +4,7 @@ import { getOrCreateProduct } from "../repositories/productRepository.js";
 import { getOrCreateProductVariant } from "../repositories/productVariantRepository.js";
 import { getOrCreateRetailer } from "../repositories/retailerRepository.js";
 import {
-  findListingsByVariantId, updateListingMatchStatus, upsertListing,
+  findListingsByVariantId, updateListingMatchStatus, upsertListingForObservation,
 } from "../repositories/listingRepository.js";
 import {
   completeScrapeJob, findScrapeJobById, ScrapeJobStateError, type ScrapeJob,
@@ -47,9 +47,12 @@ export async function resolveCatalog(reference: ProductListing) {
   });
 }
 
+function retailerSlug(name: string) {
+  return name.trim().toLowerCase().replace(/\s+/g, "-");
+}
+
 export async function resolveRetailer(name: string) {
-  const slug = name.trim().toLowerCase().replace(/\s+/g, "-");
-  return getOrCreateRetailer({ name, slug });
+  return getOrCreateRetailer({ name, slug: retailerSlug(name) });
 }
 
 export async function persistClaimedOffer(
@@ -64,7 +67,12 @@ export async function persistClaimedOffer(
 
   return transaction(async client => {
     // Serialize retries before inspecting job state. Completion checks the live lease again.
-    await client.query("SELECT id FROM scrape_jobs WHERE id = $1 FOR UPDATE", [id]);
+    const locked = await client.query(
+      `SELECT j.id FROM scrape_jobs j JOIN retailers r ON r.id = j.retailer_id
+       WHERE j.id = $1 AND r.slug = $2 FOR UPDATE OF j`,
+      [id, retailerSlug(offer.retailer)],
+    );
+    if (!locked.rowCount) throw new ScrapeJobStateError("Offer retailer does not match the job");
     const job = await findScrapeJobById(id, client);
     if (!job || job.retailerId !== claim.retailerId || job.targetUrl !== offer.url ||
         job.attemptCount !== attemptCount) {
@@ -83,14 +91,13 @@ export async function persistClaimedOffer(
     const { decision } = matchProducts({
       ...offer, brand: product.brand, model: product.model, color: variant.color, condition,
     }, offer);
-    const listing = await upsertListing({
+    const { listing, applied } = await upsertListingForObservation({
       retailerId: job.retailerId, offerKey: offer.url, title: offer.title,
       brand: offer.brand, model: offer.model, color: offer.color, condition: offer.condition,
       url: offer.url, imageUrl: offer.imageUrl, lastSeenAt: offer.extractedAt,
     }, client);
 
-    // A stale UPSERT returns the newer row. Never apply the older identity to it.
-    if (listing.lastSeenAt.getTime() === Date.parse(offer.extractedAt) && listing.matchStatus === "PENDING") {
+    if (applied && listing.matchStatus === "PENDING") {
       await updateListingMatchStatus(listing.id, {
         matchStatus: decision,
         variantId: decision === "MATCH" ? variant.id : null,
