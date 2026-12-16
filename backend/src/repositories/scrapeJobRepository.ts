@@ -18,7 +18,7 @@ const schedule = z.object({
   nextAttemptAt: timestamp.optional(),
   maxAttempts: positiveInt.default(3),
 });
-const claim = z.object({ workerId: worker, leaseSeconds });
+const claim = z.object({ workerId: worker, leaseSeconds, retailerId: id.optional(), jobId: id.optional() });
 const ownership = z.object({ id, workerId: worker, attemptCount: positiveInt });
 
 export type CreateScrapeJobInput = z.input<typeof schedule>;
@@ -111,6 +111,8 @@ export async function claimNextScrapeJob(
       SELECT q.id FROM scrape_jobs q JOIN retailers r ON r.id = q.retailer_id
       WHERE q.status = 'PENDING' AND r.is_active AND q.attempt_count < q.max_attempts
         AND q.scheduled_at <= statement_timestamp() AND q.next_attempt_at <= statement_timestamp()
+        AND ($3::bigint IS NULL OR q.retailer_id = $3::bigint)
+        AND ($4::bigint IS NULL OR q.id = $4::bigint)
       ORDER BY q.next_attempt_at, q.id
       LIMIT 1 FOR UPDATE OF q SKIP LOCKED
     ), ${lockedTime}
@@ -118,7 +120,7 @@ export async function claimNextScrapeJob(
       attempt_count = j.attempt_count + 1, started_at = stamp.ts, finished_at = NULL,
       lease_expires_at = stamp.ts + $2::int * interval '1 second',
       error_message = NULL, updated_at = stamp.ts
-    FROM stamp WHERE j.id = stamp.id RETURNING ${columns}`, [data.workerId, data.leaseSeconds]);
+    FROM stamp WHERE j.id = stamp.id RETURNING ${columns}`, [data.workerId, data.leaseSeconds, data.retailerId ?? null, data.jobId ?? null]);
   return job ?? null;
 }
 

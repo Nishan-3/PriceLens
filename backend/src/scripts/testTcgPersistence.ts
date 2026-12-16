@@ -1,0 +1,560 @@
+import "dotenv/config";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { importRetailerDirectoryToDb, loadRetailerDirectory } from "../ingestion/retailerDirectory.js";
+import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
+import { runRetailerCatalogIngestion } from "../ingestion/tcgCatalogRunner.js";
+import { PoliteHttpClient } from "../ingestion/tcgHttpClient.js";
+import { normalizeShopifyProduct, type ShopifyProductInput } from "../normalizers/tcgNormalizer.js";
+import { findLatestPricesByListingIds, findPriceHistoryByListingId } from "../repositories/priceHistoryRepository.js";
+import { findListingsByRetailerId } from "../repositories/listingRepository.js";
+import { claimNextScrapeJob, createScrapeJob } from "../repositories/scrapeJobRepository.js";
+import {
+  finalizeScrapeJob,
+  initOrValidateCatalogCheckpoint,
+  loadAllCatalogCheckpoints,
+  persistTcgOfferInTransaction,
+  persistTcgOfferBatchInTransaction,
+} from "../services/tcgPersistenceService.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const backendRoot = path.resolve(__dirname, "../..");
+const batch1Path = path.join(backendRoot, "docs", "retailer_source.md");
+
+function findPsql(): string {
+  for (const candidate of [
+    "/Applications/Postgres.app/Contents/Versions/18/bin/psql",
+    "psql",
+  ]) {
+    const check = spawnSync(candidate, ["--version"], { encoding: "utf8" });
+    if (check.status === 0) return candidate;
+  }
+  throw new Error("psql binary not found");
+}
+
+function applySqlFile(psql: string, base: URL, dbName: string, relPath: string): void {
+  const res = spawnSync(psql, ["-X", "-v", "ON_ERROR_STOP=1", "-f", path.join(backendRoot, relPath)], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PGHOST: base.hostname || "localhost",
+      PGPORT: base.port || "5432",
+      PGUSER: decodeURIComponent(base.username),
+      PGPASSWORD: decodeURIComponent(base.password),
+      PGDATABASE: dbName,
+    },
+  });
+  if (res.status !== 0) {
+    throw new Error(`Failed executing ${relPath}: ${res.stderr}`);
+  }
+}
+
+const baseUrl = new URL(process.env.DATABASE_URL!);
+const dbName = `pricelens_tcg_test_${Date.now()}`;
+const adminUrl = new URL(baseUrl);
+adminUrl.pathname = "/postgres";
+const admin = new pg.Client({ connectionString: adminUrl.href });
+await admin.connect();
+await admin.query(`CREATE DATABASE ${dbName}`);
+
+const testUrl = new URL(baseUrl);
+testUrl.pathname = `/${dbName}`;
+const pool = new pg.Pool({ connectionString: testUrl.href });
+const tempDir = mkdtempSync(path.join(tmpdir(), "pricelens-db-batch-"));
+
+try {
+  const psql = findPsql();
+  applySqlFile(psql, baseUrl, dbName, "migrations/001_initial_schema.sql");
+  applySqlFile(psql, baseUrl, dbName, "migrations/002_pokemon_cards.sql");
+
+  // Seed legacy electronics + 002 Pokémon rows before applying 003 to prove preservation.
+  await pool.query(`
+    WITH ep AS (
+      INSERT INTO products (name, brand, model, normalized_brand, normalized_model)
+      VALUES ('Sony WH-1000XM5', 'Sony', 'WH1000XM5/B', 'sony', 'wh1000xm5/b') RETURNING id
+    ), ev AS (
+      INSERT INTO product_variants (product_id, color, normalized_color)
+      SELECT id, 'Black', 'black' FROM ep RETURNING id
+    ), pp AS (
+      INSERT INTO products (product_type, name) VALUES ('POKEMON_CARD', 'Pikachu') RETURNING id
+    ), pcp AS (
+      INSERT INTO pokemon_card_prints (
+        product_id, card_name, normalized_card_name, set_code, normalized_set_code,
+        set_name, collector_number, normalized_collector_number
+      ) SELECT id, 'Pikachu', 'pikachu', 'BASE', 'base', 'Base Set', '58/102', '58/102' FROM pp RETURNING product_id
+    ), pv AS (
+      INSERT INTO product_variants (product_id, product_type) SELECT product_id, 'POKEMON_CARD' FROM pcp RETURNING id, product_id
+    ), pcv AS (
+      INSERT INTO pokemon_card_variants (variant_id, product_id, language, normalized_language, finish, normalized_finish)
+      SELECT id, product_id, 'English', 'en', 'Normal', 'normal' FROM pv RETURNING variant_id
+    ), r AS (
+      INSERT INTO retailers (name, slug, base_url) VALUES ('Legacy Dual Store', 'legacy-dual-store', 'https://legacy.invalid') RETURNING id
+    )
+    INSERT INTO listings (
+      retailer_id, variant_id, listing_domain, offer_key, title,
+      brand, model, color, condition,
+      card_name, set_name, collector_number, language, finish, is_graded, card_condition,
+      url, match_status, first_seen_at, last_seen_at
+    )
+    SELECT r.id, ev.id, 'ELECTRONICS', 'legacy-sony', 'Sony WH-1000XM5',
+           'Sony', 'WH1000XM5/B', 'Black', 'NEW',
+           NULL, NULL, NULL, NULL, NULL, FALSE, NULL,
+           'https://legacy.invalid/sony', 'MATCH', NOW(), NOW()
+    FROM r, ev
+    UNION ALL
+    SELECT r.id, pcv.variant_id, 'POKEMON_CARD', 'legacy-pikachu', 'Pikachu 58/102',
+           NULL, NULL, NULL, 'UNKNOWN',
+           'Pikachu', 'Base Set', '58/102', 'English', 'Normal', FALSE, 'NM',
+           'https://legacy.invalid/pikachu', 'MATCH', NOW(), NOW()
+    FROM r, pcv;
+  `);
+
+  applySqlFile(psql, baseUrl, dbName, "migrations/003_multi_tcg_catalog.sql");
+  applySqlFile(psql, baseUrl, dbName, "migrations/004_ingestion_optimization.sql");
+  applySqlFile(psql, baseUrl, dbName, "migrations/005_universal_catalog.sql");
+  applySqlFile(psql, baseUrl, dbName, "migrations/006_discovery_status_generic.sql");
+  applySqlFile(psql, baseUrl, dbName, "tests/database/test_pokemon_schema.sql");
+  applySqlFile(psql, baseUrl, dbName, "tests/database/test_multi_tcg_schema.sql");
+  applySqlFile(psql, baseUrl, dbName, "tests/database/test_ingestion_optimization.sql");
+  applySqlFile(psql, baseUrl, dbName, "tests/database/test_universal_catalog.sql");
+
+  const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
+    `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
+  );
+  assert.deepEqual(preservedRows, [
+    { listing_domain: "ELECTRONICS", game: null, product_category: null },
+    { listing_domain: "POKEMON_CARD", game: "POKEMON", product_category: "SINGLE" },
+  ]);
+  console.log("PASS 003 migration preserves existing ELECTRONICS and POKEMON_CARD rows + SQL test suites pass");
+
+  // 1. Import all stores from retailer_source.md, then re-import with an added batch file without duplicates.
+  const expectedUnique = loadRetailerDirectory([batch1Path]).deduplicatedCount;
+  const firstImport = await importRetailerDirectoryToDb([batch1Path], pool);
+  assert.equal(firstImport.persistedCount, expectedUnique);
+
+  const batch2Path = path.join(tempDir, "retailer_batch_2.md");
+  writeFileSync(
+    batch2Path,
+    `| # | Store Name | Homepage URL | Catalog URL | Exact Product-Page URL | Feed / API URL |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 998 | **Smoke and Mirrors Hobby** | https://www.smokeandmirrorshobby.com/ | UNKNOWN | UNKNOWN | UNKNOWN |
+| 999 | **Batch 2 Card Vault** | https://batch2vault.invalid/ | UNKNOWN | UNKNOWN | UNKNOWN |
+`,
+  );
+  const secondImport = await importRetailerDirectoryToDb([batch1Path, batch2Path], pool);
+  assert.equal(secondImport.persistedCount, expectedUnique + 1);
+  const { rows: retailerCountRows } = await pool.query<{ total: string }>("SELECT count(*)::text AS total FROM retailers");
+  assert.equal(retailerCountRows[0]?.total, String(expectedUnique + 2)); // +1 legacy store +1 new store
+  console.log(`PASS ${expectedUnique} retailers imported and future batch file adds 1 new store without duplicates`);
+
+  const smokeRetailer = firstImport.retailers.find(r => r.slug === "smoke-and-mirrors-hobby");
+  assert.ok(smokeRetailer);
+
+  // 2. Persist two variants (NM and LP) from one product page URL, then re-ingest NM at a new price.
+  const charizard: ShopifyProductInput = {
+    id: 8609161216199,
+    title: "Charizard ex (223/197) (OBF)",
+    handle: "charizard-ex-223-197-obf",
+    vendor: "Pokemon",
+    product_type: "Pokemon Single",
+    variants: [
+      { id: 46150616023239, title: "Near Mint - Holofoil", option1: "Near Mint - Holofoil", price: "91.40", sku: "7337363-EN", available: true },
+      { id: 46150616056007, title: "Lightly Played - Holofoil", option1: "Lightly Played - Holofoil", price: "73.10", sku: "7337364-EN", available: true },
+    ],
+    body_html: `<table class="singles-description-table"><tbody>
+      <tr><td>Set:</td><td>SV03: Obsidian Flames</td></tr>
+      <tr><td>Number:</td><td>223/197</td></tr>
+    </tbody></table><div class="catalogMetaData" data-cardtype="pokemon"></div>`,
+  };
+
+  const t1 = "2026-12-16T11:00:00Z";
+  const t2 = "2026-12-16T12:00:00Z";
+  const offersT1 = normalizeShopifyProduct(charizard, {
+    retailerSlug: smokeRetailer.slug,
+    retailerName: smokeRetailer.name,
+    baseUrl: smokeRetailer.baseUrl!,
+    currency: "USD",
+    extractedAt: t1,
+  });
+
+  const job1 = await createScrapeJob(
+    { retailerId: smokeRetailer.id, targetUrl: offersT1[0]!.productUrl, scheduledAt: new Date(t1) },
+    pool,
+  );
+  const claim1 = await claimNextScrapeJob({ workerId: "tcg-test-worker" }, pool);
+  assert.equal(claim1?.id, job1.id);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const r1 = await persistTcgOfferInTransaction(claim1, offersT1[0]!, client);
+    const r2 = await persistTcgOfferInTransaction(claim1, offersT1[1]!, client);
+    await finalizeScrapeJob(claim1, client);
+    await client.query("COMMIT");
+    assert.equal(r1.status, "SAVED");
+    assert.equal(r2.status, "SAVED");
+    assert.notEqual(r1.listingId, r2.listingId);
+    assert.equal(r1.productId, r2.productId);
+    assert.equal(r1.variantId, r2.variantId);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  // Repeated ingestion of NM at $89.50 updates listing without duplicating it.
+  const updatedCharizard: ShopifyProductInput = {
+    ...charizard,
+    variants: [{ ...charizard.variants![0]!, price: "89.50" }],
+  };
+  const [nmOfferT2] = normalizeShopifyProduct(updatedCharizard, {
+    retailerSlug: smokeRetailer.slug,
+    retailerName: smokeRetailer.name,
+    baseUrl: smokeRetailer.baseUrl!,
+    currency: "USD",
+    extractedAt: t2,
+  });
+  assert.ok(nmOfferT2);
+
+  await createScrapeJob(
+    { retailerId: smokeRetailer.id, targetUrl: nmOfferT2.productUrl, scheduledAt: new Date(t2) },
+    pool,
+  );
+  const claim2 = await claimNextScrapeJob({ workerId: "tcg-test-worker" }, pool);
+  assert.ok(claim2);
+
+  const client2 = await pool.connect();
+  try {
+    await client2.query("BEGIN");
+    const r3 = await persistTcgOfferInTransaction(claim2, nmOfferT2, client2);
+    await finalizeScrapeJob(claim2, client2);
+    await client2.query("COMMIT");
+    assert.equal(r3.status, "SAVED");
+  } catch (error) {
+    await client2.query("ROLLBACK");
+    throw error;
+  } finally {
+    client2.release();
+  }
+
+  const listings = await findListingsByRetailerId(smokeRetailer.id, pool);
+  assert.equal(listings.length, 2);
+  const nmListing = listings.find(l => l.offerKey === offersT1[0]!.offerKey);
+  const lpListing = listings.find(l => l.offerKey === offersT1[1]!.offerKey);
+  assert.ok(nmListing && lpListing);
+  const nmHistory = await findPriceHistoryByListingId(nmListing.id, pool);
+  assert.equal(nmHistory.length, 2);
+  assert.equal(nmHistory[0]?.priceCents, 8950);
+  assert.equal(nmHistory[1]?.priceCents, 9140);
+  const latestAll = await findLatestPricesByListingIds([nmListing.id, lpListing.id], pool);
+  assert.equal(latestAll.length, 2);
+  console.log("PASS multi-variant separation, idempotent listing updates, and price history updates");
+
+  // 3. Multi-TCG persistence: Lorcana SAVED, unknown currency PENDING, accessory EXCLUDED.
+  const [lorcanaOffer] = normalizeShopifyProduct(
+    {
+      id: 777,
+      title: "Buzz Lightyear - On the Way (56) [Promo Cards]",
+      handle: "buzz-lightyear",
+      product_type: "Lorcana Single",
+      variants: [{ id: 7771, title: "Near Mint Holofoil", price: "58.65", sku: "PROMO-56-EN-HF-1", available: true }],
+      body_html: `<div class="catalogMetaData" data-cardtype="lor"></div>`,
+    },
+    {
+      retailerSlug: "zulus-board-games",
+      retailerName: "Zulu's Board Games",
+      baseUrl: "https://zulusgames.com/",
+      currency: "USD",
+      extractedAt: t2,
+    },
+  );
+  const [unknownCurrencyOffer] = normalizeShopifyProduct(
+    {
+      id: 778,
+      title: "Charizard ex (223/197) (OBF)",
+      handle: "charizard-unknown-curr",
+      product_type: "Pokemon Single",
+      variants: [{ id: 7781, title: "Near Mint - Holofoil", price: "90.00", sku: "7337363-EN", available: true }],
+      body_html: charizard.body_html ?? null,
+    },
+    {
+      retailerSlug: "zulus-board-games",
+      retailerName: "Zulu's Board Games",
+      baseUrl: "https://zulusgames.com/",
+      currency: null,
+      extractedAt: t2,
+    },
+  );
+  const [accessoryOffer] = normalizeShopifyProduct(
+    {
+      id: 779,
+      title: "Katana Sleeves 100ct",
+      handle: "katana-sleeves",
+      variants: [{ id: 7791, title: "Black", price: "11.99", available: true }],
+    },
+    {
+      retailerSlug: "zulus-board-games",
+      retailerName: "Zulu's Board Games",
+      baseUrl: "https://zulusgames.com/",
+      currency: "USD",
+      extractedAt: t2,
+    },
+  );
+  assert.ok(lorcanaOffer && unknownCurrencyOffer && accessoryOffer);
+
+  const zulu = firstImport.retailers.find(r => r.slug === "zulus-board-games")!;
+  const zJob = await createScrapeJob(
+    { retailerId: zulu.id, targetUrl: "https://zulusgames.com/products.json", scheduledAt: new Date(t2) },
+    pool,
+  );
+  const zClaim = await claimNextScrapeJob({ workerId: "tcg-test-worker" }, pool);
+  assert.equal(zClaim?.id, zJob.id);
+
+  const lorRes = await persistTcgOfferInTransaction(zClaim, lorcanaOffer, pool);
+  const unkCurrRes = await persistTcgOfferInTransaction(zClaim, unknownCurrencyOffer, pool);
+  const accRes = await persistTcgOfferInTransaction(zClaim, accessoryOffer, pool);
+  await finalizeScrapeJob(zClaim, pool);
+
+  assert.equal(lorRes.status, "SAVED");
+  assert.equal(unkCurrRes.status, "PENDING");
+  assert.ok(unkCurrRes.reasons.includes("unknown_currency"));
+  assert.equal(accRes.status, "EXCLUDED");
+
+  const { rows: unkRows } = await pool.query<{ currency: string }>(
+    "SELECT currency FROM price_history WHERE id = $1::bigint",
+    [unkCurrRes.priceObservationId],
+  );
+  assert.equal(unkRows[0]?.currency, "UNKNOWN");
+  console.log("PASS multi-TCG SAVED, UNKNOWN currency retained as PENDING, and ACCESSORY marked EXCLUDED");
+
+  // 4. Interruption/resume, mutable-page reconciliation, checkpoint invalidation,
+  //    unchanged price-history dedup vs price change, and safe complete-scan delisting.
+  const baxterEntry = loadRetailerDirectory([batch1Path]).entries.find(e => e.slug === "baxters-cards-games-baxters-realm")!;
+  const baxterRetailer = firstImport.retailers.find(r => r.slug === baxterEntry.slug)!;
+
+  let scenario: "PHASE1_CAP" | "PHASE2_RESUME_SHIFTED" | "PHASE3_UNCHANGED_304" | "PHASE4_CHANGED_DELIST" = "PHASE1_CAP";
+  const page1CardA = {
+    id: 50001,
+    title: "Lightning Bolt [Collector's Edition]",
+    handle: "lightning-bolt-ce",
+    product_type: "MTG Single",
+    variants: [{ id: 500011, title: "Near Mint", price: "10.00", sku: "CED-10-EN-NF-1", available: true }],
+    body_html: `<div class="catalogMetaData" data-cardtype="mtg"></div>`,
+  };
+  const page2CardB = {
+    id: 50002,
+    title: "Dark Ritual [Collector's Edition]",
+    handle: "dark-ritual-ce",
+    product_type: "MTG Single",
+    variants: [{ id: 500021, title: "Near Mint", price: "5.00", sku: "CED-11-EN-NF-1", available: true }],
+    body_html: `<div class="catalogMetaData" data-cardtype="mtg"></div>`,
+  };
+  const page2CardC = {
+    id: 50003,
+    title: "Giant Growth [Collector's Edition]",
+    handle: "giant-growth-ce",
+    product_type: "MTG Single",
+    variants: [{ id: 500031, title: "Near Mint", price: "2.00", sku: "CED-12-EN-NF-1", available: true }],
+    body_html: `<div class="catalogMetaData" data-cardtype="mtg"></div>`,
+  };
+
+  const mockFetcher: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("/robots.txt")) return new Response("User-agent: *\nAllow: /", { status: 200 });
+    if (url.endsWith("/meta.json")) return Response.json({ currency: "USD" });
+
+    const parsedUrl = new URL(url);
+    const page = parsedUrl.searchParams.get("page") ?? "1";
+    const limit = parsedUrl.searchParams.get("limit") ?? "1";
+
+    if (scenario === "PHASE1_CAP") {
+      if (page === "1") return Response.json({ products: [page1CardA] }, { headers: { ETag: '"p1-v1"' } });
+      return new Response("Temp 503", { status: 503 });
+    }
+    if (scenario === "PHASE2_RESUME_SHIFTED") {
+      // Simulate item B moving from page 2 to page 1 during mutable pagination.
+      if (page === "1") return Response.json({ products: [page2CardB] }, { headers: { ETag: '"p1-v2"' } });
+      if (page === "2") return Response.json({ products: [page2CardC] }, { headers: { ETag: '"p2-v2"' } });
+      return Response.json({ products: [] });
+    }
+    if (scenario === "PHASE3_UNCHANGED_304") {
+      if (limit === "2" && headers.get("if-none-match") === '"full-v1"') {
+        return new Response(null, { status: 304, headers: { ETag: '"full-v1"' } });
+      }
+      if (limit === "2") {
+        return Response.json(
+          { products: [page1CardA, page2CardB, page2CardC] },
+          { headers: { ETag: '"full-v1"' } },
+        );
+      }
+      return Response.json({ products: [] });
+    }
+    // PHASE4_CHANGED_DELIST: card C disappeared completely & card A price changed from 10.00 -> 11.50
+    const updatedA = {
+      ...page1CardA,
+      variants: [{ ...page1CardA.variants[0]!, price: "11.50", available: false }],
+    };
+    if (limit === "2" && page === "1") {
+      return Response.json({ products: [updatedA, page2CardB] }, { headers: { ETag: '"full-v2"' } });
+    }
+    return Response.json({ products: [] });
+  };
+
+  const simHttp = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher: mockFetcher });
+  const simAdapter = new ShopifyAdapter(simHttp);
+  const endpointUrl = "https://baxtersrealm.com/products.json";
+
+  // Phase 1: Interruption after committing page 1 -> must NOT delist anything and saves next_page = 2.
+  const unrelatedJob = await createScrapeJob({
+    retailerId: baxterRetailer.id, targetUrl: endpointUrl + "?unrelated", scheduledAt: new Date(0),
+  }, pool);
+  const run1 = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    retailerId: baxterRetailer.id,
+    preferredEndpointUrl: endpointUrl,
+    preferredCurrency: "USD",
+    skipDiscoveryIfCached: true,
+    maxPages: 1,
+    pageSize: 1,
+    extractedAt: "2026-12-16T10:00:00Z",
+    pool,
+  });
+  assert.equal(run1.paginationStatus, "CAPPED");
+  assert.equal(run1.nextPage, 2);
+  const unrelated = await pool.query("SELECT status FROM scrape_jobs WHERE id = $1", [unrelatedJob.id]);
+  assert.equal(unrelated.rows[0].status, "PENDING");
+  console.log("PASS page submission preserves an older job for the same retailer");
+  assert.equal(run1.persistence.saved, 1);
+
+  // Phase 2: Resume from page 2 -> hits end on page 3 -> runs reconciliation pass on page 1 -> catches shifted cardB!
+  scenario = "PHASE2_RESUME_SHIFTED";
+  const run2 = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    retailerId: baxterRetailer.id,
+    preferredEndpointUrl: endpointUrl,
+    preferredCurrency: "USD",
+    skipDiscoveryIfCached: true,
+    maxPages: 5,
+    pageSize: 1,
+    extractedAt: "2026-12-16T10:10:00Z",
+    pool,
+  });
+  assert.equal(run2.resumedFromPage, 2);
+  assert.equal(run2.reconciliationRan, true);
+  assert.equal(run2.paginationStatus, "EXHAUSTED");
+
+  // Card A was deleted by shop in Phase 2 shifting, so reconciliation complete scan delisted Card A!
+  const baxterListingsAfterRun2 = await findListingsByRetailerId(baxterRetailer.id, pool);
+  assert.equal(baxterListingsAfterRun2.find(l => l.offerKey === "shopify:50001:500011")?.isActive, false);
+  assert.equal(baxterListingsAfterRun2.find(l => l.offerKey === "shopify:50002:500021")?.isActive, true);
+  assert.equal(baxterListingsAfterRun2.find(l => l.offerKey === "shopify:50003:500031")?.isActive, true);
+
+  // Phase 3: Changing pageSize (1 -> 2) invalidates checkpoint cleanly and refreshes without duplicating price_history for unchanged Card B & C!
+  scenario = "PHASE3_UNCHANGED_304";
+  const run3a = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    retailerId: baxterRetailer.id,
+    preferredEndpointUrl: endpointUrl,
+    preferredCurrency: "USD",
+    skipDiscoveryIfCached: true,
+    maxPages: 5,
+    pageSize: 2,
+    extractedAt: "2026-12-16T10:20:00Z",
+    pool,
+  });
+  assert.equal(run3a.checkpointInvalidated, true);
+  // Card A is reactivated while (price, shipping, currency, in_stock) matches prior snapshots on A, B, and C -> 0 duplicate price_history rows!
+  assert.equal(run3a.persistence.unchangedSnapshotsSkipped, 3);
+  assert.equal(run3a.persistence.priceHistoryWritten, 0);
+
+  // Conditional 304 Not Modified pass -> 0 price_history writes and updates freshness last_checked_at!
+  const run3b = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    retailerId: baxterRetailer.id,
+    preferredEndpointUrl: endpointUrl,
+    preferredCurrency: "USD",
+    skipDiscoveryIfCached: true,
+    maxPages: 5,
+    pageSize: 2,
+    extractedAt: "2026-12-16T10:30:00Z",
+    pool,
+  });
+  assert.equal(run3b.notModifiedPages, 1);
+  assert.equal(run3b.persistence.priceHistoryWritten, 0);
+  assert.equal(run3b.persistence.freshnessRefreshedOnly, 3);
+
+  // Phase 4: Card A changes price + stock (writes new price_history), Card C vanishes -> delisted!
+  scenario = "PHASE4_CHANGED_DELIST";
+  const run4 = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    retailerId: baxterRetailer.id,
+    preferredEndpointUrl: endpointUrl,
+    preferredCurrency: "USD",
+    skipDiscoveryIfCached: true,
+    maxPages: 5,
+    pageSize: 2,
+    extractedAt: "2026-12-16T10:40:00Z",
+    pool,
+  });
+  assert.equal(run4.paginationStatus, "EXHAUSTED");
+  assert.equal(run4.persistence.priceHistoryWritten, 1); // ONLY Card A changed
+  assert.equal(run4.persistence.delistedCount, 1); // ONLY Card C disappeared
+
+  const listingA = (await findListingsByRetailerId(baxterRetailer.id, pool)).find(l => l.offerKey === "shopify:50001:500011")!;
+  const historyA = await findPriceHistoryByListingId(listingA.id, pool);
+  assert.equal(historyA[0]?.priceCents, 1150);
+  assert.equal(historyA[0]?.inStock, false);
+
+  const latest = run4.offers.find(o=>o.offerKey===listingA.offerKey);
+  assert.ok(latest);
+  const checkpoint = (await loadAllCatalogCheckpoints(pool)).get(baxterRetailer.id)!;
+  const guard = await pool.connect();
+  try {
+    await guard.query("BEGIN");
+    const base = {
+      retailerId: baxterRetailer.id, scrapeJobId: unrelatedJob.id,
+      catalogScope: endpointUrl, scanGeneration: checkpoint.scanGeneration,
+    };
+    for (const checkedAt of ["2026-12-16T10:01:00Z", latest.extractedAt]) {
+      const result = await persistTcgOfferBatchInTransaction({
+        ...base, checkedAt, offers: [{ ...latest, extractedAt: checkedAt, priceCents: 1 }],
+      }, guard);
+      assert.equal(result.listingsUpserted, 0);
+      assert.equal(result.priceHistoryWritten, 0);
+      const cached = await persistTcgOfferBatchInTransaction({
+        ...base, checkedAt, offers: [], notModifiedOfferKeys: [latest.offerKey],
+      }, guard);
+      assert.equal(cached.freshnessRefreshedOnly, 0);
+    }
+    const later = "2026-12-16T11:00:00Z";
+    await persistTcgOfferBatchInTransaction({
+      ...base, checkedAt: later, offers: [{ ...latest, extractedAt: later, finish: null }],
+    }, guard);
+    const row = await guard.query("SELECT variant_id, match_status, finish FROM listings WHERE id=$1", [listingA.id]);
+    assert.deepEqual(row.rows[0], { variant_id: null, match_status: "PENDING", finish: null });
+  } finally {
+    try { await guard.query("ROLLBACK"); } finally { guard.release(true); }
+  }
+  console.log("PASS stale and tied batches, stale 304 responses and unresolved identity reset");
+
+  // 5. Conditional ETags must clear when the target scope has 0 listings in DB.
+  const allCheckpoints = await loadAllCatalogCheckpoints(pool);
+  assert.ok(allCheckpoints.has(baxterRetailer.id));
+  await pool.query(`DELETE FROM price_history WHERE retailer_id = $1::bigint`, [baxterRetailer.id]);
+  await pool.query(`DELETE FROM listings WHERE retailer_id = $1::bigint`, [baxterRetailer.id]);
+  const revalidated = await initOrValidateCatalogCheckpoint(
+    { retailerId: baxterRetailer.id, catalogUrl: endpointUrl, pageSize: 2 },
+    pool,
+  );
+  assert.deepEqual(revalidated.pageEtags, {});
+  console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, and safe delisting");
+} finally {
+  rmSync(tempDir, { recursive: true, force: true });
+  await pool.end();
+  await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+  await admin.end();
+}
+
+console.log("TCG database persistence tests passed.");
