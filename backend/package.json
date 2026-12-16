@@ -18,7 +18,8 @@
     "test:repo:scrape-jobs": "node --import tsx src/scripts/testScrapeJobRepository.ts",
     "test:repo:price-history": "node --import tsx src/scripts/testPriceHistoryRepository.ts",
     "demo:db": "node --import tsx src/scripts/demoDatabaseComparison.ts",
-    "test:persistence": "node --import tsx src/scripts/testProductPersistence.ts"
+    "test:persistence": "node --import tsx src/scripts/testProductPersistence.ts",
+    "test:api:products": "node --import tsx src/scripts/testProductApi.ts"
   },
   "keywords": [],
   "author": "",
