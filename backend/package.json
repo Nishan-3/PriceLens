@@ -15,7 +15,8 @@
     "test:repo:variants": "node --import tsx src/scripts/testProductVariantRepository.ts",
     "test:repo:retailers": "node --import tsx src/scripts/testRetailerRepository.ts",
     "test:repo:listings": "node --import tsx src/scripts/testListingRepository.ts",
-    "test:repo:scrape-jobs": "node --import tsx src/scripts/testScrapeJobRepository.ts"
+    "test:repo:scrape-jobs": "node --import tsx src/scripts/testScrapeJobRepository.ts",
+    "test:repo:price-history": "node --import tsx src/scripts/testPriceHistoryRepository.ts"
   },
   "keywords": [],
   "author": "",
