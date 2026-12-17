@@ -1510,3 +1510,96 @@ export async function findCardPriceHistory(
     },
   };
 }
+
+export interface CardCatalogStats {
+  totalItems: number;
+  totalVariants: number;
+  registeredRetailers: number;
+  stockedRetailers: number;
+  activeListings: number;
+  inStockListings: number;
+  domains: Array<{ domain: CollectibleDomain; itemCount: number }>;
+  games: Array<{ domain: CollectibleDomain; game: string; itemCount: number }>;
+  retailers: Array<{ id: string; name: string; slug: string }>;
+}
+
+export async function getCardCatalogStats(
+  client: DatabaseExecutor = pool,
+): Promise<CardCatalogStats> {
+  const db: QueryExecutor = client;
+  const [countsRes, domainsRes, gamesRes, retailersRes] = await Promise.all([
+    db.query<{
+      total_items: number;
+      total_variants: number;
+      registered_retailers: number;
+      stocked_retailers: number;
+      active_listings: number;
+      in_stock_listings: number;
+    }>(`
+      SELECT
+        (SELECT count(*)::int FROM tcg_items) AS total_items,
+        (SELECT count(*)::int FROM tcg_item_variants) AS total_variants,
+        (SELECT count(*)::int FROM retailers) AS registered_retailers,
+        (
+          SELECT count(DISTINCT l.retailer_id)::int
+          FROM listings l
+          JOIN retailers r ON r.id = l.retailer_id
+          WHERE r.is_active = TRUE
+            AND l.listing_domain = 'TCG'
+            AND l.is_active = TRUE
+        ) AS stocked_retailers,
+        (
+          SELECT count(*)::int
+          FROM listings l
+          JOIN retailers r ON r.id = l.retailer_id
+          WHERE r.is_active = TRUE
+            AND l.listing_domain = 'TCG'
+            AND l.is_active = TRUE
+        ) AS active_listings,
+        (
+          SELECT count(*)::int
+          FROM listings l
+          JOIN retailers r ON r.id = l.retailer_id
+          WHERE r.is_active = TRUE
+            AND l.listing_domain = 'TCG'
+            AND l.is_active = TRUE
+            AND l.latest_in_stock = TRUE
+        ) AS in_stock_listings
+    `),
+    db.query<{ domain: CollectibleDomain; item_count: number }>(`
+      SELECT collectible_domain AS domain, count(*)::int AS item_count
+      FROM tcg_items
+      GROUP BY collectible_domain
+      ORDER BY item_count DESC, collectible_domain ASC
+    `),
+    db.query<{ domain: CollectibleDomain; game: string; item_count: number }>(`
+      SELECT collectible_domain AS domain, game, count(*)::int AS item_count
+      FROM tcg_items
+      GROUP BY collectible_domain, game
+      ORDER BY item_count DESC, game ASC
+    `),
+    db.query<{ id: string; name: string; slug: string }>(`
+      SELECT r.id::text AS id, r.name, r.slug
+      FROM retailers r
+      WHERE r.is_active = TRUE
+        AND EXISTS (
+          SELECT 1 FROM listings l
+          WHERE l.retailer_id = r.id AND l.listing_domain = 'TCG' AND l.is_active = TRUE
+        )
+      ORDER BY r.name ASC, r.id ASC
+    `),
+  ]);
+
+  const counts = countsRes.rows[0]!;
+  return {
+    totalItems: counts.total_items,
+    totalVariants: counts.total_variants,
+    registeredRetailers: counts.registered_retailers,
+    stockedRetailers: counts.stocked_retailers,
+    activeListings: counts.active_listings,
+    inStockListings: counts.in_stock_listings,
+    domains: domainsRes.rows.map(r => ({ domain: r.domain, itemCount: r.item_count })),
+    games: gamesRes.rows.map(r => ({ domain: r.domain, game: r.game, itemCount: r.item_count })),
+    retailers: retailersRes.rows,
+  };
+}

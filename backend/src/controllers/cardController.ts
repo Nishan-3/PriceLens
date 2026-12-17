@@ -4,6 +4,7 @@ import {
   findCardOfferCandidates,
   findCardPriceHistory,
   findCardVariants,
+  getCardCatalogStats,
   searchCards,
 } from "../repositories/cardRepository.js";
 import {
@@ -14,6 +15,11 @@ import {
   cardVariantsQuerySchema,
 } from "../schemas/cardQuerySchema.js";
 import { buildCardOffersComparison } from "../services/cardComparisonService.js";
+
+export const getCardStats: RequestHandler = async (_req, res) => {
+  const stats = await getCardCatalogStats();
+  res.json({ success: true, data: stats });
+};
 
 export const listCards: RequestHandler = async (req, res) => {
   const parsed = cardSearchQuerySchema.safeParse(req.query);

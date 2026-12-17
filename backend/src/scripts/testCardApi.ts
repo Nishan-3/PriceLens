@@ -996,6 +996,42 @@ async function runTests(): Promise<void> {
     const notFound = await requestJson(baseUrl, "/api/cards/9223372036854775807");
     assert.equal(notFound.status, 404);
     console.log("PASS 400 validation and 404 handling");
+
+    // 7. Test Catalog Stats API consistency
+    interface StatsData {
+      totalItems: number;
+      totalVariants: number;
+      registeredRetailers: number;
+      stockedRetailers: number;
+      activeListings: number;
+      inStockListings: number;
+      domains: Array<{ domain: string; itemCount: number }>;
+      games: Array<{ domain: string; game: string; itemCount: number }>;
+      retailers: Array<{ id: string; name: string; slug: string }>;
+    }
+
+    const statsRes = await requestJson<StatsData>(baseUrl, "/api/cards/stats");
+    assert.equal(statsRes.status, 200);
+    const stats = statsRes.body.data!;
+    assert.ok(stats.totalItems > 0);
+    assert.ok(stats.totalVariants >= stats.totalItems);
+    assert.equal(stats.stockedRetailers, stats.retailers.length);
+    assert.ok(stats.stockedRetailers <= stats.registeredRetailers);
+    assert.ok(stats.inStockListings <= stats.activeListings);
+    assert.equal(
+      stats.domains.reduce((sum, d) => sum + d.itemCount, 0),
+      stats.totalItems,
+    );
+    assert.equal(
+      stats.games.reduce((sum, g) => sum + g.itemCount, 0),
+      stats.totalItems,
+    );
+    // Inactive retailer ("inactive-shop") must not appear in stocked retailers list
+    assert.equal(
+      stats.retailers.some(r => r.slug === "inactive-shop"),
+      false,
+    );
+    console.log("PASS GET /api/cards/stats consistency and inactive retailer exclusion");
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close(err => (err ? reject(err) : resolve()));
