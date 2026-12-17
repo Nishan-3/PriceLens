@@ -3,6 +3,7 @@ import {
   getCard,
   getCardOffers,
   getCardPriceHistory,
+  getCardStats,
   getCardVariants,
   listCards,
 } from "../controllers/cardController.js";
@@ -10,6 +11,7 @@ import {
 export const cardRoutes = Router();
 
 cardRoutes.get("/", listCards);
+cardRoutes.get("/stats", getCardStats);
 cardRoutes.get("/:id", getCard);
 cardRoutes.get("/:id/variants", getCardVariants);
 cardRoutes.get("/:id/offers", getCardOffers);
