@@ -1,7 +1,8 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,8 +38,14 @@ function findPsql(): string {
   throw new Error("psql binary not found");
 }
 
-function applySqlFile(psql: string, base: URL, dbName: string, relPath: string): void {
-  const res = spawnSync(psql, ["-X", "-v", "ON_ERROR_STOP=1", "-f", path.join(backendRoot, relPath)], {
+function applySqlFile(psql: string, base: URL, schema: string, relPath: string): void {
+  const dbName = decodeURIComponent(base.pathname.slice(1));
+  const rawSql = readFileSync(path.join(backendRoot, relPath), "utf8");
+  const scopedSql = relPath.startsWith("tests/database/")
+    ? rawSql.replace(/SET LOCAL search_path\s*=\s*public\s*,\s*pg_catalog\s*;/gi, `SET LOCAL search_path = ${schema}, pg_catalog;`)
+    : rawSql;
+  const res = spawnSync(psql, ["-X", "-v", "ON_ERROR_STOP=1", "-f", "-"], {
+    input: scopedSql,
     encoding: "utf8",
     env: {
       ...process.env,
@@ -47,6 +54,7 @@ function applySqlFile(psql: string, base: URL, dbName: string, relPath: string):
       PGUSER: decodeURIComponent(base.username),
       PGPASSWORD: decodeURIComponent(base.password),
       PGDATABASE: dbName,
+      PGOPTIONS: `-c search_path=${schema}`,
     },
   });
   if (res.status !== 0) {
@@ -55,22 +63,17 @@ function applySqlFile(psql: string, base: URL, dbName: string, relPath: string):
 }
 
 const baseUrl = new URL(process.env.DATABASE_URL!);
-const dbName = `pricelens_tcg_test_${Date.now()}`;
-const adminUrl = new URL(baseUrl);
-adminUrl.pathname = "/postgres";
-const admin = new pg.Client({ connectionString: adminUrl.href });
-await admin.connect();
-await admin.query(`CREATE DATABASE ${dbName}`);
-
+const schema = `pricelens_tcg_test_${randomUUID().replaceAll("-", "")}`;
 const testUrl = new URL(baseUrl);
-testUrl.pathname = `/${dbName}`;
+testUrl.searchParams.set("options", `-c search_path=${schema}`);
 const pool = new pg.Pool({ connectionString: testUrl.href });
+await pool.query(`CREATE SCHEMA ${schema}`);
 const tempDir = mkdtempSync(path.join(tmpdir(), "pricelens-db-batch-"));
 
 try {
   const psql = findPsql();
-  applySqlFile(psql, baseUrl, dbName, "migrations/001_initial_schema.sql");
-  applySqlFile(psql, baseUrl, dbName, "migrations/002_pokemon_cards.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/001_initial_schema.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/002_pokemon_cards.sql");
 
   // Seed legacy electronics + 002 Pokémon rows before applying 003 to prove preservation.
   await pool.query(`
@@ -114,14 +117,14 @@ try {
     FROM r, pcv;
   `);
 
-  applySqlFile(psql, baseUrl, dbName, "migrations/003_multi_tcg_catalog.sql");
-  applySqlFile(psql, baseUrl, dbName, "migrations/004_ingestion_optimization.sql");
-  applySqlFile(psql, baseUrl, dbName, "migrations/005_universal_catalog.sql");
-  applySqlFile(psql, baseUrl, dbName, "migrations/006_discovery_status_generic.sql");
-  applySqlFile(psql, baseUrl, dbName, "tests/database/test_pokemon_schema.sql");
-  applySqlFile(psql, baseUrl, dbName, "tests/database/test_multi_tcg_schema.sql");
-  applySqlFile(psql, baseUrl, dbName, "tests/database/test_ingestion_optimization.sql");
-  applySqlFile(psql, baseUrl, dbName, "tests/database/test_universal_catalog.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/003_multi_tcg_catalog.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/004_ingestion_optimization.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/005_universal_catalog.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/006_discovery_status_generic.sql");
+  applySqlFile(psql, baseUrl, schema, "tests/database/test_pokemon_schema.sql");
+  applySqlFile(psql, baseUrl, schema, "tests/database/test_multi_tcg_schema.sql");
+  applySqlFile(psql, baseUrl, schema, "tests/database/test_ingestion_optimization.sql");
+  applySqlFile(psql, baseUrl, schema, "tests/database/test_universal_catalog.sql");
 
   const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
     `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
@@ -552,9 +555,8 @@ try {
   console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, and safe delisting");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
+  await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   await pool.end();
-  await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
-  await admin.end();
 }
 
 console.log("TCG database persistence tests passed.");

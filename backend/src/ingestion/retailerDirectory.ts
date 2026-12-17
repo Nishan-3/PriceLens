@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseExecutor } from "../repositories/productRepository.js";
-import { getOrCreateRetailer, type Retailer } from "../repositories/retailerRepository.js";
+import type { Retailer } from "../repositories/retailerRepository.js";
 
 export interface RetailerDirectoryEntry {
   sourceRowNumber: number | null;
@@ -225,6 +225,7 @@ export async function importRetailerDirectoryToDb(
   filePaths: readonly string[],
   client?: DatabaseExecutor,
 ): Promise<RetailerImportReport> {
+  const { getOrCreateRetailer } = await import("../repositories/retailerRepository.js");
   const parsed = loadRetailerDirectory(filePaths);
   const retailers: Retailer[] = [];
   for (const entry of parsed.entries) {
