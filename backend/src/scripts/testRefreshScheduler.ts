@@ -1,0 +1,433 @@
+import "dotenv/config";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+
+const schema = "pricelens_scheduler_test_" + randomUUID().replaceAll("-", "");
+const dbUrl = new URL(process.env.DATABASE_URL!);
+dbUrl.searchParams.set("options", "-c search_path=" + schema);
+process.env.DATABASE_URL = dbUrl.href;
+
+const { pool, shutdownPool } = await import("../config/database.js");
+const { PoliteHttpClient } = await import("../ingestion/tcgHttpClient.js");
+const {
+  claimNextScrapeJob,
+  createScrapeJob,
+  DuplicateScrapeJobError,
+  recoverExpiredScrapeJobs,
+} = await import("../repositories/scrapeJobRepository.js");
+const {
+  computeJitteredBackoffSeconds,
+  configureRetailerRefreshPolicy,
+  runPriceRefreshCycle,
+} = await import("../services/priceRefreshScheduler.js");
+
+async function setupIsolatedSchema(): Promise<void> {
+  await pool.query(`CREATE SCHEMA ${schema}`);
+  await pool.query(`
+    CREATE TABLE ${schema}.products (
+      LIKE public.products INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_products_id_type UNIQUE (id, product_type)
+    );
+    CREATE TABLE ${schema}.tcg_items (
+      LIKE public.tcg_items INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (product_id),
+      CONSTRAINT fk_tcg_items_product FOREIGN KEY (product_id, product_type)
+        REFERENCES ${schema}.products(id, product_type) ON DELETE RESTRICT
+    );
+    CREATE UNIQUE INDEX uq_tcg_items_single_identity
+      ON ${schema}.tcg_items (game, COALESCE(normalized_set_code, normalized_set_name), normalized_collector_number, normalized_name)
+      WHERE product_category = 'SINGLE';
+    CREATE UNIQUE INDEX uq_tcg_items_sealed_identity
+      ON ${schema}.tcg_items (game, normalized_name)
+      WHERE product_category = 'SEALED';
+
+    CREATE TABLE ${schema}.product_variants (
+      LIKE public.product_variants INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT fk_pv_product_type FOREIGN KEY (product_id, product_type)
+        REFERENCES ${schema}.products(id, product_type) ON DELETE RESTRICT,
+      CONSTRAINT uq_pv_id_type UNIQUE (id, product_type),
+      CONSTRAINT uq_pv_id_product_type UNIQUE (id, product_id, product_type)
+    );
+    CREATE TABLE ${schema}.tcg_item_variants (
+      LIKE public.tcg_item_variants INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (variant_id),
+      CONSTRAINT fk_tcg_variants_pv FOREIGN KEY (variant_id, product_id, product_type)
+        REFERENCES ${schema}.product_variants(id, product_id, product_type) ON DELETE RESTRICT,
+      CONSTRAINT uq_tcg_item_variants_identity UNIQUE (product_id, normalized_language, normalized_finish)
+    );
+    CREATE TABLE ${schema}.retailers (
+      LIKE public.retailers INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_retailers_slug UNIQUE (slug)
+    );
+    CREATE TABLE ${schema}.listings (
+      LIKE public.listings INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_listings_retailer_offer UNIQUE (retailer_id, offer_key),
+      CONSTRAINT uq_listings_id_retailer UNIQUE (id, retailer_id),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE RESTRICT,
+      FOREIGN KEY (variant_id, listing_domain) REFERENCES ${schema}.product_variants(id, product_type) ON DELETE RESTRICT
+    );
+    CREATE TABLE ${schema}.scrape_jobs (
+      LIKE public.scrape_jobs INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_scrape_jobs_schedule UNIQUE (retailer_id, target_url, scheduled_at),
+      CONSTRAINT uq_scrape_jobs_id_retailer UNIQUE (id, retailer_id),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE RESTRICT
+    );
+    CREATE UNIQUE INDEX uq_scrape_jobs_active_retailer_target
+      ON ${schema}.scrape_jobs (retailer_id, target_url)
+      WHERE status IN ('PENDING', 'RUNNING');
+
+    CREATE TABLE ${schema}.price_history (
+      LIKE public.price_history INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT fk_ph_listing_retailer FOREIGN KEY (listing_id, retailer_id)
+        REFERENCES ${schema}.listings(id, retailer_id) ON DELETE RESTRICT,
+      CONSTRAINT fk_ph_job_retailer FOREIGN KEY (scrape_job_id, retailer_id)
+        REFERENCES ${schema}.scrape_jobs(id, retailer_id) ON DELETE RESTRICT,
+      CONSTRAINT uq_price_history_listing_job UNIQUE (listing_id, scrape_job_id)
+    );
+    CREATE TABLE ${schema}.catalog_scan_checkpoints (
+      LIKE public.catalog_scan_checkpoints INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_catalog_scan_retailer UNIQUE (retailer_id),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE RESTRICT
+    );
+  `);
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers },
+  });
+}
+
+async function seedRetailer(name: string, slug: string, intervalHours = 24): Promise<string> {
+  const endpoint = `https://${slug}.invalid/products.json`;
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO retailers (
+       name, slug, base_url, is_active, platform, discovery_status,
+       discovery_endpoint, discovery_currency, retailer_lifecycle_status, refresh_interval_hours
+     ) VALUES ($1, $2, $3, TRUE, 'SHOPIFY', 'SHOPIFY_INDEXABLE', $4, 'USD', 'DISCOVERED', $5)
+     RETURNING id::text AS id`,
+    [name, slug, `https://${slug}.invalid`, endpoint, intervalHours],
+  );
+  return rows[0]!.id;
+}
+
+async function runTests(): Promise<void> {
+  await setupIsolatedSchema();
+
+  // 1. Verify jittered exponential backoff math
+  const lowJitter = computeJitteredBackoffSeconds(2, 30, 3600, 0.25, () => 0);
+  const highJitter = computeJitteredBackoffSeconds(2, 30, 3600, 0.25, () => 1);
+  assert.equal(lowJitter, 45); // 60 * 0.75
+  assert.equal(highJitter, 75); // 60 * 1.25
+  console.log("PASS jittered exponential backoff calculation");
+
+  const r1 = await seedRetailer("Mock Store One", "mock-one", 12);
+  const r2 = await seedRetailer("Mock Store Two", "mock-two", 24);
+  const r3 = await seedRetailer("Mock Store Three", "mock-three", 24);
+  await configureRetailerRefreshPolicy(r1, { refreshIntervalHours: 12, refreshMaxRequests: 10 }, pool);
+
+  // Set up mocked fetch
+  let mode: "initial" | "not_modified" | "price_drop" | "rate_limit" | "access_denied" | "server_error" = "initial";
+  let currentPrice = "10.00";
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nAllow: /\n", { status: 200, headers: { "content-type": "text/plain" } });
+    }
+    if (url.includes("mock-two.invalid") && mode === "rate_limit") {
+      return new Response("Too Many Requests", {
+        status: 429,
+        headers: { "retry-after": "120", "content-type": "text/plain" },
+      });
+    }
+    if (url.includes("mock-three.invalid") && mode === "access_denied") {
+      return new Response("Forbidden", { status: 403, headers: { "content-type": "text/plain" } });
+    }
+    if (mode === "server_error") {
+      return new Response("Server Error", { status: 502, headers: { "content-type": "text/plain" } });
+    }
+
+    const reqHeaders = new Headers(init?.headers);
+    if (mode === "not_modified" && reqHeaders.get("if-none-match") === '"etag-v1"') {
+      return new Response(null, {
+        status: 304,
+        headers: { etag: '"etag-v1"', "last-modified": "Wed, 16 Dec 2026 12:00:00 GMT" },
+      });
+    }
+
+    const page = new URL(url).searchParams.get("page");
+    if (page === "1") {
+      return jsonResponse(
+        {
+          products: [
+            {
+              id: 1001,
+              title: "Pikachu [SVI-025] - Near Mint - Holofoil",
+              handle: "pikachu-svi-025",
+              product_type: "Pokemon Single",
+              tags: ["Pokemon", "Single", "Scarlet & Violet", "Holofoil"],
+              variants: [
+                {
+                  id: 2001,
+                  title: "Near Mint",
+                  price: currentPrice,
+                  available: true,
+                  sku: "PIKA-025-NM",
+                },
+              ],
+            },
+          ],
+        },
+        200,
+        { etag: '"etag-v1"', "last-modified": "Wed, 16 Dec 2026 12:00:00 GMT" },
+      );
+    }
+    return jsonResponse({ products: [] }, 200);
+  };
+
+  const httpClient = new PoliteHttpClient({
+    minHostDelayMs: 0,
+    maxRetries: 0,
+    retryBaseDelayMs: 1,
+    retryJitterRatio: 0.2,
+    fetcher: mockFetch,
+  });
+
+  // 2. Dry-run mode writes zero rows
+  const drySummary = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    dryRun: true,
+    retailerSlug: "mock-one",
+  });
+  assert.equal(drySummary.dryRun, true);
+  assert.equal(drySummary.plannedCount, 1);
+  assert.equal(drySummary.enqueuedJobs, 0);
+  assert.equal(drySummary.results[0]?.status, "DRY_RUN");
+  const jobsAfterDry = await pool.query<{ count: string }>(`SELECT count(*)::text AS count FROM scrape_jobs`);
+  assert.equal(jobsAfterDry.rows[0]?.count, "0");
+  console.log("PASS dry-run mode writes zero DB rows");
+
+  // 3. Initial refresh cycle persists listing + 1 price_history row and sets next_refresh_at
+  const t0 = new Date(Date.now() - 48 * 3600_000);
+  const firstRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    now: () => t0,
+  });
+  assert.equal(firstRun.succeededJobs, 1);
+  assert.equal(firstRun.results[0]?.priceHistoryWritten, 1);
+
+  const checkAfterFirst = await pool.query<{
+    count: string;
+    latest_price_cents: string;
+    last_checked_at: Date;
+  }>(`SELECT count(*) OVER ()::text AS count, latest_price_cents::text, last_checked_at FROM listings WHERE retailer_id = $1::bigint`, [r1]);
+  assert.equal(checkAfterFirst.rows[0]?.count, "1");
+  assert.equal(checkAfterFirst.rows[0]?.latest_price_cents, "1000");
+  const firstCheckedAt = checkAfterFirst.rows[0]!.last_checked_at;
+
+  // Verify mock-one is now NOT due before 12h interval elapses
+  const notDue = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    now: () => new Date(t0.getTime() + 6 * 3600_000),
+  });
+  assert.equal(notDue.plannedCount, 0);
+  assert.equal(notDue.plan[0]?.action, "SKIP_NOT_DUE");
+  console.log("PASS initial refresh and configurable 12h interval enforcement");
+
+  // 4. Conditional HTTP 304 refresh (after 12h) updates last_checked_at WITHOUT writing duplicate price_history
+  mode = "not_modified";
+  const t1 = new Date(t0.getTime() + 13 * 3600_000);
+  const notModRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    now: () => t1,
+  });
+  assert.equal(notModRun.succeededJobs, 1);
+  assert.equal(notModRun.results[0]?.notModifiedPages, 1);
+  assert.equal(notModRun.results[0]?.priceHistoryWritten, 0);
+  assert.ok(notModRun.results[0]!.unchangedSnapshotsSkipped >= 1);
+
+  const histCountAfter304 = await pool.query<{ count: string }>(
+    `SELECT count(*)::text AS count FROM price_history WHERE retailer_id = $1::bigint`,
+    [r1],
+  );
+  assert.equal(histCountAfter304.rows[0]?.count, "1");
+  const listingAfter304 = await pool.query<{ last_checked_at: Date }>(
+    `SELECT last_checked_at FROM listings WHERE retailer_id = $1::bigint`,
+    [r1],
+  );
+  assert.ok(listingAfter304.rows[0]!.last_checked_at > firstCheckedAt);
+  console.log("PASS 304 Not Modified updates last_checked_at without duplicating price_history");
+
+  // 5. Price change preserves old price_history and writes 1 new row
+  mode = "price_drop";
+  currentPrice = "8.50";
+  const t2 = new Date(t1.getTime() + 13 * 3600_000);
+  const priceDropRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    now: () => t2,
+  });
+  assert.equal(priceDropRun.succeededJobs, 1);
+  assert.equal(priceDropRun.results[0]?.priceHistoryWritten, 1);
+  const histRows = await pool.query<{ price_cents: string }>(
+    `SELECT price_cents::text FROM price_history WHERE retailer_id = $1::bigint ORDER BY observed_at ASC, id ASC`,
+    [r1],
+  );
+  assert.deepEqual(histRows.rows.map(r => r.price_cents), ["1000", "850"]);
+  console.log("PASS price change preserves history and appends new observation");
+
+  // 6. Failed request NEVER marks last_checked_at as fresh
+  const beforeFailChecked = (
+    await pool.query<{ last_checked_at: Date }>(`SELECT last_checked_at FROM listings WHERE retailer_id = $1::bigint`, [r1])
+  ).rows[0]!.last_checked_at;
+  mode = "server_error";
+  const t3 = new Date(t2.getTime() + 13 * 3600_000);
+  const failRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    force: true,
+    now: () => t3,
+    random: () => 0.5,
+  });
+  assert.equal(failRun.retriedJobs, 1);
+  assert.equal(failRun.results[0]?.status, "RETRY_SCHEDULED");
+  const afterFailChecked = (
+    await pool.query<{ last_checked_at: Date }>(`SELECT last_checked_at FROM listings WHERE retailer_id = $1::bigint`, [r1])
+  ).rows[0]!.last_checked_at;
+  assert.equal(afterFailChecked.getTime(), beforeFailChecked.getTime());
+  // Cancel pending retry job for clean next tests
+  await pool.query(`UPDATE scrape_jobs SET status = 'CANCELLED', finished_at = clock_timestamp() WHERE retailer_id = $1::bigint AND status = 'PENDING'`, [r1]);
+  console.log("PASS failed request schedules retry with jitter and never marks listings fresh");
+
+  // 7. HTTP 429 Retry-After handling
+  mode = "rate_limit";
+  const rlRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-two",
+    force: true,
+    now: () => t3,
+  });
+  assert.equal(rlRun.rateLimitedJobs, 1);
+  assert.equal(rlRun.results[0]?.status, "RATE_LIMITED");
+  assert.ok((rlRun.results[0]?.retryDelaySeconds ?? 0) >= 120);
+  const r2State = await pool.query<{ retailer_lifecycle_status: string }>(
+    `SELECT retailer_lifecycle_status FROM retailers WHERE id = $1::bigint`,
+    [r2],
+  );
+  assert.equal(r2State.rows[0]?.retailer_lifecycle_status, "RATE_LIMITED");
+  await pool.query(`UPDATE scrape_jobs SET status = 'CANCELLED', finished_at = clock_timestamp() WHERE retailer_id = $1::bigint AND status = 'PENDING'`, [r2]);
+  console.log("PASS HTTP 429 Retry-After honored");
+
+  // 8. Access denial (403) pauses automated requests
+  mode = "access_denied";
+  const deniedRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-three",
+    force: true,
+    now: () => t3,
+    accessDenialPauseHours: 24,
+  });
+  assert.equal(deniedRun.pausedRetailers, 1);
+  assert.equal(deniedRun.results[0]?.status, "PAUSED_ACCESS_DENIED");
+  const skippedPaused = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-three",
+    now: () => new Date(t3.getTime() + 1 * 3600_000),
+  });
+  assert.equal(skippedPaused.plannedCount, 0);
+  assert.equal(skippedPaused.plan[0]?.action, "SKIP_PAUSED");
+  console.log("PASS access denial pauses automated requests");
+
+  // 9. Duplicate active job prevention + concurrent claiming + expired lease recovery
+  const t4 = new Date(t3.getTime() + 60_000);
+  const targetUrl = "https://mock-one.invalid/products.json";
+  const j1 = await createScrapeJob({ retailerId: r1, targetUrl, scheduledAt: t4 }, pool);
+  await assert.rejects(
+    createScrapeJob({ retailerId: r1, targetUrl, scheduledAt: new Date(t4.getTime() + 1000) }, pool),
+    DuplicateScrapeJobError,
+  );
+  const dupSkipped = await runPriceRefreshCycle({ pool, httpClient, retailerSlug: "mock-one", force: true });
+  assert.equal(dupSkipped.plan[0]?.action, "SKIP_ACTIVE_JOB");
+
+  // Concurrent claiming across two jobs
+  const j2 = await createScrapeJob({ retailerId: r2, targetUrl: "https://mock-two.invalid/products.json", scheduledAt: t4 }, pool);
+  const [c1, c2] = await Promise.all([
+    claimNextScrapeJob({ workerId: "w-1", leaseSeconds: 60 }, pool),
+    claimNextScrapeJob({ workerId: "w-2", leaseSeconds: 60 }, pool),
+  ]);
+  assert.ok(c1 && c2);
+  assert.notEqual(c1.id, c2.id);
+
+  // Expire j1's lease and verify recoverExpiredScrapeJobs recovers it safely
+  await pool.query(
+    `UPDATE scrape_jobs SET started_at = now() - interval '2 hours', lease_expires_at = now() - interval '1 hour' WHERE id = $1::bigint`,
+    [j1.id],
+  );
+  const recovered = await recoverExpiredScrapeJobs(pool);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0]?.id, j1.id);
+  assert.equal(recovered[0]?.status, "PENDING");
+
+  // Transaction rollback test
+  await pool.query("BEGIN");
+  await pool.query(`UPDATE retailers SET refresh_interval_hours = 99 WHERE id = $1::bigint`, [r1]);
+  await pool.query("ROLLBACK");
+  const intervalAfterRb = await pool.query<{ refresh_interval_hours: number }>(
+    `SELECT refresh_interval_hours FROM retailers WHERE id = $1::bigint`,
+    [r1],
+  );
+  assert.equal(intervalAfterRb.rows[0]?.refresh_interval_hours, 12);
+
+  // Graceful shutdown (AbortSignal)
+  const abortCtrl = new AbortController();
+  abortCtrl.abort(new Error("SIGTERM"));
+  const abortedRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    force: true,
+    signal: abortCtrl.signal,
+  });
+  assert.equal(abortedRun.aborted, true);
+  assert.equal(abortedRun.processedJobs, 0);
+  console.log("PASS duplicate job prevention, concurrent claiming, lease recovery, rollback, and graceful shutdown");
+
+  void j2;
+}
+
+try {
+  await runTests();
+} finally {
+  await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+  const check = await pool.query<{ leftover: string | null }>(
+    "SELECT to_regnamespace($1) AS leftover",
+    [schema],
+  );
+  assert.equal(check.rows[0]?.leftover, null);
+  assert.equal(pool.waitingCount, 0);
+  assert.equal(pool.idleCount, pool.totalCount);
+  await shutdownPool();
+  assert.equal(pool.totalCount, 0);
+  console.log("PASS disposable schema cleanup and pool shutdown");
+}
+console.log("Price refresh scheduler integration tests passed.");

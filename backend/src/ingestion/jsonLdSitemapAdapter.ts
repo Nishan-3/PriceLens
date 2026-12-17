@@ -15,7 +15,13 @@ import type {
   ShopifyIngestOptions,
   ShopifyPageResult,
 } from "./shopifyAdapter.js";
-import { PoliteHttpClient, TcgHttpError, isAccessRestrictionError } from "./tcgHttpClient.js";
+import {
+  PoliteHttpClient,
+  TcgHttpError,
+  isAccessRestrictionError,
+  parseRetryAfterMs,
+  type TcgHttpErrorCode,
+} from "./tcgHttpClient.js";
 
 function extractSitemapLocs(xml: string): string[] {
   const locs: string[] = [];
@@ -187,12 +193,17 @@ export class JsonLdSitemapAdapter {
     let rawProductsCount = 0;
     let paginationStatus: PaginationStatus = "EMPTY";
     let errorMessage: string | null = null;
+    let errorCode: TcgHttpErrorCode | null = null;
+    let retryAfterMs: number | null = null;
     let blockedByAccessRestriction = false;
     let nextOffset = startOffset;
 
     try {
       // 1. Resolve product URLs from sitemap / sitemapindex (bounded to first 2 product sitemaps).
-      const rootXml = await this.http.fetchText(options.endpointUrl, { allowedHosts });
+      const rootXml = await this.http.fetchText(options.endpointUrl, {
+        allowedHosts,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
       pagesFetched++;
       let candidateUrls: string[] = [];
 
@@ -204,8 +215,12 @@ export class JsonLdSitemapAdapter {
         ].slice(0, 2);
 
         for (const subUrl of prioritized) {
+          if (options.signal?.aborted) break;
           try {
-            const subXml = await this.http.fetchText(subUrl, { allowedHosts });
+            const subXml = await this.http.fetchText(subUrl, {
+              allowedHosts,
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
             pagesFetched++;
             candidateUrls.push(...extractSitemapLocs(subXml.body));
           } catch {
@@ -233,6 +248,8 @@ export class JsonLdSitemapAdapter {
           boundaryProductIds: [],
           paginationStatus: "EMPTY",
           errorMessage: "No product URLs found in sitemap",
+          errorCode: null,
+          retryAfterMs: null,
           blockedByAccessRestriction: false,
           offers: [],
         };
@@ -244,6 +261,11 @@ export class JsonLdSitemapAdapter {
       }
 
       for (let i = 0; i < slice.length; i++) {
+        if (options.signal?.aborted) {
+          paginationStatus = "INTERRUPTED";
+          errorMessage = "Refresh aborted by shutdown signal";
+          break;
+        }
         const productUrl = slice[i]!;
         const indexNum = startOffset + i + 1;
         const pageKey = `sitemap:${productUrl}`;
@@ -370,8 +392,12 @@ export class JsonLdSitemapAdapter {
           nextOffset = indexNum;
           paginationStatus = hasMore && i + 1 === slice.length ? "CAPPED" : "EXHAUSTED";
         } catch (error) {
-          if (error instanceof TcgHttpError && isAccessRestrictionError(error.code)) {
-            blockedByAccessRestriction = true;
+          if (error instanceof TcgHttpError) {
+            errorCode = error.code;
+            retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+            if (isAccessRestrictionError(error.code)) {
+              blockedByAccessRestriction = true;
+            }
           }
           paginationStatus = "INTERRUPTED";
           errorMessage = error instanceof Error ? error.message : String(error);
@@ -379,8 +405,12 @@ export class JsonLdSitemapAdapter {
         }
       }
     } catch (error) {
-      if (error instanceof TcgHttpError && isAccessRestrictionError(error.code)) {
-        blockedByAccessRestriction = true;
+      if (error instanceof TcgHttpError) {
+        errorCode = error.code;
+        retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+        if (isAccessRestrictionError(error.code)) {
+          blockedByAccessRestriction = true;
+        }
       }
       paginationStatus = "INTERRUPTED";
       errorMessage = error instanceof Error ? error.message : String(error);
@@ -401,6 +431,8 @@ export class JsonLdSitemapAdapter {
       boundaryProductIds: [],
       paginationStatus,
       errorMessage,
+      errorCode,
+      retryAfterMs,
       blockedByAccessRestriction,
       offers: [...offersByKey.values()],
     };

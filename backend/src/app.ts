@@ -1,4 +1,5 @@
 import express, { type ErrorRequestHandler } from "express";
+import { cardRoutes } from "./routes/cardRoutes.js";
 import { productRoutes } from "./routes/productRoutes.js";
 
 export const app = express();
@@ -10,6 +11,7 @@ app.get("/health", (_req, res) => {
 });
 
 app.use("/api/products", productRoutes);
+app.use("/api/cards", cardRoutes);
 
 const handleError: ErrorRequestHandler = (error: unknown, _req, res, next) => {
   if (res.headersSent) {

@@ -24,7 +24,7 @@ import {
   type PaginationStatus,
   type ShopifyPageBatch,
 } from "./shopifyAdapter.js";
-import type { PoliteHttpClient } from "./tcgHttpClient.js";
+import type { PoliteHttpClient, TcgHttpErrorCode } from "./tcgHttpClient.js";
 import { WooCommerceAdapter } from "./woocommerceAdapter.js";
 
 export interface CatalogRunOptions {
@@ -41,6 +41,8 @@ export interface CatalogRunOptions {
   extractedAt?: string;
   pool?: pg.Pool | null;
   workerId?: string;
+  signal?: AbortSignal;
+  dryRun?: boolean;
 }
 
 export interface CatalogRunOutcome {
@@ -62,6 +64,9 @@ export interface CatalogRunOutcome {
   pageEtags: Record<string, PageEtagEntry>;
   boundaryProductIds: string[];
   errorMessage: string | null;
+  errorCode?: TcgHttpErrorCode | null;
+  retryAfterMs?: number | null;
+  blockedByAccessRestriction?: boolean;
   offers: TcgOffer[];
   offersProcessedCount: number;
   categoryCounts: Record<string, number>;
@@ -251,7 +256,7 @@ export async function runRetailerCatalogIngestion(
     verification = await verifyStorePlatform(entry, http);
   }
 
-  if (options.pool && options.retailerId && !isIndexableDiscoveryStatus(verification.status)) {
+  if (options.pool && options.retailerId && !options.dryRun && !isIndexableDiscoveryStatus(verification.status)) {
     await updateRetailerDiscoveryMetadata(options.retailerId, verification, null, options.pool);
   }
 
@@ -275,6 +280,9 @@ export async function runRetailerCatalogIngestion(
       pageEtags: {},
       boundaryProductIds: [],
       errorMessage: verification.reason,
+      errorCode: verification.status === "BLOCKED" ? "ANTI_BOT_BLOCKED" : null,
+      retryAfterMs: null,
+      blockedByAccessRestriction: verification.status === "BLOCKED",
       offers: [],
       offersProcessedCount: 0,
       categoryCounts: {},
@@ -293,7 +301,7 @@ export async function runRetailerCatalogIngestion(
   let resumeStartPage: number | null = null;
   let checkpointInvalidated = false;
 
-  if (options.pool && options.retailerId) {
+  if (options.pool && options.retailerId && !options.dryRun) {
     const checkpoint = await initOrValidateCatalogCheckpoint(
       {
         retailerId: options.retailerId,
@@ -343,6 +351,7 @@ export async function runRetailerCatalogIngestion(
     selectiveEnrichLimit: options.selectiveEnrichLimit ?? 0,
     collectOffers: options.collectOffers ?? true,
     extractedAt: checkedAt,
+    ...(options.signal ? { signal: options.signal } : {}),
     onPage: async batch => {
       offersProcessedCount += batch.offers.length;
       for (const o of batch.offers) {
@@ -359,7 +368,7 @@ export async function runRetailerCatalogIngestion(
       if (batch.productIds.length > 0 && !batch.repeatedPageDetected) {
         latestBoundaryIds = batch.productIds.slice(-10);
       }
-      if (options.pool && options.retailerId) {
+      if (options.pool && options.retailerId && !options.dryRun) {
         const pageSummary = await persistPageAtomically(options.pool, {
           retailerId: options.retailerId,
           workerId,
@@ -375,7 +384,7 @@ export async function runRetailerCatalogIngestion(
     },
   });
 
-  if (options.pool && options.retailerId) {
+  if (options.pool && options.retailerId && !options.dryRun) {
     await updateRetailerDiscoveryMetadata(
       options.retailerId,
       feed.blockedByAccessRestriction
@@ -394,6 +403,7 @@ export async function runRetailerCatalogIngestion(
   let reconciliationSucceeded = true;
 
   if (
+    !options.signal?.aborted &&
     !isSitemapAdapter &&
     feed.paginationStatus === "EXHAUSTED" &&
     startPage > 1 &&
@@ -401,7 +411,7 @@ export async function runRetailerCatalogIngestion(
   ) {
     reconciliationRan = true;
     const pagesToReconcile = startPage - 1;
-    const recFeed = await shopify.ingestFeed(entry, {
+    const recFeed = await activeAdapter.ingestFeed(entry, {
       endpointUrl,
       currency: verification.currency,
       maxPages: pagesToReconcile,
@@ -410,9 +420,10 @@ export async function runRetailerCatalogIngestion(
       existingPageEtags: feed.pageEtags,
       collectOffers: options.collectOffers ?? true,
       extractedAt: checkedAt,
+      ...(options.signal ? { signal: options.signal } : {}),
       onPage: async batch => {
         reconciledPages++;
-        if (options.pool && options.retailerId) {
+        if (options.pool && options.retailerId && !options.dryRun) {
           const recSummary = await persistPageAtomically(options.pool, {
             retailerId: options.retailerId,
             workerId,
@@ -438,7 +449,7 @@ export async function runRetailerCatalogIngestion(
     }
   }
 
-  if (options.pool && options.retailerId) {
+  if (options.pool && options.retailerId && !options.dryRun) {
     const client = await options.pool.connect();
     let discard = false;
     try {
@@ -528,6 +539,9 @@ export async function runRetailerCatalogIngestion(
     pageEtags: feed.pageEtags,
     boundaryProductIds: feed.boundaryProductIds,
     errorMessage: feed.errorMessage,
+    errorCode: feed.errorCode ?? null,
+    retryAfterMs: feed.retryAfterMs ?? null,
+    blockedByAccessRestriction: feed.blockedByAccessRestriction,
     offers: feed.offers,
     offersProcessedCount: options.collectOffers === false ? offersProcessedCount : feed.offers.length,
     categoryCounts,

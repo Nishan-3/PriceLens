@@ -76,14 +76,25 @@ export async function createScrapeJob(
   input: CreateScrapeJobInput, client: DatabaseExecutor = pool,
 ): Promise<ScrapeJob> {
   const data = validate(schedule, input);
-  const [job] = await jobs(client, `
-    INSERT INTO scrape_jobs AS j (retailer_id, target_url, scheduled_at, next_attempt_at, max_attempts)
-    VALUES ($1, $2, $3, $4, $5)
-    ON CONFLICT ON CONSTRAINT uq_scrape_jobs_schedule DO NOTHING
-    RETURNING ${columns}`,
-    [data.retailerId, data.targetUrl, data.scheduledAt, data.nextAttemptAt ?? data.scheduledAt, data.maxAttempts]);
-  if (!job) throw new DuplicateScrapeJobError("Job already scheduled");
-  return job;
+  try {
+    const [job] = await jobs(client, `
+      INSERT INTO scrape_jobs AS j (retailer_id, target_url, scheduled_at, next_attempt_at, max_attempts)
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT ON CONSTRAINT uq_scrape_jobs_schedule DO NOTHING
+      RETURNING ${columns}`,
+      [data.retailerId, data.targetUrl, data.scheduledAt, data.nextAttemptAt ?? data.scheduledAt, data.maxAttempts]);
+    if (!job) throw new DuplicateScrapeJobError("Job already scheduled");
+    return job;
+  } catch (error) {
+    const pgCode =
+      typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code: unknown }).code)
+        : "";
+    if (pgCode === "23505") {
+      throw new DuplicateScrapeJobError("Active job already scheduled for retailer target");
+    }
+    throw error;
+  }
 }
 
 export async function findScrapeJobById(jobId: ScrapeJobId, client: DatabaseExecutor = pool) {
@@ -170,6 +181,42 @@ export async function failScrapeJob(
 ) {
   return transition(client, `${failure}, error_message = $4`,
     [...ownerParams(input), validate(z.string().trim().min(1), input.errorMessage)]);
+}
+
+const delaySchema = z.int().nonnegative().max(86400 * 7);
+
+export async function failScrapeJobWithDelay(
+  input: ScrapeJobOwnership & { errorMessage: string; retryDelaySeconds: number },
+  client: DatabaseExecutor = pool,
+) {
+  const delaySeconds = validate(delaySchema, input.retryDelaySeconds);
+  const errorMsg = validate(z.string().trim().min(1), input.errorMessage);
+  return transition(
+    client,
+    `${release},
+      status = CASE WHEN j.attempt_count >= j.max_attempts THEN 'FAILED' ELSE 'PENDING' END,
+      finished_at = CASE WHEN j.attempt_count >= j.max_attempts THEN stamp.ts END,
+      next_attempt_at = CASE WHEN j.attempt_count >= j.max_attempts THEN j.next_attempt_at
+        ELSE stamp.ts + $5::int * interval '1 second'
+      END,
+      error_message = $4`,
+    [...ownerParams(input), errorMsg, delaySeconds],
+  );
+}
+
+export async function failScrapeJobTerminal(
+  input: ScrapeJobOwnership & { errorMessage: string },
+  client: DatabaseExecutor = pool,
+) {
+  const errorMsg = validate(z.string().trim().min(1), input.errorMessage);
+  return transition(
+    client,
+    `${release},
+      status = 'FAILED',
+      finished_at = stamp.ts,
+      error_message = $4`,
+    [...ownerParams(input), errorMsg],
+  );
 }
 
 export async function cancelScrapeJob(jobId: ScrapeJobId, client: DatabaseExecutor = pool): Promise<ScrapeJob> {

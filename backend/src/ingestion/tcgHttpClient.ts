@@ -43,6 +43,39 @@ export class TcgHttpError extends Error {
   }
 }
 
+export interface SharedRequestBudget {
+  readonly maxRequests: number | null;
+  readonly used: number;
+  remaining(): number | null;
+  tryConsume(): boolean;
+}
+
+export class RequestBudget implements SharedRequestBudget {
+  private count = 0;
+
+  constructor(readonly maxRequests: number | null) {
+    if (maxRequests !== null && (!Number.isInteger(maxRequests) || maxRequests < 0)) {
+      throw new RangeError("maxRequests must be a non-negative integer or null");
+    }
+  }
+
+  get used(): number {
+    return this.count;
+  }
+
+  remaining(): number | null {
+    return this.maxRequests === null ? null : Math.max(0, this.maxRequests - this.count);
+  }
+
+  tryConsume(): boolean {
+    if (this.maxRequests !== null && this.count >= this.maxRequests) {
+      return false;
+    }
+    this.count++;
+    return true;
+  }
+}
+
 export interface FetchPolicyOptions {
   timeoutMs?: number;
   maxBytes?: number;
@@ -52,7 +85,11 @@ export interface FetchPolicyOptions {
   maxRetries?: number;
   retryBaseDelayMs?: number;
   maxRetryWaitMs?: number;
+  retryJitterRatio?: number;
+  random?: () => number;
   maxRequests?: number | null;
+  requestBudget?: SharedRequestBudget;
+  signal?: AbortSignal;
   allowedHosts?: ReadonlySet<string>;
   userAgent?: string;
   respectRobots?: boolean;
@@ -311,12 +348,56 @@ async function readStreamText(
   return { text: text + decoder.decode(), bytes };
 }
 
+interface SharedHostState {
+  hostNextAllowedAt: Map<string, number>;
+  hostLocks: Map<string, Promise<void>>;
+  hostActiveCount: Map<string, number>;
+  hostWaiters: Map<string, Array<() => void>>;
+  robotsCache: Map<string, RobotsRules | null>;
+}
+
+function createSharedHostState(): SharedHostState {
+  return {
+    hostNextAllowedAt: new Map(),
+    hostLocks: new Map(),
+    hostActiveCount: new Map(),
+    hostWaiters: new Map(),
+    robotsCache: new Map(),
+  };
+}
+
+function throwIfAborted(signal: AbortSignal | undefined, url: string): void {
+  if (signal?.aborted) {
+    throw new TcgHttpError("NETWORK", "Request aborted by shutdown signal", url, undefined, null, signal.reason);
+  }
+}
+
+async function sleepWithAbort(ms: number, signal: AbortSignal | undefined, url: string): Promise<void> {
+  if (ms <= 0) {
+    throwIfAborted(signal, url);
+    return;
+  }
+  throwIfAborted(signal, url);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new TcgHttpError("NETWORK", "Request aborted by shutdown signal", url, undefined, null, signal?.reason));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export class PoliteHttpClient {
-  private readonly hostNextAllowedAt = new Map<string, number>();
-  private readonly hostLocks = new Map<string, Promise<void>>();
-  private readonly hostActiveCount = new Map<string, number>();
-  private readonly hostWaiters = new Map<string, Array<() => void>>();
-  private readonly robotsCache = new Map<string, RobotsRules | null>();
+  private readonly hostNextAllowedAt: Map<string, number>;
+  private readonly hostLocks: Map<string, Promise<void>>;
+  private readonly hostActiveCount: Map<string, number>;
+  private readonly hostWaiters: Map<string, Array<() => void>>;
+  private readonly robotsCache: Map<string, RobotsRules | null>;
+  private readonly sharedState: SharedHostState;
   private metrics: HttpClientMetrics = {
     requestsSent: 0,
     responses2xx: 0,
@@ -328,7 +409,40 @@ export class PoliteHttpClient {
     transientErrors: 0,
   };
 
-  constructor(private readonly defaults: FetchPolicyOptions = {}) {}
+  constructor(
+    private readonly defaults: FetchPolicyOptions = {},
+    sharedState?: SharedHostState,
+  ) {
+    this.sharedState = sharedState ?? createSharedHostState();
+    this.hostNextAllowedAt = this.sharedState.hostNextAllowedAt;
+    this.hostLocks = this.sharedState.hostLocks;
+    this.hostActiveCount = this.sharedState.hostActiveCount;
+    this.hostWaiters = this.sharedState.hostWaiters;
+    this.robotsCache = this.sharedState.robotsCache;
+  }
+
+  /**
+   * Returns a scoped client sharing host concurrency, cooldowns, and robots.txt cache
+   * with this client while applying job- or retailer-specific budgets and policy overrides.
+   */
+  createScopedClient(overrides: FetchPolicyOptions = {}): PoliteHttpClient {
+    return new PoliteHttpClient({ ...this.defaults, ...overrides }, this.sharedState);
+  }
+
+  getHostCooldownRemainingMs(hostOrUrl: string): number {
+    let host = hostOrUrl;
+    try {
+      if (hostOrUrl.includes("://")) {
+        host = normalizeHost(new URL(hostOrUrl).hostname);
+      } else {
+        host = normalizeHost(hostOrUrl);
+      }
+    } catch {
+      host = normalizeHost(hostOrUrl);
+    }
+    const nextAt = this.hostNextAllowedAt.get(host) ?? 0;
+    return Math.max(0, nextAt - Date.now());
+  }
 
   getMetrics(): HttpClientMetrics {
     return { ...this.metrics };
@@ -398,7 +512,7 @@ export class PoliteHttpClient {
       const allowedAt = this.hostNextAllowedAt.get(host) ?? 0;
       const waitMs = Math.max(0, allowedAt - now);
       if (waitMs > 0) {
-        await new Promise(resolve => setTimeout(resolve, waitMs));
+        await sleepWithAbort(waitMs, undefined, host);
       }
       this.hostNextAllowedAt.set(host, Date.now() + minDelayMs);
     } finally {
@@ -449,10 +563,18 @@ export class PoliteHttpClient {
 
     let currentUrl = validateUrl(targetUrl, merged.allowedHosts);
     for (let hop = 0; hop <= maxRedirects; hop++) {
+      throwIfAborted(merged.signal, currentUrl.href);
       if (merged.maxRequests != null && this.metrics.requestsSent >= merged.maxRequests) {
         throw new TcgHttpError(
           "BUDGET_EXCEEDED",
           `HTTP request budget exhausted (${merged.maxRequests})`,
+          currentUrl.href,
+        );
+      }
+      if (merged.requestBudget && merged.requestBudget.remaining() === 0) {
+        throw new TcgHttpError(
+          "BUDGET_EXCEEDED",
+          `Shared request budget exhausted (${merged.requestBudget.maxRequests})`,
           currentUrl.href,
         );
       }
@@ -464,11 +586,19 @@ export class PoliteHttpClient {
       await this.acquireHostConcurrency(host, maxConcurrentPerHost);
       try {
         await this.scheduleHostSlot(host, delayMs);
+        throwIfAborted(merged.signal, currentUrl.href);
 
         if (merged.maxRequests != null && this.metrics.requestsSent >= merged.maxRequests) {
           throw new TcgHttpError(
             "BUDGET_EXCEEDED",
             `HTTP request budget exhausted (${merged.maxRequests})`,
+            currentUrl.href,
+          );
+        }
+        if (merged.requestBudget && !merged.requestBudget.tryConsume()) {
+          throw new TcgHttpError(
+            "BUDGET_EXCEEDED",
+            `Shared request budget exhausted (${merged.requestBudget.maxRequests})`,
             currentUrl.href,
           );
         }
@@ -483,6 +613,8 @@ export class PoliteHttpClient {
         }
 
         const controller = new AbortController();
+        const onParentAbort = () => controller.abort(merged.signal?.reason);
+        merged.signal?.addEventListener("abort", onParentAbort, { once: true });
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
           this.metrics.requestsSent++;
@@ -588,6 +720,7 @@ export class PoliteHttpClient {
           );
         } finally {
           clearTimeout(timer);
+          merged.signal?.removeEventListener("abort", onParentAbort);
           controller.abort();
         }
       } finally {
@@ -605,24 +738,36 @@ export class PoliteHttpClient {
     const maxRetries = Math.max(0, merged.maxRetries ?? DEFAULT_MAX_RETRIES);
     const baseDelayMs = Math.max(1, merged.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_MS);
     const maxWaitMs = Math.max(baseDelayMs, merged.maxRetryWaitMs ?? DEFAULT_MAX_RETRY_WAIT_MS);
+    const jitterRatio = Math.min(1, Math.max(0, merged.retryJitterRatio ?? 0.25));
+    const randomFn = merged.random ?? Math.random;
 
     let attempt = 0;
     while (true) {
+      throwIfAborted(merged.signal, targetUrl);
       try {
         return await this.rawFetchOnce(targetUrl, merged);
       } catch (error) {
-        if (!(error instanceof TcgHttpError) || !isTransientHttpError(error.code) || attempt >= maxRetries) {
+        if (
+          merged.signal?.aborted ||
+          !(error instanceof TcgHttpError) ||
+          !isTransientHttpError(error.code) ||
+          attempt >= maxRetries
+        ) {
           throw error;
         }
         attempt++;
         this.metrics.retriesCount++;
-        const backoffMs = Math.min(maxWaitMs, baseDelayMs * 2 ** (attempt - 1));
+        const expMs = Math.min(maxWaitMs, baseDelayMs * 2 ** (attempt - 1));
+        const jitterSpan = expMs * jitterRatio;
+        const jitteredMs = Math.round(
+          Math.min(maxWaitMs, Math.max(0, expMs - jitterSpan + randomFn() * 2 * jitterSpan)),
+        );
         const retryAfterMs = parseRetryAfterMs(error.retryAfter, maxWaitMs);
-        const waitMs = Math.max(backoffMs, retryAfterMs ?? 0);
+        const waitMs = Math.max(jitteredMs, retryAfterMs ?? 0);
         const host = normalizeHost(new URL(error.url).hostname);
         this.bumpHostCooldown(host, waitMs);
         this.metrics.rateLimitWaitMs += waitMs;
-        await new Promise(resolve => setTimeout(resolve, waitMs));
+        await sleepWithAbort(waitMs, merged.signal, error.url);
       }
     }
   }

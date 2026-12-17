@@ -42,8 +42,12 @@ jobs:
       - name: Build backend
         run: npm run build
 
-      - name: Run tests
-        run: npm test
+      - name: Run offline unit and metrics tests
+        run: |
+          npm test
+          npm run test:tcg
+          npm run test:metrics
+          npm run metrics:validate
 
   postgres:
     runs-on: ubuntu-latest
@@ -92,10 +96,21 @@ jobs:
           SQL
           echo "DATABASE_URL=postgresql://pricelens_ci:$password@127.0.0.1:$DB_PORT/pricelens_test" >> "$GITHUB_ENV"
 
-      - name: Apply migration and check schema constraints
+      - name: Apply migrations 001-008 and check schema constraints
         run: |
           psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/001_initial_schema.sql
           psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/database/test_initial_schema.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/002_pokemon_cards.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/database/test_pokemon_schema.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/003_multi_tcg_catalog.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/database/test_multi_tcg_schema.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/004_ingestion_optimization.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/database/test_ingestion_optimization.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/005_universal_catalog.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/database/test_universal_catalog.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/006_discovery_status_generic.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/007_refresh_scheduler.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/008_search_indexes.sql
 
       - name: Verify connection and repositories
         run: |
@@ -107,7 +122,12 @@ jobs:
           npm run test:repo:scrape-jobs
           npm run test:repo:price-history
 
-      - name: Verify persistence and database comparison
+      - name: Verify persistence, APIs, scheduler and TCG suites
         run: |
           npm run test:persistence
           npm run demo:db
+          npm run test:api:products
+          npm run test:api:cards
+          npm run test:scheduler
+          npm run test:tcg:comparison
+          npm run test:tcg:db
