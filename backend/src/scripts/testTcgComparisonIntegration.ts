@@ -1,6 +1,7 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -27,7 +28,8 @@ function findPsql(): string {
   throw new Error("psql binary not found");
 }
 
-function applySqlFile(psql: string, base: URL, dbName: string, relPath: string): void {
+function applySqlFile(psql: string, base: URL, schema: string, relPath: string): void {
+  const dbName = decodeURIComponent(base.pathname.slice(1));
   const res = spawnSync(psql, ["-X", "-v", "ON_ERROR_STOP=1", "-f", path.join(backendRoot, relPath)], {
     encoding: "utf8",
     env: {
@@ -37,6 +39,7 @@ function applySqlFile(psql: string, base: URL, dbName: string, relPath: string):
       PGUSER: decodeURIComponent(base.username),
       PGPASSWORD: decodeURIComponent(base.password),
       PGDATABASE: dbName,
+      PGOPTIONS: `-c search_path=${schema}`,
     },
   });
   if (res.status !== 0) throw new Error(`Failed executing ${relPath}: ${res.stderr}`);
@@ -190,24 +193,19 @@ assert.deepEqual(
 assert.equal(cmpWithShipping.lowestTotalCents, 13900);
 console.log("PASS offline comparison assertions on verified pair and negative controls");
 
-// 2. Disposable DB persistence integration: same canonical printing/variant, page separation, idempotent re-ingestion.
+// 2. Disposable schema persistence integration: same canonical printing/variant, page separation, idempotent re-ingestion.
 const baseUrl = new URL(process.env.DATABASE_URL!);
-const dbName = `pricelens_cmp_int_${Date.now()}`;
-const adminUrl = new URL(baseUrl);
-adminUrl.pathname = "/postgres";
-const admin = new pg.Client({ connectionString: adminUrl.href });
-await admin.connect();
-await admin.query(`CREATE DATABASE ${dbName}`);
-
+const schema = `pricelens_cmp_int_${randomUUID().replaceAll("-", "")}`;
 const testUrl = new URL(baseUrl);
-testUrl.pathname = `/${dbName}`;
+testUrl.searchParams.set("options", `-c search_path=${schema}`);
 const pool = new pg.Pool({ connectionString: testUrl.href });
+await pool.query(`CREATE SCHEMA ${schema}`);
 
 try {
   const psql = findPsql();
-  applySqlFile(psql, baseUrl, dbName, "migrations/001_initial_schema.sql");
-  applySqlFile(psql, baseUrl, dbName, "migrations/002_pokemon_cards.sql");
-  applySqlFile(psql, baseUrl, dbName, "migrations/003_multi_tcg_catalog.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/001_initial_schema.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/002_pokemon_cards.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/003_multi_tcg_catalog.sql");
 
   const expectedUnique = loadRetailerDirectory([retailerSourcePath]).deduplicatedCount;
   const imported = await importRetailerDirectoryToDb([retailerSourcePath], pool);
@@ -258,9 +256,8 @@ try {
 
   console.log("PASS disposable DB resolution, variant separation, and idempotent re-ingestion");
 } finally {
+  await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   await pool.end();
-  await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
-  await admin.end();
 }
 
 console.log("All TCG comparison integration tests passed.");
