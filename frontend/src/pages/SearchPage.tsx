@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Filter, LayoutGrid, List, RotateCcw, X } from "lucide-react";
@@ -68,15 +68,23 @@ export function SearchPage() {
   // Local text input state synced with URL and debounced before updating URL.
   const [searchInput, setSearchInput] = useState(urlParams.q ?? "");
   const debouncedSearch = useDebouncedValue(searchInput, 300);
+  const prevDebouncedRef = useRef(debouncedSearch);
 
   useEffect(() => {
     setSearchInput(urlParams.q ?? "");
   }, [urlParams.q]);
 
   useEffect(() => {
+    if (prevDebouncedRef.current === debouncedSearch) {
+      return;
+    }
+    prevDebouncedRef.current = debouncedSearch;
+
     const trimmed = debouncedSearch.trim().replace(/\s+/g, " ");
     const currentQ = urlParams.q ?? "";
     if (trimmed === currentQ) return;
+    if (trimmed !== searchInput.trim().replace(/\s+/g, " ")) return;
+
     setSearchParams(prev => {
       const next = new URLSearchParams(prev);
       if (trimmed) next.set("q", trimmed);
@@ -84,7 +92,7 @@ export function SearchPage() {
       next.set("page", "1");
       return next;
     }, { replace: true });
-  }, [debouncedSearch, urlParams.q, setSearchParams]);
+  }, [debouncedSearch, searchInput, urlParams.q, setSearchParams]);
 
   // Local price dollar inputs synced from URL cents
   const [minDollars, setMinDollars] = useState(

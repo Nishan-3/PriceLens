@@ -153,6 +153,9 @@ export function SearchBar({
       event.preventDefault();
       if (!isOpen) {
         setIsOpen(true);
+        if (suggestions.length > 0) {
+          setActiveIndex(0);
+        }
         return;
       }
       if (suggestions.length > 0) {
@@ -162,8 +165,13 @@ export function SearchBar({
     }
 
     if (event.key === "ArrowUp") {
-      if (!isOpen || suggestions.length === 0) return;
+      if (suggestions.length === 0) return;
       event.preventDefault();
+      if (!isOpen) {
+        setIsOpen(true);
+        setActiveIndex(suggestions.length - 1);
+        return;
+      }
       setActiveIndex(prev =>
         prev <= 0 ? suggestions.length - 1 : prev - 1,
       );
