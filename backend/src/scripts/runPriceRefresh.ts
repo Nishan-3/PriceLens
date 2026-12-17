@@ -21,6 +21,10 @@ const dryRun = args.includes("--dry-run");
 const force = args.includes("--force");
 const executeLive = args.includes("--execute");
 const retailerSlug = stringFlag("--retailer");
+const retailerSlugsRaw = stringFlag("--retailers");
+const retailerSlugs = retailerSlugsRaw
+  ? retailerSlugsRaw.split(",").map(s => s.trim()).filter(Boolean)
+  : undefined;
 const maxRetailers = intFlag("--max-retailers", 5);
 const concurrency = Math.min(4, intFlag("--concurrency", 2));
 const maxPagesPerRetailer = intFlag("--max-pages", 5);
@@ -60,6 +64,7 @@ try {
     dryRun,
     force,
     ...(retailerSlug !== undefined ? { retailerSlug } : {}),
+    ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),
     maxRetailers,
     concurrency,
     maxPagesPerRetailer,
@@ -75,6 +80,7 @@ try {
         recoveredExpiredJobs: summary.recoveredExpiredJobs,
         plannedCount: summary.plannedCount,
         enqueuedJobs: summary.enqueuedJobs,
+        reclaimedPendingJobs: summary.reclaimedPendingJobs,
         duplicateJobsPrevented: summary.duplicateJobsPrevented,
         processedJobs: summary.processedJobs,
         succeededJobs: summary.succeededJobs,

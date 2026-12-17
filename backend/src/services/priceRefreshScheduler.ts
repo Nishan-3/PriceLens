@@ -56,7 +56,10 @@ export interface RetailerRefreshCandidate {
   consecutiveFailures: number;
   refreshMaxRequests: number | null;
   refreshMaxConcurrency: number;
-  hasActiveJob: boolean;
+  hasRunningJob: boolean;
+  pendingJobId: string | null;
+  pendingJobScheduledAt: Date | null;
+  pendingJobNextAttemptAt: Date | null;
 }
 
 export interface RefreshPlanEntry {
@@ -64,7 +67,7 @@ export interface RefreshPlanEntry {
   slug: string;
   name: string;
   targetUrl: string | null;
-  action: "ENQUEUE" | "SKIP_PAUSED" | "SKIP_NOT_DUE" | "SKIP_ACTIVE_JOB" | "SKIP_NOT_INDEXABLE";
+  action: "ENQUEUE" | "RECLAIM_PENDING" | "SKIP_PAUSED" | "SKIP_NOT_DUE" | "SKIP_ACTIVE_JOB" | "SKIP_NOT_INDEXABLE";
   reason: string;
   refreshIntervalHours: number;
   nextRefreshAt: string | null;
@@ -77,6 +80,9 @@ export interface RetailerRefreshExecutionResult {
   status: "SUCCEEDED" | "PARTIAL" | "RATE_LIMITED" | "PAUSED_ACCESS_DENIED" | "RETRY_SCHEDULED" | "FAILED" | "DRY_RUN";
   pagesFetched: number;
   notModifiedPages: number;
+  requestsSent: number;
+  http304Count: number;
+  failedRequests: number;
   offersProcessed: number;
   priceHistoryWritten: number;
   unchangedSnapshotsSkipped: number;
@@ -93,6 +99,7 @@ export interface PriceRefreshCycleSummary {
   recoveredExpiredJobs: number;
   plannedCount: number;
   enqueuedJobs: number;
+  reclaimedPendingJobs: number;
   duplicateJobsPrevented: number;
   processedJobs: number;
   succeededJobs: number;
@@ -111,6 +118,7 @@ export interface PriceRefreshSchedulerOptions {
   dryRun?: boolean;
   force?: boolean;
   retailerSlug?: string;
+  retailerSlugs?: string[];
   retailerId?: string;
   maxRetailers?: number;
   concurrency?: number;
@@ -195,7 +203,11 @@ export async function configureRetailerRefreshPolicy(
 
 export async function loadRetailerRefreshCandidates(
   db: QueryExecutor,
-  filter: { retailerId?: string | undefined; retailerSlug?: string | undefined } = {},
+  filter: {
+    retailerId?: string | undefined;
+    retailerSlug?: string | undefined;
+    retailerSlugs?: readonly string[] | undefined;
+  } = {},
 ): Promise<RetailerRefreshCandidate[]> {
   const conditions: string[] = [`r.is_active = TRUE`];
   const params: unknown[] = [];
@@ -207,6 +219,10 @@ export async function loadRetailerRefreshCandidates(
   if (filter.retailerSlug !== undefined) {
     params.push(filter.retailerSlug.trim().toLowerCase());
     conditions.push(`r.slug = $${params.length}`);
+  }
+  if (filter.retailerSlugs !== undefined && filter.retailerSlugs.length > 0) {
+    params.push(filter.retailerSlugs.map(s => s.trim().toLowerCase()));
+    conditions.push(`r.slug = ANY($${params.length}::text[])`);
   }
 
   const { rows } = await db.query<{
@@ -231,7 +247,10 @@ export async function loadRetailerRefreshCandidates(
     consecutive_failures: number;
     refresh_max_requests: number | null;
     refresh_max_concurrency: number;
-    has_active_job: boolean;
+    has_running_job: boolean;
+    pending_job_id: string | null;
+    pending_job_scheduled_at: Date | null;
+    pending_job_next_attempt_at: Date | null;
   }>(
     `SELECT
        r.id::text AS retailer_id,
@@ -257,9 +276,21 @@ export async function loadRetailerRefreshCandidates(
        r.refresh_max_concurrency,
        EXISTS (
          SELECT 1 FROM scrape_jobs j
-         WHERE j.retailer_id = r.id AND j.status IN ('PENDING', 'RUNNING')
-       ) AS has_active_job
+         WHERE j.retailer_id = r.id AND j.status = 'RUNNING'
+       ) AS has_running_job,
+       pj.id::text AS pending_job_id,
+       pj.scheduled_at AS pending_job_scheduled_at,
+       pj.next_attempt_at AS pending_job_next_attempt_at
      FROM retailers r
+     LEFT JOIN LATERAL (
+       SELECT j.id, j.scheduled_at, j.next_attempt_at
+       FROM scrape_jobs j
+       WHERE j.retailer_id = r.id
+         AND j.status = 'PENDING'
+         AND j.attempt_count < j.max_attempts
+       ORDER BY j.next_attempt_at ASC, j.id ASC
+       LIMIT 1
+     ) pj ON TRUE
      WHERE ${conditions.join(" AND ")}
      ORDER BY r.next_refresh_at ASC NULLS FIRST, r.id ASC`,
     params,
@@ -287,7 +318,10 @@ export async function loadRetailerRefreshCandidates(
     consecutiveFailures: row.consecutive_failures,
     refreshMaxRequests: row.refresh_max_requests,
     refreshMaxConcurrency: row.refresh_max_concurrency,
-    hasActiveJob: row.has_active_job,
+    hasRunningJob: row.has_running_job,
+    pendingJobId: row.pending_job_id,
+    pendingJobScheduledAt: row.pending_job_scheduled_at,
+    pendingJobNextAttemptAt: row.pending_job_next_attempt_at,
   }));
 }
 
@@ -333,14 +367,14 @@ function evaluateCandidatePlan(
 ): RefreshPlanEntry {
   const targetUrl = candidate.discoveryEndpoint ?? candidate.feedUrl ?? candidate.catalogUrl ?? candidate.baseUrl;
 
-  if (candidate.hasActiveJob) {
+  if (candidate.hasRunningJob) {
     return {
       retailerId: candidate.retailerId,
       slug: candidate.slug,
       name: candidate.name,
       targetUrl,
       action: "SKIP_ACTIVE_JOB",
-      reason: "Active PENDING or RUNNING refresh job already exists",
+      reason: "Active RUNNING refresh job already in progress",
       refreshIntervalHours: candidate.refreshIntervalHours,
       nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
     };
@@ -380,6 +414,39 @@ function evaluateCandidatePlan(
       targetUrl,
       action: "SKIP_NOT_INDEXABLE",
       reason: `Discovery status is ${candidate.discoveryStatus}`,
+      refreshIntervalHours: candidate.refreshIntervalHours,
+      nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
+    };
+  }
+
+  if (candidate.pendingJobId !== null) {
+    if (
+      (candidate.pendingJobNextAttemptAt && candidate.pendingJobNextAttemptAt > now) ||
+      (candidate.pendingJobScheduledAt && candidate.pendingJobScheduledAt > now)
+    ) {
+      const waitUntil =
+        candidate.pendingJobNextAttemptAt && candidate.pendingJobNextAttemptAt > now
+          ? candidate.pendingJobNextAttemptAt
+          : candidate.pendingJobScheduledAt!;
+      return {
+        retailerId: candidate.retailerId,
+        slug: candidate.slug,
+        name: candidate.name,
+        targetUrl: candidate.discoveryEndpoint,
+        action: "SKIP_ACTIVE_JOB",
+        reason: `Pending retry scheduled at ${waitUntil.toISOString()}`,
+        refreshIntervalHours: candidate.refreshIntervalHours,
+        nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
+      };
+    }
+
+    return {
+      retailerId: candidate.retailerId,
+      slug: candidate.slug,
+      name: candidate.name,
+      targetUrl: candidate.discoveryEndpoint,
+      action: "RECLAIM_PENDING",
+      reason: `Reclaiming due pending job ${candidate.pendingJobId}`,
       refreshIntervalHours: candidate.refreshIntervalHours,
       nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
     };
@@ -461,11 +528,14 @@ export async function runPriceRefreshCycle(
   const candidates = await loadRetailerRefreshCandidates(pool, {
     retailerId: options.retailerId,
     retailerSlug: options.retailerSlug,
+    retailerSlugs: options.retailerSlugs,
   });
 
   const now = nowFn();
   const fullPlan = candidates.map(c => evaluateCandidatePlan(c, now, force));
-  const dueEntries = fullPlan.filter(p => p.action === "ENQUEUE").slice(0, maxRetailers);
+  const dueEntries = fullPlan
+    .filter(p => p.action === "ENQUEUE" || p.action === "RECLAIM_PENDING")
+    .slice(0, maxRetailers);
   const candidateById = new Map(candidates.map(c => [c.retailerId, c]));
 
   const summary: PriceRefreshCycleSummary = {
@@ -474,6 +544,7 @@ export async function runPriceRefreshCycle(
     recoveredExpiredJobs,
     plannedCount: dueEntries.length,
     enqueuedJobs: 0,
+    reclaimedPendingJobs: 0,
     duplicateJobsPrevented: 0,
     processedJobs: 0,
     succeededJobs: 0,
@@ -498,6 +569,9 @@ export async function runPriceRefreshCycle(
         status: "DRY_RUN",
         pagesFetched: 0,
         notModifiedPages: 0,
+        requestsSent: 0,
+        http304Count: 0,
+        failedRequests: 0,
         offersProcessed: 0,
         priceHistoryWritten: 0,
         unchangedSnapshotsSkipped: 0,
@@ -511,8 +585,8 @@ export async function runPriceRefreshCycle(
     return summary;
   }
 
-  // 3. Enqueue one refresh job per due retailer (DB partial unique index prevents duplicates).
-  const enqueuedJobs: Array<{ job: ScrapeJob; candidate: RetailerRefreshCandidate }> = [];
+  // 3. Enqueue one refresh job per due retailer or reclaim an existing due PENDING job.
+  const workQueue: Array<{ jobId: string | null; candidate: RetailerRefreshCandidate }> = [];
   for (const planEntry of dueEntries) {
     if (options.signal?.aborted) {
       summary.aborted = true;
@@ -520,6 +594,13 @@ export async function runPriceRefreshCycle(
     }
     const candidate = candidateById.get(planEntry.retailerId);
     if (!candidate?.discoveryEndpoint) continue;
+
+    if (planEntry.action === "RECLAIM_PENDING" && candidate.pendingJobId) {
+      summary.reclaimedPendingJobs++;
+      workQueue.push({ jobId: candidate.pendingJobId, candidate });
+      continue;
+    }
+
     try {
       const job = await createScrapeJob(
         {
@@ -532,30 +613,33 @@ export async function runPriceRefreshCycle(
         pool,
       );
       summary.enqueuedJobs++;
-      enqueuedJobs.push({ job, candidate });
+      workQueue.push({ jobId: job.id, candidate });
     } catch (error) {
       if (error instanceof DuplicateScrapeJobError) {
         summary.duplicateJobsPrevented++;
+        // If a due PENDING job exists from a concurrent enqueue, claimNextScrapeJob will still safely fence it.
+        workQueue.push({ jobId: null, candidate });
         continue;
       }
       throw error;
     }
   }
 
-  // Shared per-retailer request budgets so concurrent workers respect the same retailer quota.
+  // Shared per-retailer request budgets capped by the cycle's defaultMaxRequestsPerRetailer.
   const budgetsByRetailer = new Map<string, RequestBudget>();
-  for (const { candidate } of enqueuedJobs) {
+  for (const { candidate } of workQueue) {
     if (!budgetsByRetailer.has(candidate.retailerId)) {
-      budgetsByRetailer.set(
-        candidate.retailerId,
-        new RequestBudget(candidate.refreshMaxRequests ?? defaultMaxRequests),
-      );
+      const effectiveBudget =
+        candidate.refreshMaxRequests !== null
+          ? Math.min(candidate.refreshMaxRequests, defaultMaxRequests)
+          : defaultMaxRequests;
+      budgetsByRetailer.set(candidate.retailerId, new RequestBudget(effectiveBudget));
     }
   }
 
   // 4. Process claimed jobs with bounded worker concurrency and lease renewal.
-  const workerCount = Math.min(concurrency, Math.max(1, enqueuedJobs.length));
-  const workerIndices = Array.from({ length: enqueuedJobs.length }, (_, i) => i);
+  const workerCount = Math.min(concurrency, Math.max(1, workQueue.length));
+  const workerIndices = Array.from({ length: workQueue.length }, (_, i) => i);
 
   const workerResults = await runWithBoundedConcurrency(
     workerIndices,
@@ -566,13 +650,13 @@ export async function runPriceRefreshCycle(
         return null;
       }
 
-      const target = enqueuedJobs[idx]!;
+      const target = workQueue[idx]!;
       const claim = await claimNextScrapeJob(
         {
           workerId: `${workerId}-w${idx}`,
           leaseSeconds,
           retailerId: target.candidate.retailerId,
-          jobId: target.job.id,
+          ...(target.jobId ? { jobId: target.jobId } : {}),
         },
         pool,
       );
@@ -600,6 +684,9 @@ export async function runPriceRefreshCycle(
           status: "FAILED",
           pagesFetched: 0,
           notModifiedPages: 0,
+          requestsSent: 0,
+          http304Count: 0,
+          failedRequests: 0,
           offersProcessed: 0,
           priceHistoryWritten: 0,
           unchangedSnapshotsSkipped: 0,
@@ -624,13 +711,14 @@ export async function runPriceRefreshCycle(
       }, renewIntervalMs);
       leaseTimer.unref();
 
+      const budget = budgetsByRetailer.get(candidate.retailerId)!;
+      const scopedHttp = baseHttpClient.createScopedClient({
+        maxConcurrentPerHost: Math.min(candidate.refreshMaxConcurrency, concurrency),
+        requestBudget: budget,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+
       try {
-        const budget = budgetsByRetailer.get(candidate.retailerId)!;
-        const scopedHttp = baseHttpClient.createScopedClient({
-          maxConcurrentPerHost: candidate.refreshMaxConcurrency,
-          requestBudget: budget,
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
         const shopify = new ShopifyAdapter(scopedHttp);
 
         const outcome = await runRetailerCatalogIngestion(entry, scopedHttp, shopify, {
@@ -638,13 +726,18 @@ export async function runPriceRefreshCycle(
           cachedDiscovery: toCachedDiscovery(candidate),
           skipDiscoveryIfCached: true,
           maxPages: maxPagesPerRetailer,
-          pageSize: candidate.preferredPageSize ?? defaultPageSize,
+          pageSize: Math.min(candidate.preferredPageSize ?? defaultPageSize, defaultPageSize),
           collectOffers: false,
           extractedAt: nowFn().toISOString(),
           pool,
           workerId: claim.workerId,
           ...(options.signal ? { signal: options.signal } : {}),
         });
+
+        const httpMetrics = scopedHttp.getMetrics();
+        const requestsSent = httpMetrics.requestsSent;
+        const http304Count = httpMetrics.responses304;
+        const failedRequests = httpMetrics.blockedErrors + httpMetrics.transientErrors;
 
         const errorCode = outcome.errorCode ?? null;
         if (isAccessDenialOutcome(outcome)) {
@@ -674,6 +767,9 @@ export async function runPriceRefreshCycle(
             status: "PAUSED_ACCESS_DENIED",
             pagesFetched: outcome.pagesFetched,
             notModifiedPages: outcome.notModifiedPages,
+            requestsSent,
+            http304Count,
+            failedRequests,
             offersProcessed: outcome.offersProcessedCount,
             priceHistoryWritten: outcome.persistence.priceHistoryWritten,
             unchangedSnapshotsSkipped: outcome.persistence.unchangedSnapshotsSkipped,
@@ -725,6 +821,9 @@ export async function runPriceRefreshCycle(
             status: updatedJob.status === "FAILED" ? "FAILED" : "RATE_LIMITED",
             pagesFetched: outcome.pagesFetched,
             notModifiedPages: outcome.notModifiedPages,
+            requestsSent,
+            http304Count,
+            failedRequests,
             offersProcessed: outcome.offersProcessedCount,
             priceHistoryWritten: outcome.persistence.priceHistoryWritten,
             unchangedSnapshotsSkipped: outcome.persistence.unchangedSnapshotsSkipped,
@@ -778,6 +877,9 @@ export async function runPriceRefreshCycle(
             status: updatedJob.status === "FAILED" ? "FAILED" : "RETRY_SCHEDULED",
             pagesFetched: outcome.pagesFetched,
             notModifiedPages: outcome.notModifiedPages,
+            requestsSent,
+            http304Count,
+            failedRequests,
             offersProcessed: outcome.offersProcessedCount,
             priceHistoryWritten: outcome.persistence.priceHistoryWritten,
             unchangedSnapshotsSkipped: outcome.persistence.unchangedSnapshotsSkipped,
@@ -813,6 +915,9 @@ export async function runPriceRefreshCycle(
           status: isPartial ? "PARTIAL" : "SUCCEEDED",
           pagesFetched: outcome.pagesFetched,
           notModifiedPages: outcome.notModifiedPages,
+          requestsSent,
+          http304Count,
+          failedRequests,
           offersProcessed: outcome.offersProcessedCount,
           priceHistoryWritten: outcome.persistence.priceHistoryWritten,
           unchangedSnapshotsSkipped: outcome.persistence.unchangedSnapshotsSkipped,
@@ -848,6 +953,7 @@ export async function runPriceRefreshCycle(
            WHERE id = $1::bigint`,
           [candidate.retailerId, message, delaySeconds],
         ).catch(() => {});
+          const catchHttp = scopedHttp.getMetrics();
         return {
           retailerId: candidate.retailerId,
           slug: candidate.slug,
@@ -855,6 +961,9 @@ export async function runPriceRefreshCycle(
           status: "RETRY_SCHEDULED",
           pagesFetched: 0,
           notModifiedPages: 0,
+          requestsSent: catchHttp.requestsSent,
+          http304Count: catchHttp.responses304,
+          failedRequests: catchHttp.blockedErrors + catchHttp.transientErrors,
           offersProcessed: 0,
           priceHistoryWritten: 0,
           unchangedSnapshotsSkipped: 0,
