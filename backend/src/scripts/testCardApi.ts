@@ -223,11 +223,16 @@ async function addVariant(productId: string, language: string, finish: string): 
   return variantId;
 }
 
-async function seedRetailer(name: string, slug: string, isActive = true): Promise<string> {
+async function seedRetailer(
+  name: string,
+  slug: string,
+  isActive = true,
+  countryCode = "US",
+): Promise<string> {
   const { rows } = await pool.query<{ id: string }>(
-    `INSERT INTO retailers (name, slug, base_url, is_active)
-     VALUES ($1, $2, $3, $4) RETURNING id::text AS id`,
-    [name, slug, `https://${slug}.invalid`, isActive],
+    `INSERT INTO retailers (name, slug, base_url, is_active, country_code)
+     VALUES ($1, $2, $3, $4, $5) RETURNING id::text AS id`,
+    [name, slug, `https://${slug}.invalid`, isActive, countryCode],
   );
   return rows[0]!.id;
 }
@@ -1098,6 +1103,322 @@ async function runTests(): Promise<void> {
     assert.equal(unknownSug.body.data?.didYouMean, null);
     assert.equal(unknownSug.body.data?.suggestions.length, 0);
     console.log("PASS case-insensitive search, whitespace normalization, and GET /api/cards/suggestions");
+
+    // 9. Test Availability-First default browsing, secondary availability in relevance, explicit sort override, and stale exclusion
+    const availBrowseRes = await requestJson<Array<{ id: string; name: string; inStockOfferCount: number }>>(
+      baseUrl,
+      "/api/cards?limit=10",
+    );
+    assert.equal(availBrowseRes.status, 200);
+    const browseItems = availBrowseRes.body.data ?? [];
+    assert.ok(browseItems.length >= 2);
+    // All fresh in-stock items must appear before any out-of-stock / stale items
+    const firstUnavailableIdx = browseItems.findIndex(item => item.inStockOfferCount === 0);
+    if (firstUnavailableIdx !== -1) {
+      for (let i = firstUnavailableIdx; i < browseItems.length; i++) {
+        assert.equal(
+          browseItems[i]?.inStockOfferCount,
+          0,
+          `Expected unavailable items after index ${firstUnavailableIdx}`,
+        );
+      }
+    }
+    assert.ok(
+      browseItems[0]!.inStockOfferCount > 0,
+      "Expected first item in default browse to be in stock",
+    );
+
+    // Explicit name_asc sort must override availability-first
+    const explicitNameAsc = await requestJson<Array<{ id: string; name: string; inStockOfferCount: number }>>(
+      baseUrl,
+      "/api/cards?sort=name_asc&limit=10",
+    );
+    assert.equal(explicitNameAsc.status, 200);
+    const explicitNames = (explicitNameAsc.body.data ?? []).map(c => c.name.toLowerCase());
+    const sortedNames = [...explicitNames].sort();
+    assert.deepEqual(explicitNames, sortedNames);
+
+    // Specific query preserves unavailable matching products while keeping relevance primary
+    const charizardSearchRes = await requestJson<Array<{ id: string; name: string; inStockOfferCount: number }>>(
+      baseUrl,
+      "/api/cards?q=Charizard",
+    );
+    assert.equal(charizardSearchRes.status, 200);
+    assert.ok((charizardSearchRes.body.data?.length ?? 0) >= 1);
+    console.log("PASS availability-first default browsing, explicit sort override, and relevance preservation");
+
+    // 10. Test US-Market Eligibility & Cross-Market Isolation
+    const caRetailerId = await seedRetailer("Maple Cards CA", "maple-cards-ca", true, "CA");
+    const auRetailerId = await seedRetailer("Sydney Cards AU", "sydney-cards-au", true, "AU");
+    const unkRetailerId = await seedRetailer("Mystery Shop", "mystery-shop", true, "UNKNOWN");
+
+    // International-only product (only CA + AU + UNKNOWN-country offers, including a CA retailer with USD!)
+    const intlOnly = await seedCard({
+      domain: "TCG",
+      game: "POKEMON",
+      category: "SINGLE",
+      name: "IntlOnly Dragon",
+      setCode: "INTL",
+      collectorNumber: "001",
+    });
+    await seedListing({
+      retailerId: caRetailerId,
+      variantId: intlOnly.variantId,
+      offerKey: "ca-usd-intl-only",
+      domain: "TCG",
+      game: "POKEMON",
+      category: "SINGLE",
+      title: "IntlOnly Dragon CA USD",
+      cardName: "IntlOnly Dragon",
+      setCode: "INTL",
+      collectorNumber: "001",
+      url: "https://maple-cards-ca.invalid/intl-only",
+      priceCents: 500,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+    await seedListing({
+      retailerId: auRetailerId,
+      variantId: intlOnly.variantId,
+      offerKey: "au-aud-intl-only",
+      domain: "TCG",
+      game: "POKEMON",
+      category: "SINGLE",
+      title: "IntlOnly Dragon AU AUD",
+      cardName: "IntlOnly Dragon",
+      setCode: "INTL",
+      collectorNumber: "001",
+      url: "https://sydney-cards-au.invalid/intl-only",
+      priceCents: 400,
+      shippingCents: 0,
+      currency: "AUD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+    await seedListing({
+      retailerId: unkRetailerId,
+      variantId: intlOnly.variantId,
+      offerKey: "unk-usd-intl-only",
+      domain: "TCG",
+      game: "POKEMON",
+      category: "SINGLE",
+      title: "IntlOnly Dragon Unknown USD",
+      cardName: "IntlOnly Dragon",
+      setCode: "INTL",
+      collectorNumber: "001",
+      url: "https://mystery-shop.invalid/intl-only",
+      priceCents: 300,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+
+    // Excluded from default US search, suggestions, stats, and direct detail/offers/history endpoints
+    const intlSearch = await requestJson<Array<{ id: string }>>(baseUrl, "/api/cards?q=IntlOnly");
+    assert.equal(intlSearch.status, 200);
+    assert.equal(intlSearch.body.data?.length, 0);
+
+    const intlSug = await requestJson<{ suggestions: Array<{ text: string }> }>(
+      baseUrl,
+      "/api/cards/suggestions?q=IntlOnly",
+    );
+    assert.equal(intlSug.status, 200);
+    assert.equal(intlSug.body.data?.suggestions.length, 0);
+
+    for (const p of [
+      `/api/cards/${intlOnly.productId}`,
+      `/api/cards/${intlOnly.productId}/variants`,
+      `/api/cards/${intlOnly.productId}/offers`,
+      `/api/cards/${intlOnly.productId}/price-history`,
+    ]) {
+      const r = await requestJson(baseUrl, p);
+      assert.equal(r.status, 404, `Expected 404 for international-only card at ${p}`);
+    }
+
+    // Cross-market isolation on a US-eligible card:
+    // US retailer with USD = 1500c; CA retailer with USD = 200c; US retailer with CAD = 100c; UNKNOWN retailer with USD = 50c.
+    // Default US market must ONLY surface the 1500c US USD offer and exclude CA/non-USD/UNKNOWN!
+    const usCard = await seedCard({
+      domain: "TCG",
+      game: "MTG",
+      category: "SINGLE",
+      name: "US Market Lotus",
+      setCode: "USM",
+      collectorNumber: "001",
+    });
+    const overseasVariantId = await addVariant(usCard.productId, "French", "Normal");
+    const usUsdJob = await seedJob(storeAlpha, "https://alpha-cards.invalid/lotus", now);
+    const caUsdJob = await seedJob(caRetailerId, "https://maple-cards-ca.invalid/lotus", now);
+    const usUsdListing = await seedListing({
+      retailerId: storeAlpha,
+      variantId: usCard.variantId,
+      offerKey: "us-usd-lotus",
+      domain: "TCG",
+      game: "MTG",
+      category: "SINGLE",
+      title: "US Market Lotus (US USD)",
+      cardName: "US Market Lotus",
+      setCode: "USM",
+      collectorNumber: "001",
+      url: "https://alpha-cards.invalid/lotus",
+      priceCents: 1500,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+    const caUsdListing = await seedListing({
+      retailerId: caRetailerId,
+      variantId: usCard.variantId,
+      offerKey: "ca-usd-lotus",
+      domain: "TCG",
+      game: "MTG",
+      category: "SINGLE",
+      title: "US Market Lotus (CA USD)",
+      cardName: "US Market Lotus",
+      setCode: "USM",
+      collectorNumber: "001",
+      url: "https://maple-cards-ca.invalid/lotus",
+      priceCents: 200,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+    await seedListing({
+      retailerId: storeBeta,
+      variantId: usCard.variantId,
+      offerKey: "us-cad-lotus",
+      domain: "TCG",
+      game: "MTG",
+      category: "SINGLE",
+      title: "US Market Lotus (US CAD)",
+      cardName: "US Market Lotus",
+      setCode: "USM",
+      collectorNumber: "001",
+      url: "https://beta-tcg.invalid/lotus-cad",
+      priceCents: 100,
+      shippingCents: 0,
+      currency: "CAD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+    await seedListing({
+      retailerId: unkRetailerId,
+      variantId: usCard.variantId,
+      offerKey: "unk-usd-lotus",
+      domain: "TCG",
+      game: "MTG",
+      category: "SINGLE",
+      title: "US Market Lotus (Unknown USD)",
+      cardName: "US Market Lotus",
+      setCode: "USM",
+      collectorNumber: "001",
+      url: "https://mystery-shop.invalid/lotus",
+      priceCents: 50,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+    await seedListing({
+      retailerId: caRetailerId,
+      variantId: overseasVariantId,
+      offerKey: "ca-usd-lotus-french",
+      domain: "TCG",
+      game: "MTG",
+      category: "SINGLE",
+      title: "US Market Lotus (French)",
+      cardName: "US Market Lotus",
+      setCode: "USM",
+      collectorNumber: "001",
+      url: "https://maple-cards-ca.invalid/lotus-french",
+      priceCents: 250,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      lastSeenAt: now,
+      lastCheckedAt: now,
+    });
+    await seedHistory({
+      listingId: usUsdListing,
+      jobId: usUsdJob,
+      retailerId: storeAlpha,
+      priceCents: 1500,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      observedAt: now,
+    });
+    await seedHistory({
+      listingId: caUsdListing,
+      jobId: caUsdJob,
+      retailerId: caRetailerId,
+      priceCents: 200,
+      shippingCents: 0,
+      currency: "USD",
+      inStock: true,
+      observedAt: now,
+    });
+
+    const usSearch = await requestJson<Array<{ id: string; lowestInStockPriceCents: number; inStockOfferCount: number; variantCount: number }>>(
+      baseUrl,
+      "/api/cards?q=US%20Market%20Lotus",
+    );
+    assert.equal(usSearch.status, 200);
+    assert.equal(usSearch.body.data?.[0]?.lowestInStockPriceCents, 1500);
+    assert.equal(usSearch.body.data?.[0]?.inStockOfferCount, 1);
+    assert.equal(usSearch.body.data?.[0]?.variantCount, 1);
+
+    const usCardPath = `/api/cards/${usCard.productId}`;
+    type VariantDetail = { variantCount: number; variants: Array<{ variantId: string }> };
+    const usDetail = await requestJson<VariantDetail>(baseUrl, usCardPath);
+    assert.equal(usDetail.status, 200);
+    assert.equal(usDetail.body.data?.variantCount, 1);
+    assert.deepEqual(usDetail.body.data?.variants.map(variant => variant.variantId), [usCard.variantId]);
+
+    const allDetail = await requestJson<VariantDetail>(baseUrl, `${usCardPath}?market=ALL`);
+    assert.equal(allDetail.status, 200);
+    assert.equal(allDetail.body.data?.variantCount, 2);
+    assert.deepEqual(allDetail.body.data?.variants.map(variant => variant.variantId), [usCard.variantId, overseasVariantId]);
+
+    const frenchSearch = await requestJson<unknown[]>(baseUrl, "/api/cards?q=US%20Market%20Lotus&language=French");
+    assert.equal(frenchSearch.status, 200);
+    assert.deepEqual(frenchSearch.body.data, []);
+
+    const usOffers = await requestJson<{ summary: { lowestItemPriceCents: number; totalActiveCandidates: number } }>(
+      baseUrl,
+      `/api/cards/${usCard.productId}/offers`,
+    );
+    assert.equal(usOffers.status, 200);
+    assert.equal(usOffers.body.data?.summary.lowestItemPriceCents, 1500);
+    assert.equal(usOffers.body.data?.summary.totalActiveCandidates, 1);
+
+    const usHist = await requestJson<{ summary: { totalObservations: number; historicalMinPriceCents: number } }>(
+      baseUrl,
+      `/api/cards/${usCard.productId}/price-history`,
+    );
+    assert.equal(usHist.status, 200);
+    assert.equal(usHist.body.data?.summary.totalObservations, 1);
+    assert.equal(usHist.body.data?.summary.historicalMinPriceCents, 1500);
+
+    // Market-scoped stats must exclude CA/AU/UNKNOWN retailers
+    const usStats = await requestJson<StatsData>(baseUrl, "/api/cards/stats");
+    assert.equal(usStats.status, 200);
+    assert.equal(usStats.body.data?.retailers.some(r => r.slug === "maple-cards-ca"), false);
+    assert.equal(usStats.body.data?.retailers.some(r => r.slug === "sydney-cards-au"), false);
+    assert.equal(usStats.body.data?.retailers.some(r => r.slug === "mystery-shop"), false);
+    console.log("PASS US-market eligibility, cross-market isolation, and market-scoped stats/suggestions/history");
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close(err => (err ? reject(err) : resolve()));

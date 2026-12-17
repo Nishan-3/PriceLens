@@ -3,6 +3,7 @@ export type ProductCategory = "SINGLE" | "SEALED";
 export type CardCondition = "NM" | "LP" | "MP" | "HP" | "DMG" | "SEALED" | "UNKNOWN";
 export type GradingCompany = "PSA" | "BGS" | "CGC" | "SGC" | "TAG" | "ACE" | "OTHER";
 export type CardSortOption =
+  | "available_first"
   | "relevance"
   | "name_asc"
   | "name_desc"

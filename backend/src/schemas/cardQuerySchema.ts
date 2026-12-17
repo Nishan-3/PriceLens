@@ -85,12 +85,15 @@ export const cardIdSchema = z
   );
 
 export const cardDomainEnum = upperEnum(["TCG", "SPORTS", "NON_SPORTS"] as const);
+export const marketEnum = upperEnum(["US", "ALL"] as const);
+export type CardMarket = z.infer<typeof marketEnum>;
 export const cardCategoryEnum = upperEnum(["SINGLE", "SEALED"] as const);
 export const cardConditionEnum = upperEnum(["NM", "LP", "MP", "HP", "DMG", "SEALED", "UNKNOWN"] as const);
 export const comparableConditionEnum = upperEnum(["NM", "LP", "MP", "HP", "DMG", "SEALED"] as const);
 export const gradingCompanyEnum = upperEnum(["PSA", "BGS", "CGC", "SGC", "TAG", "ACE", "OTHER"] as const);
 
 export const cardSortEnum = z.enum([
+  "available_first",
   "relevance",
   "name_asc",
   "name_desc",
@@ -132,6 +135,7 @@ export const cardSearchQuerySchema = z
     page: positiveInteger.default(1),
     limit: positiveInteger.pipe(z.int().max(100)).default(20),
     sort: cardSortEnum.optional(),
+    market: marketEnum.default("US"),
   })
   .refine(
     ({ q, search }) => q === undefined || search === undefined || q === search,
@@ -166,6 +170,7 @@ export const cardVariantsQuerySchema = z
     page: positiveInteger.default(1),
     limit: positiveInteger.pipe(z.int().max(100)).default(50),
     sort: z.enum(["id_asc", "language_asc", "price_asc", "offers_desc"]).default("id_asc"),
+    market: marketEnum.default("US"),
   })
   .refine(({ page, limit }) => Number.isSafeInteger((page - 1) * limit), "Invalid pagination");
 
@@ -182,6 +187,7 @@ export const cardOffersQuerySchema = z
     currency: currencyCode.optional(),
     includeIneligible: booleanFlag.default(true),
     includeUnavailable: booleanFlag.default(true),
+    market: marketEnum.default("US"),
   })
   .refine(
     ({ isGraded, gradingCompany, grade }) => !(isGraded === false && (gradingCompany !== undefined || grade !== undefined)),
@@ -199,6 +205,7 @@ export const cardPriceHistoryQuerySchema = z
     page: positiveInteger.default(1),
     limit: positiveInteger.pipe(z.int().max(100)).default(50),
     sort: z.enum(["observed_desc", "observed_asc"]).default("observed_desc"),
+    market: marketEnum.default("US"),
   })
   .refine(
     ({ retailer, retailerId }) => retailer === undefined || retailerId === undefined || retailer === retailerId,
@@ -219,6 +226,11 @@ export const cardSuggestionsQuerySchema = z.strictObject({
   game: gameFilter.optional(),
   category: cardCategoryEnum.optional(),
   limit: positiveInteger.pipe(z.int().max(8)).default(8),
+  market: marketEnum.default("US"),
+});
+
+export const cardMarketQuerySchema = z.strictObject({
+  market: marketEnum.default("US"),
 });
 
 export type CardSearchQuery = z.infer<typeof cardSearchQuerySchema>;

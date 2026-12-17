@@ -18,13 +18,19 @@ export function CardTile({ card, viewMode }: CardTileProps) {
   const hasInStock = card.inStockOfferCount > 0 && card.lowestInStockPriceCents !== null;
   const priceDisplay = hasInStock
     ? formatCents(card.lowestInStockPriceCents, card.lowestInStockCurrency ?? "USD")
-    : "Out of stock";
+    : card.activeOfferCount > 0
+      ? "Unavailable / Stale"
+      : "Out of stock";
 
   if (viewMode === "list") {
     return (
       <Link
         to={`/cards/${card.id}`}
-        className="group flex items-center gap-4 rounded-xl border border-slate-200 bg-white p-4 transition-colors hover:border-indigo-300 hover:bg-indigo-50/20"
+        className={`group flex items-center gap-4 rounded-xl border p-4 transition-colors hover:border-indigo-300 hover:bg-indigo-50/20 ${
+          hasInStock
+            ? "border-slate-200 bg-white"
+            : "border-slate-200/80 bg-slate-50/60"
+        }`}
       >
         <CardImage
           src={card.imageUrl}
@@ -70,14 +76,18 @@ export function CardTile({ card, viewMode }: CardTileProps) {
   return (
     <Link
       to={`/cards/${card.id}`}
-      className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white p-4 transition-colors hover:border-indigo-300 hover:shadow-sm"
+      className={`group flex flex-col overflow-hidden rounded-xl border p-4 transition-colors hover:border-indigo-300 hover:shadow-sm ${
+        hasInStock
+          ? "border-slate-200 bg-white"
+          : "border-slate-200/80 bg-slate-50/60"
+      }`}
     >
       <div className="mb-3 flex aspect-[4/5] w-full items-center justify-center overflow-hidden rounded-lg bg-slate-50">
         <CardImage
           src={card.imageUrl}
           alt={card.name}
           gameLabel={formatGameLabel(card.game)}
-          className="h-full w-full border-0"
+          className={`h-full w-full border-0 ${hasInStock ? "" : "opacity-80"}`}
         />
       </div>
 
