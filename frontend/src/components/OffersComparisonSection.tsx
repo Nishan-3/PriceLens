@@ -249,9 +249,11 @@ export function OffersComparisonSection({
             Retailer Price Comparison
           </h2>
           <p className="mt-1 text-xs text-slate-500">
-            Grouped strictly by compatible variant, condition, language, finish,
-            grading, and currency. Freshness policy: {freshnessPolicyHours}h.
-            Unknown shipping is never treated as free.
+            US market (USD) offers grouped strictly by compatible variant,
+            condition, language, finish, and grading. Freshness policy:{" "}
+            {freshnessPolicyHours}h. Unknown shipping is never treated as free,
+            and US retailer location does not guarantee shipping to every US
+            address.
           </p>
         </div>
 

@@ -10,6 +10,7 @@ import {
 } from "../repositories/cardRepository.js";
 import {
   cardIdSchema,
+  cardMarketQuerySchema,
   cardOffersQuerySchema,
   cardPriceHistoryQuerySchema,
   cardSearchQuerySchema,
@@ -18,8 +19,14 @@ import {
 } from "../schemas/cardQuerySchema.js";
 import { buildCardOffersComparison } from "../services/cardComparisonService.js";
 
-export const getCardStats: RequestHandler = async (_req, res) => {
-  const stats = await getCardCatalogStats();
+export const getCardStats: RequestHandler = async (req, res) => {
+  const query = cardMarketQuerySchema.safeParse(req.query);
+  if (!query.success) {
+    res.status(400).json({ success: false, message: "Invalid card stats query" });
+    return;
+  }
+
+  const stats = await getCardCatalogStats(undefined, query.data.market);
   res.json({ success: true, data: stats });
 };
 
@@ -52,7 +59,13 @@ export const getCard: RequestHandler = async (req, res) => {
     return;
   }
 
-  const card = await findCardById(id.data);
+  const query = cardMarketQuerySchema.safeParse(req.query);
+  if (!query.success) {
+    res.status(400).json({ success: false, message: "Invalid card query" });
+    return;
+  }
+
+  const card = await findCardById(id.data, undefined, query.data.market);
   if (!card) {
     res.status(404).json({ success: false, message: "Card not found" });
     return;

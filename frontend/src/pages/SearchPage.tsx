@@ -19,7 +19,7 @@ import type {
 
 const CONDITIONS: CardCondition[] = ["NM", "LP", "MP", "HP", "DMG", "SEALED"];
 const GRADING_COMPANIES: GradingCompany[] = ["PSA", "BGS", "CGC", "SGC", "TAG", "ACE", "OTHER"];
-const CURRENCIES = ["USD", "CAD", "GBP", "AUD", "MXN"] as const;
+const CURRENCIES = ["USD"] as const;
 
 function parseParams(sp: URLSearchParams): CardSearchParams {
   const pageRaw = Number(sp.get("page") ?? "1");
@@ -551,11 +551,12 @@ export function SearchPage() {
             </label>
             <select
               id="sort-select"
-              value={urlParams.sort ?? (urlParams.q ? "relevance" : "name_asc")}
+              value={urlParams.sort ?? (urlParams.q ? "relevance" : "available_first")}
               onChange={e => updateFilter({ sort: e.target.value })}
               className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
             >
-              {urlParams.q ? <option value="relevance">Relevance</option> : null}
+              {urlParams.q ? <option value="relevance">Relevance (Available First)</option> : null}
+              <option value="available_first">Available First (Default)</option>
               <option value="name_asc">Name (A–Z)</option>
               <option value="name_desc">Name (Z–A)</option>
               <option value="price_asc">Lowest Price</option>
@@ -655,11 +656,18 @@ export function SearchPage() {
             </div>
           ) : (
             <div className="space-y-6">
-              <div className="flex items-center justify-between text-sm text-slate-600">
-                <span>
-                  Found <span className="font-semibold text-slate-900">{formatNumber(data.pagination.total)}</span>{" "}
-                  {data.pagination.total === 1 ? "item" : "items"}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    Found <span className="font-semibold text-slate-900">{formatNumber(data.pagination.total)}</span>{" "}
+                    {data.pagination.total === 1 ? "item" : "items"}
+                  </span>
+                  {!urlParams.sort && (
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                      {urlParams.q ? "Relevance · Available First" : "Available First"}
+                    </span>
+                  )}
+                </div>
                 {isFetching ? <span className="text-xs text-indigo-600">Refreshing…</span> : null}
               </div>
 
