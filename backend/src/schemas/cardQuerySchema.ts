@@ -9,6 +9,26 @@ const nonEmptyText = z
   .max(200)
   .refine(value => !value.includes("\0"), "Null bytes are not allowed");
 
+const optionalSearchText = z.preprocess(
+  value => {
+    if (typeof value !== "string") return value;
+    const normalized = value.trim().replace(/\s+/g, " ");
+    return normalized.length === 0 ? undefined : normalized;
+  },
+  z
+    .string()
+    .min(1)
+    .max(200)
+    .refine(value => !value.includes("\0"), "Null bytes are not allowed")
+    .optional(),
+);
+
+const suggestionQueryText = z
+  .string()
+  .refine(value => !value.includes("\0"), "Null bytes are not allowed")
+  .transform(value => value.trim().replace(/\s+/g, " "))
+  .pipe(z.string().min(2, "Query must contain at least 2 characters").max(120));
+
 const positiveInteger = z
   .string()
   .regex(/^[1-9]\d*$/)
@@ -84,8 +104,8 @@ export const cardSortEnum = z.enum([
 
 export const cardSearchQuerySchema = z
   .strictObject({
-    q: nonEmptyText.optional(),
-    search: nonEmptyText.optional(),
+    q: optionalSearchText,
+    search: optionalSearchText,
     domain: cardDomainEnum.optional(),
     game: gameFilter.optional(),
     franchise: nonEmptyText.optional(),
@@ -193,7 +213,16 @@ export const cardPriceHistoryQuerySchema = z
     "Pagination offset exceeds allowed bounds",
   );
 
+export const cardSuggestionsQuerySchema = z.strictObject({
+  q: suggestionQueryText,
+  domain: cardDomainEnum.optional(),
+  game: gameFilter.optional(),
+  category: cardCategoryEnum.optional(),
+  limit: positiveInteger.pipe(z.int().max(8)).default(8),
+});
+
 export type CardSearchQuery = z.infer<typeof cardSearchQuerySchema>;
+export type CardSuggestionsQuery = z.infer<typeof cardSuggestionsQuerySchema>;
 export type CardVariantsQuery = z.infer<typeof cardVariantsQuerySchema>;
 export type CardOffersQuery = z.infer<typeof cardOffersQuerySchema>;
 export type CardPriceHistoryQuery = z.infer<typeof cardPriceHistoryQuerySchema>;

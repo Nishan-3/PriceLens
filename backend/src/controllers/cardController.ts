@@ -5,6 +5,7 @@ import {
   findCardPriceHistory,
   findCardVariants,
   getCardCatalogStats,
+  getCardSearchSuggestions,
   searchCards,
 } from "../repositories/cardRepository.js";
 import {
@@ -12,6 +13,7 @@ import {
   cardOffersQuerySchema,
   cardPriceHistoryQuerySchema,
   cardSearchQuerySchema,
+  cardSuggestionsQuerySchema,
   cardVariantsQuerySchema,
 } from "../schemas/cardQuerySchema.js";
 import { buildCardOffersComparison } from "../services/cardComparisonService.js";
@@ -19,6 +21,17 @@ import { buildCardOffersComparison } from "../services/cardComparisonService.js"
 export const getCardStats: RequestHandler = async (_req, res) => {
   const stats = await getCardCatalogStats();
   res.json({ success: true, data: stats });
+};
+
+export const getCardSuggestions: RequestHandler = async (req, res) => {
+  const parsed = cardSuggestionsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ success: false, message: "Invalid card suggestions query" });
+    return;
+  }
+
+  const result = await getCardSearchSuggestions(parsed.data);
+  res.json({ success: true, data: result });
 };
 
 export const listCards: RequestHandler = async (req, res) => {

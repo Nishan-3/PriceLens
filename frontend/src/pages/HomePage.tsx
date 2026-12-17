@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Layers, Package, Search, ShieldCheck, Store } from "lucide-react";
+import { ArrowRight, Layers, Package, ShieldCheck, Store } from "lucide-react";
 import { fetchCardStats } from "../lib/apiClient";
 import { formatDomainLabel, formatGameLabel, formatNumber } from "../lib/format";
+import { SearchBar } from "../components/SearchBar";
 import type { CollectibleDomain } from "../types/api";
 
 const DOMAIN_DESCRIPTIONS: Record<CollectibleDomain, string> = {
@@ -14,7 +14,6 @@ const DOMAIN_DESCRIPTIONS: Record<CollectibleDomain, string> = {
 
 export function HomePage() {
   const navigate = useNavigate();
-  const [query, setQuery] = useState("");
 
   const { data: stats, isLoading, isError } = useQuery({
     queryKey: ["card-stats"],
@@ -22,14 +21,12 @@ export function HomePage() {
     staleTime: 5 * 60_000,
   });
 
-  function handleSearch(event: FormEvent) {
-    event.preventDefault();
-    const trimmed = query.trim();
-    if (!trimmed) {
+  function handleSearch(normalizedQuery: string) {
+    if (!normalizedQuery) {
       navigate("/search");
       return;
     }
-    navigate(`/search?q=${encodeURIComponent(trimmed)}`);
+    navigate(`/search?q=${encodeURIComponent(normalizedQuery)}`);
   }
 
   return (
@@ -48,32 +45,17 @@ export function HomePage() {
             Compare compatible conditions, finishes, slabs, and verified freshness.
           </p>
 
-          <form onSubmit={handleSearch} className="mt-7 flex flex-col gap-3 sm:flex-row">
-            <label htmlFor="home-search-input" className="sr-only">
-              Search trading cards by name, set, or collector number
-            </label>
-            <div className="relative flex-1">
-              <Search
-                className="pointer-events-none absolute left-3.5 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400"
-                aria-hidden="true"
-              />
-              <input
-                id="home-search-input"
-                type="search"
-                value={query}
-                onChange={e => setQuery(e.target.value)}
-                placeholder="Search by card name, set, or number (e.g. Charizard, 199/165, Booster Box)..."
-                className="w-full rounded-xl border border-slate-300 bg-white py-3 pl-11 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
-              />
-            </div>
-            <button
-              type="submit"
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white hover:bg-indigo-700"
-            >
-              <span>Search Cards</span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </form>
+          <div className="mt-7">
+            <SearchBar
+              inputId="home-search-input"
+              variant="hero"
+              showSubmitButton
+              submitButtonLabel="Search Cards"
+              placeholder="Search by card name, set, or number (e.g. Charizard, 199/165, Booster Box)..."
+              ariaLabel="Search trading cards by name, set, or collector number"
+              onSubmitSearch={handleSearch}
+            />
+          </div>
 
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs">
             <span className="text-slate-500">Quick filters:</span>
