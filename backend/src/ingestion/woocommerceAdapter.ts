@@ -8,7 +8,13 @@ import type {
   ShopifyIngestOptions,
   ShopifyPageResult,
 } from "./shopifyAdapter.js";
-import { PoliteHttpClient, TcgHttpError, isAccessRestrictionError } from "./tcgHttpClient.js";
+import {
+  PoliteHttpClient,
+  TcgHttpError,
+  isAccessRestrictionError,
+  parseRetryAfterMs,
+  type TcgHttpErrorCode,
+} from "./tcgHttpClient.js";
 
 interface WooStorePrice {
   price?: string;
@@ -77,10 +83,17 @@ export class WooCommerceAdapter {
     let repeatedPagesDetected = 0;
     let paginationStatus: PaginationStatus = "EMPTY";
     let errorMessage: string | null = null;
+    let errorCode: TcgHttpErrorCode | null = null;
+    let retryAfterMs: number | null = null;
     let blockedByAccessRestriction = false;
     let currentPage = startPage;
 
     for (let fetched = 0; fetched < maxPages; fetched++) {
+      if (options.signal?.aborted) {
+        paginationStatus = "INTERRUPTED";
+        errorMessage = "Refresh aborted by shutdown signal";
+        break;
+      }
       const requestUrl = buildWcPageUrl(options.endpointUrl, currentPage, pageSize);
       const pageKey = `wc:page:${currentPage}`;
       const previousCache = pageEtags[pageKey];
@@ -90,6 +103,7 @@ export class WooCommerceAdapter {
           allowedHosts,
           ifNoneMatch: previousCache?.etag ?? null,
           ifModifiedSince: previousCache?.lastModified ?? null,
+          ...(options.signal ? { signal: options.signal } : {}),
         });
         pagesFetched++;
 
@@ -247,8 +261,12 @@ export class WooCommerceAdapter {
         }
         paginationStatus = fetched + 1 === maxPages ? "CAPPED" : "EXHAUSTED";
       } catch (error) {
-        if (error instanceof TcgHttpError && isAccessRestrictionError(error.code)) {
-          blockedByAccessRestriction = true;
+        if (error instanceof TcgHttpError) {
+          errorCode = error.code;
+          retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+          if (isAccessRestrictionError(error.code)) {
+            blockedByAccessRestriction = true;
+          }
         }
         paginationStatus = "INTERRUPTED";
         errorMessage = error instanceof Error ? error.message : String(error);
@@ -271,6 +289,8 @@ export class WooCommerceAdapter {
       boundaryProductIds,
       paginationStatus,
       errorMessage,
+      errorCode,
+      retryAfterMs,
       blockedByAccessRestriction,
       offers: [...offersByKey.values()],
     };

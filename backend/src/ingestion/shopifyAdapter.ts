@@ -5,7 +5,13 @@ import {
 import type { TcgOffer } from "../types/tcgListing.js";
 import { buildRetailerAllowedHosts } from "./platformDetector.js";
 import type { RetailerDirectoryEntry } from "./retailerDirectory.js";
-import { PoliteHttpClient, TcgHttpError, isAccessRestrictionError } from "./tcgHttpClient.js";
+import {
+  PoliteHttpClient,
+  TcgHttpError,
+  isAccessRestrictionError,
+  parseRetryAfterMs,
+  type TcgHttpErrorCode,
+} from "./tcgHttpClient.js";
 
 export type PaginationStatus = "EXHAUSTED" | "CAPPED" | "INTERRUPTED" | "EMPTY";
 
@@ -45,6 +51,7 @@ export interface ShopifyIngestOptions {
   collectionHint?: string | null;
   extractedAt?: string;
   collectOffers?: boolean;
+  signal?: AbortSignal;
   onPage?: (batch: ShopifyPageBatch) => Promise<void>;
 }
 
@@ -63,6 +70,8 @@ export interface ShopifyPageResult {
   boundaryProductIds: string[];
   paginationStatus: PaginationStatus;
   errorMessage: string | null;
+  errorCode?: TcgHttpErrorCode | null;
+  retryAfterMs?: number | null;
   blockedByAccessRestriction: boolean;
   offers: TcgOffer[];
 }
@@ -158,12 +167,19 @@ export class ShopifyAdapter {
     let usedContinuationToken = Boolean(options.startCursor);
     let paginationStatus: PaginationStatus = "EMPTY";
     let errorMessage: string | null = null;
+    let errorCode: TcgHttpErrorCode | null = null;
+    let retryAfterMs: number | null = null;
     let blockedByAccessRestriction = false;
     let currentCursor: string | null = options.startCursor ?? null;
     let currentPage = startPage;
     let stepDownTried = false;
 
     for (let fetched = 0; fetched < maxPages; fetched++) {
+      if (options.signal?.aborted) {
+        paginationStatus = "INTERRUPTED";
+        errorMessage = "Refresh aborted by shutdown signal";
+        break;
+      }
       const requestUrl = currentCursor ?? buildPagedUrl(options.endpointUrl, currentPage, pageSize);
       const pageKey = currentCursor ? `cursor:${currentCursor}` : `page:${currentPage}`;
       const previousCache = pageEtags[pageKey];
@@ -173,6 +189,7 @@ export class ShopifyAdapter {
           allowedHosts,
           ifNoneMatch: previousCache?.etag ?? null,
           ifModifiedSince: previousCache?.lastModified ?? null,
+          ...(options.signal ? { signal: options.signal } : {}),
         });
 
         pagesFetched++;
@@ -378,8 +395,12 @@ export class ShopifyAdapter {
           pageSize = 100;
           continue;
         }
-        if (error instanceof TcgHttpError && isAccessRestrictionError(error.code)) {
-          blockedByAccessRestriction = true;
+        if (error instanceof TcgHttpError) {
+          errorCode = error.code;
+          retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+          if (isAccessRestrictionError(error.code)) {
+            blockedByAccessRestriction = true;
+          }
         }
         paginationStatus = "INTERRUPTED";
         errorMessage = error instanceof Error ? error.message : String(error);
@@ -402,6 +423,8 @@ export class ShopifyAdapter {
       boundaryProductIds,
       paginationStatus,
       errorMessage,
+      errorCode,
+      retryAfterMs,
       blockedByAccessRestriction,
       offers: [...offersByKey.values()],
     };

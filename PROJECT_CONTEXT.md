@@ -2,12 +2,12 @@
 
 ## 1. What PriceLens Is
 
-PriceLens is a **shopping search engine and price-comparison backend** pivoting from a general consumer-electronics prototype to **Pokémon trading card singles** sold by **independent online retailers** (local game stores, independent Shopify/WooCommerce card shops, and specialty TCG boutiques).
+PriceLens is a **universal trading card discovery, price comparison, and price intelligence backend** covering **TCG, sports cards, and non-sports collectibles** sold by **independent online retailers** (local game stores, independent Shopify/WooCommerce card shops, JSON-LD sitemap stores, and specialty boutiques).
 
 Users will:
-1. Search for specific Pokémon cards (by card name, set, collector number, language, finish, condition, or graded slab).
-2. Compare current prices, shipping costs, total prices, and availability across independent retailers.
-3. Click direct outbound product links to buy directly from the chosen retailer.
+1. Search for specific cards and sealed products (by name, game, domain, set, collector number, rarity, edition, language, finish, condition, graded slab, retailer, price range, and currency).
+2. Compare compatible offers (item price, known shipping costs, delivered price, availability, and 24-hour observation freshness) across independent retailers.
+3. Inspect historical price observations and click direct outbound product links to buy directly from the chosen retailer.
 
 **Explicit Non-Goals (Out of Scope):**
 - PriceLens does **not** process checkout, payments, cart state, escrow, or fulfillment.
@@ -19,8 +19,8 @@ Users will:
 
 ### Verified Current Stack
 - **Runtime & Language:** Node.js (`v22.12.0` local, CI tests on Node `24`), TypeScript (`^7.0.2`), ES Modules (`NodeNext`).
-- **Web Framework:** Express (`^5.3.0`) with `GET /health` and WIP `GET /api/products` & `GET /api/products/:id`.
-- **Database:** PostgreSQL (CI runs PostgreSQL `18`) accessed via `pg` (`^8.23.1`) connection pool (`backend/src/config/database.ts`).
+- **Web Framework:** Express (`^5.3.0`) with `GET /health`, `/api/products` (`GET /`, `GET /:id`), and universal `/api/cards` (`GET /`, `GET /:id`, `GET /:id/variants`, `GET /:id/offers`, `GET /:id/price-history`).
+- **Database:** PostgreSQL (`18.7` local / PostgreSQL `18` CI) accessed via `pg` (`^8.23.1`) connection pool (`backend/src/config/database.ts`).
 - **Validation & Parsing:** Zod (`^4.6.7`) for runtime schema validation; `parse5` (`^8.1.1`) for HTML/JSON-LD parsing.
 - **Dev & Test Tooling:** `tsx`, `tsc`, Node.js `node:assert/strict` test scripts, GitHub Actions CI.
 
@@ -79,7 +79,11 @@ To compare two Pokémon card listings fairly, PriceLens must distinguish **what 
 
 ## 5. Current Repository State (Snapshot)
 
-- **Active branch:** `feature/rest-api` (ahead of `origin/main` `6f48d48` with uncommitted WIP in `backend/package.json`, `backend/src/repositories/productRepository.ts`, `backend/src/server.ts`, plus untracked `app.ts`, `controllers/`, `routes/`, `schemas/productQuerySchema.ts`).
-- **Offline tests (`npm test`), `typecheck`, and `build`:** All passing against the existing electronics codebase.
-- **Unfinished WIP script:** `npm run test:api:products` fails because `backend/src/scripts/testProductApi.ts` has not been created yet.
-- **Database migrations:** Only `001_initial_schema.sql` exists; no database changes have been made for Pokémon cards yet.
+- **Active branch:** `feature/card-search-api` (branched from `main` `5637849`).
+- **Database migrations:** `001_initial_schema.sql` through `008_search_indexes.sql` applied and verified on isolated test databases and the local PostgreSQL 18 database (`142` registered retailers, `78` stocked retailers, `32,513` canonical items across `23` game labels, `47,210` variants, `513,315` listings, `513,332` price observations).
+- **Implemented backend capabilities:**
+  - Universal card search, detail, and variants API (`GET /api/cards`, `GET /api/cards/:id`, `GET /api/cards/:id/variants`).
+  - Compatible cross-retailer price comparison API (`GET /api/cards/:id/offers`) enforcing 24-hour freshness and explicit unknown shipping separation.
+  - Historical price API (`GET /api/cards/:id/price-history`) with per-currency min/max/latest summaries and adjacent `LAG()` price deltas.
+  - Retailer-aware price refresh scheduler (`backend/src/services/priceRefreshScheduler.ts`, `npm run refresh:tcg`) with configurable intervals, shared per-retailer concurrency/request budgets, HTTP `429 Retry-After`, jittered exponential backoff, access-denial pausing, duplicate job prevention, dry-run mode, and graceful shutdown.
+- **Verification:** `typecheck`, `build`, offline unit tests (`test`, `test:tcg`, `test:metrics`), and isolated PostgreSQL integration suites (`test:db`, `test:repo:*`, `test:persistence`, `test:api:products`, `test:api:cards`, `test:scheduler`, `test:tcg:db`, `test:tcg:comparison`, `metrics:validate`) passing. See [API.md](backend/docs/API.md) and [ENGINEERING_METRICS.md](backend/docs/ENGINEERING_METRICS.md).

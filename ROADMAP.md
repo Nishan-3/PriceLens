@@ -15,73 +15,27 @@ This roadmap outlines the **recommended** step-by-step plan to pivot PriceLens f
 
 ---
 
-## Milestone 0: Stabilize Current Baseline (Immediate)
-**Goal:** Cleanly close or reconcile the in-progress REST API branch before pivoting the schema.
-- Decide how to handle the uncommitted WIP on `feature/rest-api` (`app.ts`, `productController.ts`, `productRoutes.ts`, `productQuerySchema.ts`, `searchProducts`).
-- Either add the missing `backend/src/scripts/testProductApi.ts` so `npm run test:api:products` passes and commit the baseline cleanly, or fold it into Milestone 1.
-- Verify the full PostgreSQL test suite (`test:db`, `test:repo:*`, `test:persistence`, `demo:db`) passes locally against a test database.
+## Milestone 0: Stabilize Current Baseline (Completed)
+- Completed REST API product baseline (`app.ts`, `productController.ts`, `productRoutes.ts`, `productQuerySchema.ts`, `testProductApi.ts`) and verified full PostgreSQL test suite.
 
 ---
 
-## Milestone 1: Multi-Domain Database Migration (`002_pokemon_cards.sql`)
-**Goal:** Evolve PostgreSQL to store canonical Pokémon cards, card variants, and raw/graded card listings without breaking `001_initial_schema.sql` data.
-- **Expand schema (non-destructive)**:
-  - Add `product_type` (`'ELECTRONICS' | 'POKEMON_CARD'`) to `products` with `DEFAULT 'ELECTRONICS'`.
-  - Convert `(normalized_brand, normalized_model)` and `(product_id, normalized_color)` unique constraints into partial unique indexes for `'ELECTRONICS'`.
-  - Create `pokemon_card_prints` (linked 1:1 to `products.id`): `card_name`, `set_code`, `set_name`, `collector_number`, `normalized_collector_number`, `rarity`, `external_id`.
-  - Add `language`, `normalized_language`, `finish`, `normalized_finish` support on `product_variants` (or a `pokemon_card_variants` extension table) with partial unique index `(product_id, normalized_language, normalized_finish)`.
-  - Extend `listings` with `listing_domain`, extracted card fields (`set_name`, `collector_number`, `language`, `finish`), `card_condition` (`NM | LP | MP | HP | DMG | SEALED | UNKNOWN`), `is_graded`, `grading_company`, `grade`, and domain-specific `CHECK` constraints.
-- **Add SQL constraint tests**: `backend/tests/database/test_pokemon_schema.sql` verifying both Sony electronics rows and Pokémon card rows coexist safely.
+## Milestone 1–3: Multi-Domain Universal Catalog, Normalization & Comparison (Completed)
+- Applied `002_pokemon_cards.sql` through `006_discovery_status_generic.sql` supporting `ELECTRONICS`, `POKEMON_CARD`, and universal `TCG` / `SPORTS` / `NON_SPORTS` collectibles (`tcg_items`, `tcg_item_variants`, `listings`, `catalog_scan_checkpoints`).
+- Implemented normalization, matching (`matchTcgOffers`, `compareTcgOffers`), conditional HTTP (`PoliteHttpClient`), Shopify/WooCommerce/JSON-LD Sitemap adapters, and batched transactional persistence.
 
 ---
 
-## Milestone 2: Canonical Card Catalog Seeding & Repositories
-**Goal:** Populate and query a clean reference catalog of Pokémon cards so retailer listings have something authoritative to match against.
-- Choose a canonical card metadata source (e.g., TCGdex or Pokémon TCG API / open dataset) for sets, card names, collector numbers, rarities, and reference images.
-- Build TypeScript repositories + Zod schemas:
-  - `pokemonCardRepository.ts` (upsert/lookup by `set_code + normalized_collector_number`, search by name/set/number).
-  - `pokemonCardVariantRepository.ts` (lookup/create by `productId + language + finish`).
-  - Update `listingRepository.ts` and `productPersistenceService.ts` to validate and persist Pokémon card listings cleanly (including variant-aware `offer_key`, e.g., `${url}#${retailerVariantId}`).
-- Write isolated PostgreSQL repository tests (`test:repo:pokemon-cards`, etc.).
+## Milestone 4: Search, Comparison & Historical Price API (Completed on `feature/card-search-api`)
+- **`GET /api/cards`** (`cardRepository.ts`, `cardQuerySchema.ts`, `cardController.ts`, `cardRoutes.ts`): Multi-domain search across `TCG`, `SPORTS`, and `NON_SPORTS` with Zod validation, parameterized SQL, BIGINT string IDs, deterministic sorting, bounded pagination, and additive covering indexes (`008_search_indexes.sql`).
+- **`GET /api/cards/:id`** & **`GET /api/cards/:id/variants`**: Canonical card detail, per-currency price rollups, and paginated variant summaries.
+- **`GET /api/cards/:id/offers`** (`cardComparisonService.ts`): Reuses `compareTcgOffers` / `matchTcgOffers`, groups strictly compatible offers, excludes inactive retailers/listings, stale (>24h), unavailable, and zero-price offers from recommendations, and separates `itemPriceCents` from `deliveredPriceCents` without treating unknown shipping as `$0`.
+- **`GET /api/cards/:id/price-history`**: Date-windowed, variant/retailer/currency-filtered historical observations with per-currency min/max/latest and SQL `LAG()` price change deltas without fabrication or interpolation.
 
 ---
 
-## Milestone 3: Card Normalization, Matching & Condition-Aware Comparison
-**Goal:** Adapt the domain services to parse, match, and compare Pokémon card offers accurately.
-- **Card Normalizer & Title/Attribute Parser**:
-  - Normalize collector numbers (`"199/165"`, `"004/102"`, `"199"`, `"SWSH050"`).
-  - Normalize languages (`EN`, `JP`, `Japanese`), finishes (`Holo`, `Reverse Holo`, `1st Edition`, `Full Art`, `SIR`), raw conditions (`Near Mint -> NM`, `Lightly Played -> LP`, etc.), and grading slabs (`PSA 10`, `BGS 9.5`, `CGC 10`).
-- **Card Matcher (`cardMatcher.ts` / refactored `productMatcher.ts`)**:
-  - Match on `(set, collector_number, card_name, language, finish)` and classify copy state (`raw + condition` vs `graded + company + grade`).
-  - Keep the 3-way decision model (`MATCH`, `NO_MATCH`, `UNCERTAIN`) with explicit reason codes (`SET_MISMATCH`, `COLLECTOR_NUMBER_MISMATCH`, `LANGUAGE_MISMATCH`, `FINISH_MISMATCH`, `GRADE_MISMATCH`, etc.).
-- **Comparison Service (`priceComparison.ts`)**:
-  - Replace hardcoded `condition !== "NEW"` with configurable eligibility filters (e.g., compare within exact `NM`, or `NM/LP`, or `PSA 10`) so users never compare a `DMG` card against an `NM` card by mistake.
-- **Fixtures & Offline Tests**: Create realistic HTML/JSON fixtures for 4–5 independent card shops (including Shopify/WooCommerce-style multi-variant structures and graded slabs) to replace Sony as the primary demo.
-
----
-
-## Milestone 4: Search & Comparison HTTP API
-**Goal:** Turn PriceLens into a usable search engine API for a frontend or CLI client.
-- **`GET /api/cards` (Search)**:
-  - Query by text (`q`), `set`, `collectorNumber`, `language`, `finish`, `condition`, `isGraded`, `gradingCompany`, `grade`, `inStockOnly`, pagination (`page`, `limit`), and sorting (relevance, lowest price).
-  - Use PostgreSQL full-text search (`tsvector` + GIN index) and/or `pg_trgm` trigram similarity so typos and partial names (`"charizard 199"`) work fast.
-- **`GET /api/cards/:id/offers` (Comparison & Outbound Links)**:
-  - Return the canonical card details, all active matched offers grouped or filtered by condition/grade, ranked `totalCents`, exclusion reasons, and direct `url` links to each retailer's product page.
-- **`GET /api/listings/:id/price-history`**:
-  - Expose historical price points from `price_history` for price-trend charts and "all-time low" badges.
-
----
-
-## Milestone 5: Ethical Independent Retailer Ingestion (Scraping & Feeds)
-**Goal:** Collect live offers reliably from independent online Pokémon card stores without fragile hacks.
-- **Target Independent Store Platforms**:
-  - Many independent TCG shops run on **Shopify** (which often exposes structured `/products.json` or JSON-LD + variant JSON) or **WooCommerce** / BinderPOS / CrystalCommerce.
-- **Upgrade `httpClient.ts` for Production**:
-  - Replace the `PRACTICE_URL` lock with a database-driven retailer domain allowlist (`retailers.base_url`), `robots.txt` compliance, per-retailer rate limiting (token bucket / politeness delay), `User-Agent` identification, and conditional requests (`ETag` / `If-Modified-Since`).
-- **Worker Process**:
-  - Build a worker loop using the existing `scrapeJobRepository.ts` (`claimNextScrapeJob`, `renewScrapeJobLease`, `completeScrapeJob`, `failScrapeJob`, `recoverExpiredScrapeJobs`).
-- **Store Adapters**:
-  - Build a clean `RetailerAdapter` interface so each store platform (Shopify JSON/HTML, WooCommerce HTML, custom JSON-LD) outputs normalized candidate offers without duplicating persistence logic.
+## Milestone 5: Ethical Independent Retailer Ingestion & Intelligent Refresh (Completed)
+- Built `priceRefreshScheduler.ts` + `runPriceRefresh.ts` (`007_refresh_scheduler.sql`) reusing `scrape_jobs`, `FOR UPDATE SKIP LOCKED` claiming, lease renewal/recovery, checkpoints, conditional HTTP `304` freshness (`last_checked_at`), shared per-retailer concurrency/request budgets (`RequestBudget`, `createScopedClient`), configurable refresh intervals (default 24h), HTTP `429 Retry-After`, jittered exponential backoff, access-denial pausing, duplicate active job prevention, dry-run mode, and graceful shutdown.
 
 ---
 
