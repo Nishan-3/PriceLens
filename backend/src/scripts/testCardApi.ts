@@ -54,6 +54,10 @@ async function setupIsolatedSchema(): Promise<void> {
     CREATE UNIQUE INDEX uq_tcg_items_sealed_identity
       ON ${schema}.tcg_items (game, normalized_name)
       WHERE product_category = 'SEALED';
+    CREATE INDEX idx_tcg_items_normalized_name_prefix
+      ON ${schema}.tcg_items (normalized_name text_pattern_ops);
+    CREATE INDEX idx_tcg_items_normalized_name_trgm
+      ON ${schema}.tcg_items USING gin (normalized_name public.gin_trgm_ops);
 
     CREATE TABLE ${schema}.product_variants (
       LIKE public.product_variants INCLUDING ALL EXCLUDING INDEXES,
@@ -1032,6 +1036,68 @@ async function runTests(): Promise<void> {
       false,
     );
     console.log("PASS GET /api/cards/stats consistency and inactive retailer exclusion");
+
+    // 8. Test Case-insensitive search, whitespace normalization, and GET /api/cards/suggestions
+    const [capTitle, capLower, capUpper, capSpaces] = await Promise.all([
+      requestJson<unknown[]>(baseUrl, "/api/cards?q=Charizard"),
+      requestJson<unknown[]>(baseUrl, "/api/cards?q=charizard"),
+      requestJson<unknown[]>(baseUrl, "/api/cards?q=CHARIZARD"),
+      requestJson<unknown[]>(baseUrl, "/api/cards?q=%20%20Charizard%20%20"),
+    ]);
+    assert.equal(capTitle.status, 200);
+    assert.equal(capLower.status, 200);
+    assert.equal(capUpper.status, 200);
+    assert.equal(capSpaces.status, 200);
+    assert.equal(capLower.body.pagination?.total, capTitle.body.pagination?.total);
+    assert.equal(capUpper.body.pagination?.total, capTitle.body.pagination?.total);
+    assert.equal(capSpaces.body.pagination?.total, capTitle.body.pagination?.total);
+
+    const wsOnlyRes = await requestJson<unknown[]>(baseUrl, "/api/cards?q=%20%20%20");
+    assert.equal(wsOnlyRes.status, 200);
+
+    const shortSug = await requestJson(baseUrl, "/api/cards/suggestions?q=c");
+    assert.equal(shortSug.status, 400);
+
+    interface SuggestionsPayload {
+      query: string;
+      normalizedQuery: string;
+      didYouMean: string | null;
+      suggestions: Array<{
+        text: string;
+        normalizedText: string;
+        matchType: "EXACT" | "PREFIX" | "CONTAINS" | "FUZZY";
+        similarity: number;
+      }>;
+    }
+
+    const exactSug = await requestJson<SuggestionsPayload>(
+      baseUrl,
+      "/api/cards/suggestions?q=%20%20CHARIZARD%20EX%20%20",
+    );
+    assert.equal(exactSug.status, 200);
+    assert.equal(exactSug.body.data?.normalizedQuery, "charizard ex");
+    assert.equal(exactSug.body.data?.didYouMean, null);
+    assert.equal(exactSug.body.data?.suggestions[0]?.text, "Charizard ex");
+    assert.equal(exactSug.body.data?.suggestions[0]?.matchType, "EXACT");
+    assert.ok((exactSug.body.data?.suggestions.length ?? 0) <= 8);
+
+    const typoSug = await requestJson<SuggestionsPayload>(
+      baseUrl,
+      "/api/cards/suggestions?q=charizad",
+    );
+    assert.equal(typoSug.status, 200);
+    assert.equal(typoSug.body.data?.didYouMean, "Charizard ex");
+    assert.equal(typoSug.body.data?.suggestions[0]?.text, "Charizard ex");
+    assert.equal(typoSug.body.data?.suggestions[0]?.matchType, "FUZZY");
+
+    const unknownSug = await requestJson<SuggestionsPayload>(
+      baseUrl,
+      "/api/cards/suggestions?q=zzznonexistent999",
+    );
+    assert.equal(unknownSug.status, 200);
+    assert.equal(unknownSug.body.data?.didYouMean, null);
+    assert.equal(unknownSug.body.data?.suggestions.length, 0);
+    console.log("PASS case-insensitive search, whitespace normalization, and GET /api/cards/suggestions");
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close(err => (err ? reject(err) : resolve()));

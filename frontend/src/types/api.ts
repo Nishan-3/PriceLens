@@ -278,3 +278,23 @@ export interface CardSearchParams {
   limit?: number;
   sort?: CardSortOption;
 }
+
+export type SuggestionMatchType = "EXACT" | "PREFIX" | "CONTAINS" | "FUZZY";
+
+export interface CardSearchSuggestionItem {
+  text: string;
+  normalizedText: string;
+  sampleProductId: string;
+  collectibleDomain: CollectibleDomain;
+  game: string;
+  itemCount: number;
+  matchType: SuggestionMatchType;
+  similarity: number;
+}
+
+export interface CardSearchSuggestionsResult {
+  query: string;
+  normalizedQuery: string;
+  didYouMean: string | null;
+  suggestions: CardSearchSuggestionItem[];
+}

@@ -1,6 +1,6 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { Search } from "lucide-react";
+import { SearchBar } from "./SearchBar";
 
 interface LayoutProps {
   children?: ReactNode;
@@ -10,16 +10,13 @@ export function Layout({ children }: LayoutProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const isHome = location.pathname === "/";
-  const [headerQuery, setHeaderQuery] = useState("");
 
-  function handleHeaderSubmit(event: FormEvent) {
-    event.preventDefault();
-    const trimmed = headerQuery.trim();
-    if (!trimmed) {
+  function handleHeaderSubmit(normalizedQuery: string) {
+    if (!normalizedQuery) {
       navigate("/search");
       return;
     }
-    navigate(`/search?q=${encodeURIComponent(trimmed)}`);
+    navigate(`/search?q=${encodeURIComponent(normalizedQuery)}`);
   }
 
   return (
@@ -73,31 +70,17 @@ export function Layout({ children }: LayoutProps) {
           </div>
 
           {!isHome ? (
-            <form onSubmit={handleHeaderSubmit} className="flex w-full max-w-md items-center gap-2 sm:w-auto sm:flex-1">
-              <label htmlFor="header-card-search" className="sr-only">
-                Search cards
-              </label>
-              <div className="relative flex-1">
-                <Search
-                  className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
-                  aria-hidden="true"
-                />
-                <input
-                  id="header-card-search"
-                  type="search"
-                  value={headerQuery}
-                  onChange={e => setHeaderQuery(e.target.value)}
-                  placeholder="Search cards, sets, numbers..."
-                  className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-              <button
-                type="submit"
-                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700"
-              >
-                Search
-              </button>
-            </form>
+            <div className="w-full max-w-md sm:w-auto sm:flex-1">
+              <SearchBar
+                inputId="header-card-search"
+                variant="header"
+                showSubmitButton
+                submitButtonLabel="Search"
+                placeholder="Search cards, sets, numbers..."
+                ariaLabel="Search cards"
+                onSubmitSearch={handleHeaderSubmit}
+              />
+            </div>
           ) : (
             <Link
               to="/search"

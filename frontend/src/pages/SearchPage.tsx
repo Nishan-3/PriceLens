@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { Filter, LayoutGrid, List, RotateCcw, Search, X } from "lucide-react";
+import { Filter, LayoutGrid, List, RotateCcw, X } from "lucide-react";
 import { fetchCardStats, searchCards } from "../lib/apiClient";
 import { formatGameLabel, formatNumber } from "../lib/format";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
 import { CardTile } from "../components/CardTile";
 import { PaginationControls } from "../components/PaginationControls";
+import { SearchBar } from "../components/SearchBar";
 import type {
   CardCondition,
   CardSearchParams,
@@ -73,7 +74,7 @@ export function SearchPage() {
   }, [urlParams.q]);
 
   useEffect(() => {
-    const trimmed = debouncedSearch.trim();
+    const trimmed = debouncedSearch.trim().replace(/\s+/g, " ");
     const currentQ = urlParams.q ?? "";
     if (trimmed === currentQ) return;
     setSearchParams(prev => {
@@ -502,21 +503,27 @@ export function SearchPage() {
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
       {/* Top search & sort toolbar */}
       <div className="flex flex-col gap-4 border-b border-slate-200 pb-5 md:flex-row md:items-center md:justify-between">
-        <div className="relative flex-1 max-w-xl">
-          <label htmlFor="search-page-input" className="sr-only">
-            Search cards
-          </label>
-          <Search
-            className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
-            aria-hidden="true"
-          />
-          <input
-            id="search-page-input"
-            type="search"
+        <div className="flex-1 max-w-xl">
+          <SearchBar
+            inputId="search-page-input"
+            variant="toolbar"
             value={searchInput}
-            onChange={e => setSearchInput(e.target.value)}
+            onValueChange={setSearchInput}
+            onSubmitSearch={normalized => {
+              setSearchInput(normalized);
+              setSearchParams(prev => {
+                const next = new URLSearchParams(prev);
+                if (normalized) next.set("q", normalized);
+                else next.delete("q");
+                next.set("page", "1");
+                return next;
+              });
+            }}
             placeholder="Filter by card name, set, or collector number..."
-            className="w-full rounded-xl border border-slate-300 bg-white py-2.5 pl-10 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
+            ariaLabel="Search cards"
+            domain={urlParams.domain}
+            game={urlParams.game}
+            category={urlParams.category}
           />
         </div>
 

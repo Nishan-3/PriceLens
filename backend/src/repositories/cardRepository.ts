@@ -3,6 +3,7 @@ import type {
   CardOffersQuery,
   CardPriceHistoryQuery,
   CardSearchQuery,
+  CardSuggestionsQuery,
   CardVariantsQuery,
 } from "../schemas/cardQuerySchema.js";
 import type { CollectibleDomain, ProductCategory } from "../types/tcgListing.js";
@@ -439,10 +440,10 @@ export async function searchCards(
       const pToken = pb.add(token);
       const pNumToken = pb.add(token.replace(/^#/, ""));
       conditions.push(`(
-        strpos(ti.normalized_name, ${pToken}) > 0
-        OR (ti.normalized_set_name IS NOT NULL AND strpos(ti.normalized_set_name, ${pToken}) > 0)
-        OR (ti.normalized_set_code IS NOT NULL AND strpos(ti.normalized_set_code, ${pToken}) > 0)
-        OR (ti.normalized_collector_number IS NOT NULL AND strpos(ti.normalized_collector_number, ${pNumToken}) > 0)
+        strpos(lower(ti.normalized_name), ${pToken}) > 0
+        OR (ti.normalized_set_name IS NOT NULL AND strpos(lower(ti.normalized_set_name), ${pToken}) > 0)
+        OR (ti.normalized_set_code IS NOT NULL AND strpos(lower(ti.normalized_set_code), ${pToken}) > 0)
+        OR (ti.normalized_collector_number IS NOT NULL AND strpos(lower(ti.normalized_collector_number), ${pNumToken}) > 0)
         OR (ti.player_name IS NOT NULL AND strpos(lower(ti.player_name), ${pToken}) > 0)
       )`);
     }
@@ -675,21 +676,22 @@ export async function searchCards(
       const pSearchNorm = pb.add(searchNorm);
       orderExpr = `
         CASE
-          WHEN ti.normalized_name = ${pSearchNorm} THEN 0
-          WHEN strpos(ti.normalized_name, ${pSearchNorm}) = 1 THEN 1
-          WHEN strpos(ti.normalized_name, ${pSearchNorm}) > 0 THEN 2
+          WHEN lower(ti.normalized_name) = ${pSearchNorm} THEN 0
+          WHEN strpos(lower(ti.normalized_name), ${pSearchNorm}) = 1 THEN 1
+          WHEN strpos(lower(ti.normalized_name), ${pSearchNorm}) > 0 THEN 2
           ELSE 3
         END ASC,
+        lower(ti.name) ASC,
         ti.name ASC,
         ti.raw_product_id ASC`;
     } else if (effectiveSort === "name_desc") {
-      orderExpr = `ti.name DESC, ti.raw_product_id DESC`;
+      orderExpr = `lower(ti.name) DESC, ti.name DESC, ti.raw_product_id DESC`;
     } else if (effectiveSort === "newest" || effectiveSort === "id_desc") {
       orderExpr = `ti.raw_product_id DESC`;
     } else if (effectiveSort === "id_asc") {
       orderExpr = `ti.raw_product_id ASC`;
     } else {
-      orderExpr = `ti.name ASC, ti.raw_product_id ASC`;
+      orderExpr = `lower(ti.name) ASC, ti.name ASC, ti.raw_product_id ASC`;
     }
 
     sql = `
@@ -1602,4 +1604,242 @@ export async function getCardCatalogStats(
     games: gamesRes.rows.map(r => ({ domain: r.domain, game: r.game, itemCount: r.item_count })),
     retailers: retailersRes.rows,
   };
+}
+
+export type SuggestionMatchType = "EXACT" | "PREFIX" | "CONTAINS" | "FUZZY";
+
+export interface CardSearchSuggestionItem {
+  text: string;
+  normalizedText: string;
+  sampleProductId: string;
+  collectibleDomain: CollectibleDomain;
+  game: string;
+  itemCount: number;
+  matchType: SuggestionMatchType;
+  similarity: number;
+}
+
+export interface CardSearchSuggestionsResult {
+  query: string;
+  normalizedQuery: string;
+  didYouMean: string | null;
+  suggestions: CardSearchSuggestionItem[];
+}
+
+const SUGGESTION_CACHE_MAX_ENTRIES = 500;
+const SUGGESTION_CACHE_TTL_MS = 60_000;
+const suggestionCache = new Map<
+  string,
+  { expiresAt: number; value: CardSearchSuggestionsResult }
+>();
+
+function escapeSqlLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, ch => `\\${ch}`);
+}
+
+export function clearCardSuggestionCache(): void {
+  suggestionCache.clear();
+}
+
+export async function getCardSearchSuggestions(
+  query: CardSuggestionsQuery,
+  client: DatabaseExecutor = pool,
+): Promise<CardSearchSuggestionsResult> {
+  const normalizedQuery = normalizeCardText(query.q);
+  const limit = query.limit;
+  const cacheKey = `${normalizedQuery}|${query.domain ?? ""}|${query.game ?? ""}|${query.category ?? ""}|${limit}`;
+
+  if (client === pool) {
+    const cached = suggestionCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+    if (cached) {
+      suggestionCache.delete(cacheKey);
+    }
+  }
+
+  const pb = createParamBuilder();
+  const baseFilters: string[] = [];
+  if (query.domain !== undefined) {
+    baseFilters.push(`ti.collectible_domain = ${pb.add(query.domain)}`);
+  }
+  if (query.game !== undefined) {
+    baseFilters.push(`ti.game = ${pb.add(query.game)}`);
+  }
+  if (query.category !== undefined) {
+    baseFilters.push(`ti.product_category = ${pb.add(query.category)}`);
+  }
+  const baseWherePrefix = baseFilters.length > 0 ? `${baseFilters.join(" AND ")} AND ` : "";
+
+  const escapedNorm = escapeSqlLikePattern(normalizedQuery);
+  const pNorm = pb.add(normalizedQuery);
+  const pPrefix = pb.add(`${escapedNorm}%`);
+  const pLimit = pb.add(limit);
+
+  const tokens = normalizedQuery
+    .split(" ")
+    .map(t => t.trim())
+    .filter(Boolean)
+    .slice(0, 5);
+
+  const containsTokenPredicates: string[] = [];
+  if (tokens.length > 1) {
+    const firstTokenEscaped = escapeSqlLikePattern(tokens[0]!);
+    containsTokenPredicates.push(
+      `ti.normalized_name LIKE ${pb.add(`%${firstTokenEscaped}%`)} ESCAPE '\\'`,
+    );
+    for (const token of tokens) {
+      containsTokenPredicates.push(
+        `strpos(replace(ti.normalized_name, '-', ' '), ${pb.add(token)}) > 0`,
+      );
+    }
+  } else {
+    containsTokenPredicates.push(
+      `ti.normalized_name LIKE ${pb.add(`%${escapedNorm}%`)} ESCAPE '\\'`,
+    );
+  }
+
+  const sql = `
+    WITH prefix_matches AS (
+      SELECT
+        ti.normalized_name,
+        min(ti.name) AS display_name,
+        min(ti.product_id)::text AS sample_product_id,
+        min(ti.collectible_domain) AS collectible_domain,
+        min(ti.game) AS game,
+        count(*)::int AS item_count,
+        CASE WHEN ti.normalized_name = ${pNorm} THEN 0 ELSE 1 END AS match_tier,
+        1.0::float8 AS sim_score
+      FROM tcg_items ti
+      WHERE ${baseWherePrefix}ti.normalized_name LIKE ${pPrefix} ESCAPE '\\'
+      GROUP BY ti.normalized_name
+      ORDER BY match_tier ASC, length(ti.normalized_name) ASC, count(*) DESC, ti.normalized_name ASC
+      LIMIT 12
+    ),
+    contains_matches AS (
+      SELECT
+        ti.normalized_name,
+        min(ti.name) AS display_name,
+        min(ti.product_id)::text AS sample_product_id,
+        min(ti.collectible_domain) AS collectible_domain,
+        min(ti.game) AS game,
+        count(*)::int AS item_count,
+        2 AS match_tier,
+        public.similarity(ti.normalized_name, ${pNorm})::float8 AS sim_score
+      FROM tcg_items ti
+      WHERE ${baseWherePrefix}length(${pNorm}) >= 3
+        AND (${containsTokenPredicates.join(" AND ")})
+        AND ti.normalized_name NOT LIKE ${pPrefix} ESCAPE '\\'
+      GROUP BY ti.normalized_name
+      ORDER BY sim_score DESC, length(ti.normalized_name) ASC, count(*) DESC
+      LIMIT 12
+    ),
+    fuzzy_matches AS (
+      SELECT
+        ti.normalized_name,
+        min(ti.name) AS display_name,
+        min(ti.product_id)::text AS sample_product_id,
+        min(ti.collectible_domain) AS collectible_domain,
+        min(ti.game) AS game,
+        count(*)::int AS item_count,
+        3 AS match_tier,
+        public.similarity(ti.normalized_name, ${pNorm})::float8 AS sim_score
+      FROM tcg_items ti
+      WHERE ${baseWherePrefix}length(${pNorm}) >= 3
+        AND ti.normalized_name OPERATOR(public.%) ${pNorm}
+      GROUP BY ti.normalized_name
+      ORDER BY sim_score DESC, length(ti.normalized_name) ASC, count(*) DESC
+      LIMIT 12
+    ),
+    combined AS (
+      SELECT * FROM prefix_matches
+      UNION ALL
+      SELECT * FROM contains_matches
+      UNION ALL
+      SELECT * FROM fuzzy_matches
+    ),
+    deduped AS (
+      SELECT DISTINCT ON (normalized_name)
+        normalized_name,
+        display_name,
+        sample_product_id,
+        collectible_domain,
+        game,
+        item_count,
+        match_tier,
+        sim_score
+      FROM combined
+      ORDER BY normalized_name, match_tier ASC, sim_score DESC
+    )
+    SELECT
+      normalized_name,
+      display_name,
+      sample_product_id,
+      collectible_domain,
+      game,
+      item_count,
+      match_tier,
+      sim_score
+    FROM deduped
+    ORDER BY match_tier ASC, sim_score DESC, length(normalized_name) ASC, item_count DESC, display_name ASC
+    LIMIT ${pLimit}::int
+  `;
+
+  const db: QueryExecutor = client;
+  const res = await db.query<{
+    normalized_name: string;
+    display_name: string;
+    sample_product_id: string;
+    collectible_domain: CollectibleDomain;
+    game: string;
+    item_count: number;
+    match_tier: number;
+    sim_score: number;
+  }>(sql, pb.params);
+
+  const matchTypes: Record<number, SuggestionMatchType> = {
+    0: "EXACT",
+    1: "PREFIX",
+    2: "CONTAINS",
+    3: "FUZZY",
+  };
+
+  const suggestions: CardSearchSuggestionItem[] = res.rows.map(row => ({
+    text: row.display_name,
+    normalizedText: row.normalized_name,
+    sampleProductId: row.sample_product_id,
+    collectibleDomain: row.collectible_domain,
+    game: row.game,
+    itemCount: row.item_count,
+    matchType: matchTypes[row.match_tier] ?? "FUZZY",
+    similarity: Number(row.sim_score.toFixed(4)),
+  }));
+
+  const hasDirectMatch = suggestions.some(s => s.matchType !== "FUZZY");
+  const topFuzzy = suggestions[0];
+  const didYouMean =
+    !hasDirectMatch && topFuzzy && topFuzzy.similarity >= 0.35 ? topFuzzy.text : null;
+
+  const result: CardSearchSuggestionsResult = {
+    query: query.q,
+    normalizedQuery,
+    didYouMean,
+    suggestions,
+  };
+
+  if (client === pool) {
+    if (suggestionCache.size >= SUGGESTION_CACHE_MAX_ENTRIES) {
+      const oldestKey = suggestionCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        suggestionCache.delete(oldestKey);
+      }
+    }
+    suggestionCache.set(cacheKey, {
+      expiresAt: Date.now() + SUGGESTION_CACHE_TTL_MS,
+      value: result,
+    });
+  }
+
+  return result;
 }

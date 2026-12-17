@@ -5,9 +5,12 @@ import type {
   CardOffersComparison,
   CardPriceHistoryData,
   CardSearchParams,
+  CardSearchSuggestionsResult,
   CardSummary,
   CardVariant,
+  CollectibleDomain,
   PaginationMeta,
+  ProductCategory,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -149,4 +152,19 @@ export async function fetchCardPriceHistory(
     data: res.data,
     pagination: res.pagination ?? { page: 1, limit: 50, total: res.data.observations.length, totalPages: 1 },
   };
+}
+
+export async function fetchCardSuggestions(
+  params: {
+    q: string;
+    domain?: CollectibleDomain;
+    game?: string;
+    category?: ProductCategory;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<CardSearchSuggestionsResult> {
+  const url = buildUrl("/api/cards/suggestions", params);
+  const res = await fetchJson<CardSearchSuggestionsResult>(url, signal);
+  return res.data;
 }
