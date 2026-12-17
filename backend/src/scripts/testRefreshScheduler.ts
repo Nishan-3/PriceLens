@@ -358,18 +358,44 @@ async function runTests(): Promise<void> {
   assert.equal(skippedPaused.plan[0]?.action, "SKIP_PAUSED");
   console.log("PASS access denial pauses automated requests");
 
-  // 9. Duplicate active job prevention + concurrent claiming + expired lease recovery
+  // 9. Duplicate active job prevention + pending retry reclamation + concurrent claiming + expired lease recovery
   const t4 = new Date(t3.getTime() + 60_000);
   const targetUrl = "https://mock-one.invalid/products.json";
-  const j1 = await createScrapeJob({ retailerId: r1, targetUrl, scheduledAt: t4 }, pool);
+  const j1 = await createScrapeJob(
+    { retailerId: r1, targetUrl, scheduledAt: t4, nextAttemptAt: new Date(t4.getTime() + 600_000) },
+    pool,
+  );
   await assert.rejects(
     createScrapeJob({ retailerId: r1, targetUrl, scheduledAt: new Date(t4.getTime() + 1000) }, pool),
     DuplicateScrapeJobError,
   );
-  const dupSkipped = await runPriceRefreshCycle({ pool, httpClient, retailerSlug: "mock-one", force: true });
-  assert.equal(dupSkipped.plan[0]?.action, "SKIP_ACTIVE_JOB");
+  // Delayed pending retry must be skipped until nextAttemptAt elapses.
+  const delayedSkipped = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    force: true,
+    now: () => t4,
+  });
+  assert.equal(delayedSkipped.plan[0]?.action, "SKIP_ACTIVE_JOB");
 
-  // Concurrent claiming across two jobs
+  // Once nextAttemptAt is due, the pending retry job is reclaimed and completed without duplicating scrape_jobs.
+  mode = "not_modified";
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = $2 WHERE id = $1::bigint`, [j1.id, t4.toISOString()]);
+  const reclaimedRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    force: true,
+    now: () => new Date(t4.getTime() + 1000),
+  });
+  assert.equal(reclaimedRun.reclaimedPendingJobs, 1);
+  assert.equal(reclaimedRun.enqueuedJobs, 0);
+  assert.equal(reclaimedRun.succeededJobs, 1);
+  assert.equal(reclaimedRun.results[0]?.jobId, j1.id);
+
+  // Concurrent claiming across two jobs + RUNNING job skip
+  const j1b = await createScrapeJob({ retailerId: r1, targetUrl, scheduledAt: new Date(t4.getTime() + 2000) }, pool);
   const j2 = await createScrapeJob({ retailerId: r2, targetUrl: "https://mock-two.invalid/products.json", scheduledAt: t4 }, pool);
   const [c1, c2] = await Promise.all([
     claimNextScrapeJob({ workerId: "w-1", leaseSeconds: 60 }, pool),
@@ -378,15 +404,34 @@ async function runTests(): Promise<void> {
   assert.ok(c1 && c2);
   assert.notEqual(c1.id, c2.id);
 
-  // Expire j1's lease and verify recoverExpiredScrapeJobs recovers it safely
+  const runningSkipped = await runPriceRefreshCycle({ pool, httpClient, retailerSlug: "mock-one", force: true });
+  assert.equal(runningSkipped.plan[0]?.action, "SKIP_ACTIVE_JOB");
+
+  // Expire j1b's lease and verify recoverExpiredScrapeJobs recovers it safely, then scheduler reclaims it
   await pool.query(
     `UPDATE scrape_jobs SET started_at = now() - interval '2 hours', lease_expires_at = now() - interval '1 hour' WHERE id = $1::bigint`,
-    [j1.id],
+    [j1b.id],
   );
   const recovered = await recoverExpiredScrapeJobs(pool);
   assert.equal(recovered.length, 1);
-  assert.equal(recovered[0]?.id, j1.id);
+  assert.equal(recovered[0]?.id, j1b.id);
   assert.equal(recovered[0]?.status, "PENDING");
+
+  // Cap verification: retailer refreshMaxRequests (50) must NOT exceed cycle's defaultMaxRequestsPerRetailer (1)
+  await configureRetailerRefreshPolicy(r1, { refreshMaxRequests: 50, refreshMaxConcurrency: 4 }, pool);
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = scheduled_at WHERE id = $1::bigint`, [j1b.id]);
+  const cappedBudgetRun = await runPriceRefreshCycle({
+    pool,
+    httpClient,
+    retailerSlug: "mock-one",
+    force: true,
+    concurrency: 1,
+    defaultMaxRequestsPerRetailer: 1,
+    maxPagesPerRetailer: 3,
+  });
+  assert.equal(cappedBudgetRun.results[0]?.requestsSent, 1);
+  assert.equal(cappedBudgetRun.results[0]?.jobId, j1b.id);
+  console.log("PASS pending retry reclamation, running job skip, lease recovery, and budget cap enforcement");
 
   // Transaction rollback test
   await pool.query("BEGIN");
@@ -410,7 +455,7 @@ async function runTests(): Promise<void> {
   });
   assert.equal(abortedRun.aborted, true);
   assert.equal(abortedRun.processedJobs, 0);
-  console.log("PASS duplicate job prevention, concurrent claiming, lease recovery, rollback, and graceful shutdown");
+  console.log("PASS duplicate job prevention, concurrent claiming, rollback, and graceful shutdown");
 
   void j2;
 }
