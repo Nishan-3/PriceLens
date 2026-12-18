@@ -16,8 +16,11 @@ const {
   recoverExpiredScrapeJobs,
 } = await import("../repositories/scrapeJobRepository.js");
 const {
+  collectSchedulerMonitoringSnapshot,
   computeJitteredBackoffSeconds,
   configureRetailerRefreshPolicy,
+  loadRetailerRefreshCandidates,
+  runAutomatedRefreshScheduler,
   runPriceRefreshCycle,
 } = await import("../services/priceRefreshScheduler.js");
 
@@ -514,7 +517,34 @@ async function runTests(): Promise<void> {
   });
   assert.equal(abortedRun.aborted, true);
   assert.equal(abortedRun.processedJobs, 0);
-  console.log("PASS duplicate job prevention, concurrent claiming, rollback, and graceful shutdown");
+
+  // Overdue anti-starvation fairness & bounded automated scheduler loop monitoring.
+  const rSmallOverdue = await seedRetailer("Small Overdue Shop", "small-overdue", 24);
+  await pool.query(
+    `UPDATE retailers
+     SET country_code = 'US',
+         next_refresh_at = now() - interval '36 hours',
+         last_refreshed_at = now() - interval '72 hours'
+     WHERE id = $1::bigint`,
+    [rSmallOverdue],
+  );
+  const candidates = await loadRetailerRefreshCandidates(pool);
+  assert.equal(candidates[0]?.retailerId, rSmallOverdue);
+
+  const autoReport = await runAutomatedRefreshScheduler({
+    pool,
+    httpClient,
+    retailerSlug: "small-overdue",
+    dryRun: true,
+    force: false,
+    cycles: 2,
+    intervalSeconds: 0,
+    sleep: async () => {},
+  });
+  assert.equal(autoReport.cyclesExecuted, 2);
+  assert.ok(autoReport.lastSnapshot !== null);
+  assert.equal((await collectSchedulerMonitoringSnapshot(pool)).expiredRunningLeases, 0);
+  console.log("PASS duplicate job prevention, concurrent claiming, rollback, fairness, and graceful shutdown");
 
   void j2;
 }

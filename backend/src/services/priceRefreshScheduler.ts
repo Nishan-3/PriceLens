@@ -312,6 +312,7 @@ export async function loadRetailerRefreshCandidates(
              SELECT 1 FROM catalog_subfeed_checkpoints sf
              WHERE sf.retailer_id = r.id
                AND (sf.scan_status IN ('PENDING', 'IN_PROGRESS', 'CAPPED')
+                 OR (sf.scan_status = 'INTERRUPTED' AND (sf.fits_under_25k_limit OR coalesce(sf.last_error, '') NOT LIKE '%HTTP 400%'))
                  OR (sf.scan_status IN ('EXHAUSTED', 'EMPTY') AND (sf.last_synced_at IS NULL OR sf.last_synced_at < now() - (r.refresh_interval_hours * interval '1 hour'))))
            ) OR NOT EXISTS (SELECT 1 FROM catalog_subfeed_checkpoints sf WHERE sf.retailer_id = r.id)`
          : "FALSE"} AS has_due_subfeeds,
@@ -344,9 +345,10 @@ export async function loadRetailerRefreshCandidates(
        LIMIT 1
      ) pj ON TRUE
      ORDER BY (r.country_code='US') DESC,
-       date_trunc('day', coalesce(r.next_refresh_at, c.updated_at, r.created_at)) ASC,
-       coalesce(d.stock,0) DESC, coalesce(d.competing,0) DESC, coalesce(ch.changed,0) DESC,
-       r.last_refreshed_at ASC NULLS FIRST, r.id ASC`,
+       (coalesce(r.next_refresh_at, c.updated_at, r.created_at) <= now() - (r.refresh_interval_hours * interval '1 hour')) DESC,
+       date_trunc('hour', coalesce(r.next_refresh_at, c.updated_at, r.created_at)) ASC,
+       r.last_refreshed_at ASC NULLS FIRST,
+       coalesce(d.stock,0) DESC, coalesce(d.competing,0) DESC, coalesce(ch.changed,0) DESC, r.id ASC`,
     params,
   );
 
@@ -1193,6 +1195,195 @@ export async function runPriceRefreshCycle(
   }
 
   return summary;
+}
+
+export interface SchedulerMonitoringSnapshot {
+  sampledAt: string;
+  activeUsRetailers: number;
+  overdueUsRetailers: number;
+  activeUsUsdListings: number;
+  fresh24hListings: number;
+  fresh24hPct: number;
+  expiredRunningLeases: number;
+}
+
+export interface AutomatedRefreshOptions extends PriceRefreshSchedulerOptions {
+  cycles?: number;
+  intervalSeconds?: number;
+  maxRuntimeSeconds?: number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onCycleComplete?: (entry: {
+    cycle: number;
+    durationMs: number;
+    offersPerSecond: number;
+    httpFailureRate: number;
+    summary: PriceRefreshCycleSummary;
+    snapshot: SchedulerMonitoringSnapshot;
+  }) => void;
+}
+
+export interface AutomatedRefreshReport {
+  aborted: boolean;
+  cyclesExecuted: number;
+  totalDurationMs: number;
+  totalOffersProcessed: number;
+  totalRequestsSent: number;
+  totalFailedRequests: number;
+  lastSnapshot: SchedulerMonitoringSnapshot | null;
+  cycles: Array<{
+    cycle: number;
+    durationMs: number;
+    offersPerSecond: number;
+    httpFailureRate: number;
+    summary: PriceRefreshCycleSummary;
+    snapshot: SchedulerMonitoringSnapshot;
+  }>;
+}
+
+export async function collectSchedulerMonitoringSnapshot(
+  db: QueryExecutor,
+): Promise<SchedulerMonitoringSnapshot> {
+  const { rows } = await db.query<{
+    active_us_retailers: number;
+    overdue_us_retailers: number;
+    active_us_usd_listings: number;
+    fresh_24h_listings: number;
+    expired_running_leases: number;
+  }>(`
+    SELECT
+      (SELECT count(*)::int FROM retailers WHERE is_active = TRUE AND country_code = 'US') AS active_us_retailers,
+      (
+        SELECT count(*)::int
+        FROM retailers
+        WHERE is_active = TRUE
+          AND country_code = 'US'
+          AND discovery_endpoint IS NOT NULL
+          AND (refresh_paused_until IS NULL OR refresh_paused_until <= now())
+          AND COALESCE(next_refresh_at, created_at) <= now() - (refresh_interval_hours * interval '1 hour')
+      ) AS overdue_us_retailers,
+      (
+        SELECT count(*)::int
+        FROM listings l
+        JOIN retailers r ON r.id = l.retailer_id
+        WHERE l.is_active = TRUE AND r.is_active = TRUE AND r.country_code = 'US' AND l.latest_currency = 'USD'
+      ) AS active_us_usd_listings,
+      (
+        SELECT count(*)::int
+        FROM listings l
+        JOIN retailers r ON r.id = l.retailer_id
+        WHERE l.is_active = TRUE AND r.is_active = TRUE AND r.country_code = 'US' AND l.latest_currency = 'USD'
+          AND l.last_checked_at IS NOT NULL
+          AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
+      ) AS fresh_24h_listings,
+      (
+        SELECT count(*)::int
+        FROM scrape_jobs
+        WHERE status = 'RUNNING' AND lease_expires_at <= now()
+      ) AS expired_running_leases
+  `);
+  const row = rows[0]!;
+  const fresh24hPct =
+    row.active_us_usd_listings > 0
+      ? Number(((row.fresh_24h_listings * 100) / row.active_us_usd_listings).toFixed(2))
+      : 100;
+  return {
+    sampledAt: new Date().toISOString(),
+    activeUsRetailers: row.active_us_retailers,
+    overdueUsRetailers: row.overdue_us_retailers,
+    activeUsUsdListings: row.active_us_usd_listings,
+    fresh24hListings: row.fresh_24h_listings,
+    fresh24hPct,
+    expiredRunningLeases: row.expired_running_leases,
+  };
+}
+
+function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Runs bounded recurring refresh cycles with per-cycle freshness/fairness monitoring.
+ */
+export async function runAutomatedRefreshScheduler(
+  options: AutomatedRefreshOptions,
+): Promise<AutomatedRefreshReport> {
+  const startMs = Date.now();
+  const maxCycles = options.cycles ?? Number.POSITIVE_INFINITY;
+  const intervalMs = Math.max(0, Math.floor((options.intervalSeconds ?? 300) * 1000));
+  const maxRuntimeMs =
+    options.maxRuntimeSeconds !== undefined ? Math.max(1000, Math.floor(options.maxRuntimeSeconds * 1000)) : null;
+  const sleep = options.sleep ?? defaultAbortableSleep;
+
+  const report: AutomatedRefreshReport = {
+    aborted: false,
+    cyclesExecuted: 0,
+    totalDurationMs: 0,
+    totalOffersProcessed: 0,
+    totalRequestsSent: 0,
+    totalFailedRequests: 0,
+    lastSnapshot: null,
+    cycles: [],
+  };
+
+  for (let cycle = 1; cycle <= maxCycles; cycle++) {
+    if (options.signal?.aborted) {
+      report.aborted = true;
+      break;
+    }
+    if (maxRuntimeMs !== null && Date.now() - startMs >= maxRuntimeMs) {
+      break;
+    }
+
+    const cycleStart = Date.now();
+    const summary = await runPriceRefreshCycle(options);
+    const durationMs = Math.max(1, Date.now() - cycleStart);
+    const cycleOffers = summary.results.reduce((acc, r) => acc + r.offersProcessed, 0);
+    const cycleRequests = summary.results.reduce((acc, r) => acc + r.requestsSent, 0);
+    const cycleFailures = summary.results.reduce((acc, r) => acc + r.failedRequests, 0);
+    const snapshot = await collectSchedulerMonitoringSnapshot(options.pool);
+
+    const entry = {
+      cycle,
+      durationMs,
+      offersPerSecond: Number((cycleOffers / (durationMs / 1000)).toFixed(2)),
+      httpFailureRate: cycleRequests > 0 ? Number((cycleFailures / cycleRequests).toFixed(4)) : 0,
+      summary,
+      snapshot,
+    };
+
+    report.cyclesExecuted++;
+    report.totalOffersProcessed += cycleOffers;
+    report.totalRequestsSent += cycleRequests;
+    report.totalFailedRequests += cycleFailures;
+    report.lastSnapshot = snapshot;
+    report.cycles.push(entry);
+    options.onCycleComplete?.(entry);
+
+    if (summary.aborted || options.signal?.aborted) {
+      report.aborted = true;
+      break;
+    }
+    if (cycle >= maxCycles) break;
+    if (maxRuntimeMs !== null && Date.now() - startMs + intervalMs >= maxRuntimeMs) {
+      break;
+    }
+
+    await sleep(intervalMs, options.signal);
+  }
+
+  report.totalDurationMs = Date.now() - startMs;
+  return report;
 }
 
 // Keep unused adapter references clear for tree-shaking / documentation.

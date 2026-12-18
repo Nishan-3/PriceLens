@@ -123,4 +123,87 @@ const overflow = evaluateOfferShipping({
 });
 assert.equal(overflow.exactDeliveredPriceCents, null);
 
+// 8. Policy verification staleness & contiguous US (excludes AK/HI) checks.
+const staleCheck = evaluateOfferShipping({
+  itemPriceCents: 6000,
+  listingShippingCents: null,
+  currency: "USD",
+  now: new Date("2027-02-01T00:00:00.000Z"),
+  policy: {
+    ...basePolicy,
+    exceptionsNote: "Contiguous US only (excludes HI/AK)",
+  },
+});
+assert.equal(staleCheck.policyStale, true);
+
+const alaskaExcluded = evaluateOfferShipping({
+  itemPriceCents: 6000,
+  listingShippingCents: null,
+  currency: "USD",
+  destinationSubregion: "AK",
+  now: new Date("2026-12-19T00:00:00.000Z"),
+  policy: {
+    ...basePolicy,
+    exceptionsNote: "Contiguous US only (excludes HI/AK)",
+  },
+});
+assert.equal(alaskaExcluded.freeShippingApplied, false);
+assert.equal(alaskaExcluded.shippingCents, 499);
+
+// 9. Category-aware singles flat rate, singles free threshold, and PWE non-graded guard.
+const singlesPolicy: RetailerShippingPolicy = {
+  ...basePolicy,
+  flatRateCents: 1000,
+  freeShippingThresholdCents: 50000,
+  exceptionsNote: "[SINGLES_FLAT_CENTS=500] Singles orders < $500 flat $5; Contiguous US only.",
+};
+const singleOffer = evaluateOfferShipping({
+  itemPriceCents: 1200,
+  listingShippingCents: null,
+  currency: "USD",
+  productCategory: "SINGLE",
+  isGraded: false,
+  policy: singlesPolicy,
+});
+assert.equal(singleOffer.shippingBasis, "ESTIMATED");
+assert.equal(singleOffer.shippingCents, 500);
+assert.equal(singleOffer.estimatedDeliveredPriceCents, 1700);
+
+const sealedOffer = evaluateOfferShipping({
+  itemPriceCents: 1200,
+  listingShippingCents: null,
+  currency: "USD",
+  productCategory: "SEALED",
+  policy: singlesPolicy,
+});
+assert.equal(sealedOffer.shippingCents, 1000);
+
+const pwePolicy: RetailerShippingPolicy = {
+  ...basePolicy,
+  flatRateCents: null,
+  freeShippingThresholdCents: 8501,
+  exceptionsNote: "Singles: $1.29 pwe (under 2oz); [SINGLES_FREE_CENTS=6001] for promo.",
+};
+const ungradedPwe = evaluateOfferShipping({
+  itemPriceCents: 500,
+  listingShippingCents: null,
+  currency: "USD",
+  productCategory: "SINGLE",
+  isGraded: false,
+  policy: pwePolicy,
+});
+assert.equal(ungradedPwe.shippingBasis, "ESTIMATED");
+assert.equal(ungradedPwe.shippingCents, 129);
+
+const gradedNotPwe = evaluateOfferShipping({
+  itemPriceCents: 500,
+  listingShippingCents: null,
+  currency: "USD",
+  productCategory: "SINGLE",
+  isGraded: true,
+  policy: pwePolicy,
+});
+assert.equal(gradedNotPwe.shippingBasis, "UNKNOWN");
+assert.equal(gradedNotPwe.estimatedDeliveredPriceCents, null);
+
 console.log("Shipping policy intelligence tests passed.");

@@ -1,6 +1,6 @@
 import "dotenv/config";
 import pg from "pg";
-import { runPriceRefreshCycle } from "../services/priceRefreshScheduler.js";
+import { runAutomatedRefreshScheduler, runPriceRefreshCycle } from "../services/priceRefreshScheduler.js";
 
 const args = process.argv.slice(2);
 
@@ -10,16 +10,20 @@ function stringFlag(name: string): string | undefined {
   return raw?.trim() || undefined;
 }
 
-function intFlag(name: string, fallback: number): number {
+function intFlag(name: string, fallback: number, min = 1): number {
   const idx = args.indexOf(name);
   const raw = idx !== -1 ? args[idx + 1] : undefined;
-  const parsed = raw ? Number(raw) : fallback;
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+  const parsed = raw !== undefined ? Number(raw) : fallback;
+  return Number.isInteger(parsed) && parsed >= min ? parsed : fallback;
 }
 
 const dryRun = args.includes("--dry-run");
 const force = args.includes("--force");
 const executeLive = args.includes("--execute");
+const daemonMode = args.includes("--daemon");
+const cyclesArg = args.includes("--cycles") ? intFlag("--cycles", 1) : daemonMode ? Number.POSITIVE_INFINITY : 1;
+const intervalSeconds = intFlag("--interval-seconds", 300, 0);
+const maxRuntimeSeconds = args.includes("--max-runtime-seconds") ? intFlag("--max-runtime-seconds", 3600) : undefined;
 const retailerSlug = stringFlag("--retailer");
 const retailerSlugsRaw = stringFlag("--retailers");
 const retailerSlugs = retailerSlugsRaw
@@ -59,43 +63,62 @@ const pool = new pg.Pool({
 });
 
 try {
-  const summary = await runPriceRefreshCycle({
-    pool,
-    dryRun,
-    force,
-    ...(retailerSlug !== undefined ? { retailerSlug } : {}),
-    ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),
-    maxRetailers,
-    concurrency,
-    maxPagesPerRetailer,
-    defaultMaxRequestsPerRetailer: maxRequestsPerRetailer,
-    signal: controller.signal,
-  });
+  if (daemonMode || args.includes("--cycles")) {
+    const report = await runAutomatedRefreshScheduler({
+      pool,
+      dryRun,
+      force,
+      cycles: cyclesArg,
+      intervalSeconds,
+      ...(maxRuntimeSeconds !== undefined ? { maxRuntimeSeconds } : {}),
+      ...(retailerSlug !== undefined ? { retailerSlug } : {}),
+      ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),
+      maxRetailers,
+      concurrency,
+      maxPagesPerRetailer,
+      defaultMaxRequestsPerRetailer: maxRequestsPerRetailer,
+      signal: controller.signal,
+    });
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    const summary = await runPriceRefreshCycle({
+      pool,
+      dryRun,
+      force,
+      ...(retailerSlug !== undefined ? { retailerSlug } : {}),
+      ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),
+      maxRetailers,
+      concurrency,
+      maxPagesPerRetailer,
+      defaultMaxRequestsPerRetailer: maxRequestsPerRetailer,
+      signal: controller.signal,
+    });
 
-  console.log(
-    JSON.stringify(
-      {
-        dryRun: summary.dryRun,
-        aborted: summary.aborted,
-        recoveredExpiredJobs: summary.recoveredExpiredJobs,
-        plannedCount: summary.plannedCount,
-        enqueuedJobs: summary.enqueuedJobs,
-        reclaimedPendingJobs: summary.reclaimedPendingJobs,
-        duplicateJobsPrevented: summary.duplicateJobsPrevented,
-        processedJobs: summary.processedJobs,
-        succeededJobs: summary.succeededJobs,
-        partialJobs: summary.partialJobs,
-        rateLimitedJobs: summary.rateLimitedJobs,
-        pausedRetailers: summary.pausedRetailers,
-        retriedJobs: summary.retriedJobs,
-        failedJobs: summary.failedJobs,
-        planSample: summary.plan.slice(0, 20),
-        results: summary.results,
-      },
-      null,
-      2,
-    ),
-  );
+    console.log(
+      JSON.stringify(
+        {
+          dryRun: summary.dryRun,
+          aborted: summary.aborted,
+          recoveredExpiredJobs: summary.recoveredExpiredJobs,
+          plannedCount: summary.plannedCount,
+          enqueuedJobs: summary.enqueuedJobs,
+          reclaimedPendingJobs: summary.reclaimedPendingJobs,
+          duplicateJobsPrevented: summary.duplicateJobsPrevented,
+          processedJobs: summary.processedJobs,
+          succeededJobs: summary.succeededJobs,
+          partialJobs: summary.partialJobs,
+          rateLimitedJobs: summary.rateLimitedJobs,
+          pausedRetailers: summary.pausedRetailers,
+          retriedJobs: summary.retriedJobs,
+          failedJobs: summary.failedJobs,
+          planSample: summary.plan.slice(0, 20),
+          results: summary.results,
+        },
+        null,
+        2,
+      ),
+    );
+  }
 } finally {
   await pool.end();
 }
