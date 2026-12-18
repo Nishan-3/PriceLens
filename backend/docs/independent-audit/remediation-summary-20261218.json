@@ -1,0 +1,112 @@
+{
+  "executedAt": "2026-12-18T19:25:29.564Z",
+  "ledgerFile": "/Users/nishanthapa/Desktop/priceLens/backend/docs/independent-audit/remediation-ledger-20261218.jsonl",
+  "totalAffectedRows": 29924,
+  "kindCounts": {
+    "ZERO_PRICE_QUARANTINE": 24114,
+    "SEALED_SINGLE": 5525,
+    "THE_LIST_WRONG": 230,
+    "THE_LIST_POLLUTED_ITEM": 55
+  },
+  "batchResults": {
+    "rematchedSaved": 285,
+    "movedToPending": 5525,
+    "excluded": 0,
+    "historyWritten": 0
+  },
+  "actionSummary": {
+    "ZERO_PRICE_QUARANTINE": {
+      "total": 24114,
+      "matchedAfter": 0,
+      "pendingAfter": 0,
+      "inactiveAfter": 24114
+    },
+    "SEALED_SINGLE": {
+      "total": 5525,
+      "matchedAfter": 0,
+      "pendingAfter": 5525,
+      "inactiveAfter": 0
+    },
+    "THE_LIST_POLLUTED_ITEM": {
+      "total": 55,
+      "matchedAfter": 55,
+      "pendingAfter": 0,
+      "inactiveAfter": 0
+    },
+    "THE_LIST_WRONG": {
+      "total": 230,
+      "matchedAfter": 230,
+      "pendingAfter": 0,
+      "inactiveAfter": 0
+    }
+  },
+  "pollutedItemsFixed": [
+    {
+      "productId": "10920",
+      "setCode": "THS",
+      "normalizedSetCode": "ths",
+      "setName": "The List"
+    },
+    {
+      "productId": "11977",
+      "setCode": "RNA",
+      "normalizedSetCode": "rna",
+      "setName": "The List"
+    },
+    {
+      "productId": "11978",
+      "setCode": "RNA",
+      "normalizedSetCode": "rna",
+      "setName": "The List"
+    },
+    {
+      "productId": "57298",
+      "setCode": "AKH",
+      "normalizedSetCode": "akh",
+      "setName": "The List"
+    },
+    {
+      "productId": "58246",
+      "setCode": "C21",
+      "normalizedSetCode": "c21",
+      "setName": "The List"
+    },
+    {
+      "productId": "67703",
+      "setCode": "WWK",
+      "normalizedSetCode": "wwk",
+      "setName": "The List"
+    },
+    {
+      "productId": "72928",
+      "setCode": "DDE",
+      "normalizedSetCode": "dde",
+      "setName": "The List"
+    },
+    {
+      "productId": "77151",
+      "setCode": "INV",
+      "normalizedSetCode": "inv",
+      "setName": "The List"
+    },
+    {
+      "productId": "77915",
+      "setCode": "ULG",
+      "normalizedSetCode": "ulg",
+      "setName": "The List"
+    },
+    {
+      "productId": "77960",
+      "setCode": "MM2",
+      "normalizedSetCode": "mm2",
+      "setName": "The List"
+    }
+  ],
+  "prePriceHistoryCount": 2923047,
+  "postPriceHistoryCount": 2923047,
+  "residual": {
+    "zero_price_active": "0",
+    "remaining_sealed_singles": "0",
+    "remaining_wrong_the_list": "0"
+  }
+}

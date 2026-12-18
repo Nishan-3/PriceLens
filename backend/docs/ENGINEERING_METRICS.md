@@ -1632,3 +1632,7 @@ Raw snapshots and optional benchmark samples stay under ignored .metrics/. SHA-2
 | Code coverage, comprehensive test and regression counts, total CI successes | Coverage reporter, structured case IDs and complete run history |
 | Delivered spreads and realized customer savings | Confirmed shipping and separately verified purchase outcomes |
 | Historical identity-safe events | Versioned identity on each observation |
+
+### 2026-12-18 independent audit (uncommitted)
+
+On a restored pre-cleanup dataset of 2,613,453 listings, the independent engine replay found 23,518 products with at least two eligible retailers. The final working tree passed all 20 verification scripts. Under two concurrent listing deactivations migration 012 left one active offer for a product with zero, while migration 013 reported zero under the same test. The historical dataset and benchmark conditions are detailed in the [independent audit](INDEPENDENT_AUDIT_REPORT.md).
