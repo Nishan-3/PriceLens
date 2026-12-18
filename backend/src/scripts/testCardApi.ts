@@ -11,7 +11,45 @@ process.env.DATABASE_URL = dbUrl.href;
 
 const { pool, shutdownPool } = await import("../config/database.js");
 process.env.API_ALLOWED_ORIGINS = "https://frontend.example";
+process.env.API_RATE_LIMIT_PER_MINUTE = "100000";
 const { app } = await import("../app.js");
+const { createRateLimiter, rateLimitPerMinuteFromEnv } = await import("../middleware/rateLimit.js");
+
+// Rate limiter unit checks (fake clock, fake request/response).
+{
+  let clock = 1_000_000;
+  const limiter = createRateLimiter({ limit: 2, windowMs: 60_000, maxTrackedClients: 2, now: () => clock });
+  const call = (ip: string) => {
+    const headers: Record<string, string> = {};
+    const out = { status: 200, nextCalled: false, headers };
+    const res = {
+      set(k: string, v: string) { headers[k] = v; return res; },
+      status(code: number) { out.status = code; return res; },
+      json() { return res; },
+    };
+    limiter({ ip, socket: {} } as never, res as never, () => { out.nextCalled = true; });
+    return out;
+  };
+  assert.equal(call("10.0.0.1").nextCalled, true);
+  assert.equal(call("10.0.0.1").nextCalled, true);
+  const limited = call("10.0.0.1");
+  assert.equal(limited.status, 429);
+  assert.equal(limited.nextCalled, false);
+  assert.equal(limited.headers["Retry-After"], "60");
+  assert.equal(call("10.0.0.2").nextCalled, true, "other clients are unaffected");
+  assert.equal(call("10.0.0.3").status, 429, "tracking table is bounded");
+  clock += 60_000;
+  assert.equal(call("10.0.0.1").nextCalled, true, "window resets");
+  const off = createRateLimiter({ limit: 0, windowMs: 60_000 });
+  let passed = 0;
+  for (let i = 0; i < 1000; i++) off({ ip: "x", socket: {} } as never, {} as never, () => { passed++; });
+  assert.equal(passed, 1000);
+  assert.equal(rateLimitPerMinuteFromEnv(undefined), 600);
+  assert.equal(rateLimitPerMinuteFromEnv("0"), 0);
+  assert.equal(rateLimitPerMinuteFromEnv("-5"), 600);
+  assert.equal(rateLimitPerMinuteFromEnv("abc"), 600);
+  console.log("PASS API rate limiter: per-client cap, 429 + Retry-After, bounded table, window reset, disable switch");
+}
 
 interface ApiEnvelope<T = unknown> {
   success: boolean;

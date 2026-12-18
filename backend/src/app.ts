@@ -1,5 +1,6 @@
 import express, { type ErrorRequestHandler } from "express";
 import { pool } from "./config/database.js";
+import { createRateLimiter, rateLimitPerMinuteFromEnv } from "./middleware/rateLimit.js";
 import { cardRoutes } from "./routes/cardRoutes.js";
 import { productRoutes } from "./routes/productRoutes.js";
 
@@ -38,6 +39,11 @@ app.get("/ready", async (_req, res) => {
   }
 });
 
+// Per-client request cap for data endpoints only; /health and /ready stay unthrottled for probes.
+app.use("/api", createRateLimiter({
+  limit: rateLimitPerMinuteFromEnv(process.env.API_RATE_LIMIT_PER_MINUTE),
+  windowMs: 60_000,
+}));
 app.use("/api/products", productRoutes);
 app.use("/api/cards", cardRoutes);
 

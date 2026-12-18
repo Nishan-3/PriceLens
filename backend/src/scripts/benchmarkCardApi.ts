@@ -2,7 +2,9 @@ import "dotenv/config";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
-import { app } from "../app.js";
+// The benchmark is one client by design; measure the query path, not the per-client limiter.
+process.env.API_RATE_LIMIT_PER_MINUTE ??= "0";
+const { app } = await import("../app.js");
 import { pool, shutdownPool } from "../config/database.js";
 
 function percentile(sorted: number[], p: number): number {
