@@ -1,13 +1,41 @@
 import express, { type ErrorRequestHandler } from "express";
+import { pool } from "./config/database.js";
 import { cardRoutes } from "./routes/cardRoutes.js";
 import { productRoutes } from "./routes/productRoutes.js";
 
 export const app = express();
 
-app.use(express.json());
+app.disable("x-powered-by");
+const allowedOrigins = new Set(process.env.API_ALLOWED_ORIGINS?.split(",").map(origin => origin.trim()).filter(Boolean));
+
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  res.vary("Origin");
+  const origin = req.get("Origin");
+  if (origin && allowedOrigins.has(origin)) {
+    res.set("Access-Control-Allow-Origin", origin);
+    res.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    if (req.method === "OPTIONS") {
+      res.sendStatus(204);
+      return;
+    }
+  }
+  next();
+});
+app.use(express.json({ limit: "100kb" }));
 
 app.get("/health", (_req, res) => {
   res.json({ success: true, message: "PriceLens API is running" });
+});
+
+app.get("/ready", async (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    await pool.query("SELECT 1");
+    res.json({ success: true });
+  } catch {
+    res.status(503).json({ success: false, message: "Database unavailable" });
+  }
 });
 
 app.use("/api/products", productRoutes);
@@ -20,6 +48,11 @@ const handleError: ErrorRequestHandler = (error: unknown, _req, res, next) => {
 
   if (error instanceof SyntaxError && "type" in error && error.type === "entity.parse.failed") {
     res.status(400).json({ success: false, message: "Invalid JSON" });
+    return;
+  }
+
+  if (typeof error === "object" && error !== null && "type" in error && error.type === "entity.too.large") {
+    res.status(413).json({ success: false, message: "Request body too large" });
     return;
   }
 

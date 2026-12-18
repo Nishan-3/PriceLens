@@ -4,6 +4,11 @@ import type { QueryExecutor } from "../repositories/productRepository.js";
 import { recordPriceObservation } from "../repositories/priceHistoryRepository.js";
 import { completeScrapeJob, type ScrapeJob } from "../repositories/scrapeJobRepository.js";
 import type { TcgOffer } from "../types/tcgListing.js";
+import {
+  areSetNamesCompatible,
+  DISTINCT_REPRINT_COLLECTIONS,
+  GENERIC_ERA_SET_CODES,
+} from "./tcgComparison.js";
 
 export type TcgPersistenceOutcome =
   | {
@@ -155,9 +160,31 @@ function getCanonicalItemKey(offer: TcgOffer): string {
   if (!isSingle) {
     return `SEALED|${offer.game}|${normName}`;
   }
-  const setKey = normKey((offer.setCode ?? offer.setName) || "");
+  const normSetCode = offer.setCode ? normKey(offer.setCode) : null;
+  const normSetName = offer.setName ? normKey(offer.setName) : null;
+  const useScoped =
+    (normSetName !== null && DISTINCT_REPRINT_COLLECTIONS.has(normSetName)) ||
+    (normSetCode !== null && GENERIC_ERA_SET_CODES.has(normSetCode));
+  const setKey = useScoped ? `${normSetCode ?? ""}|${normSetName ?? ""}` : (normSetCode ?? normSetName ?? "");
   const normNum = normKey(offer.collectorNumber ?? "").replace(/^#/, "");
   return `SINGLE|${offer.game}|${setKey}|${normNum}|${normName}`;
+}
+
+export function isCandidateTcgItemCompatible(
+  offerSetCode: string | null,
+  offerSetName: string | null,
+  dbSetCode: string | null,
+  dbSetName: string | null,
+): boolean {
+  const leftName = offerSetName ? normKey(offerSetName) : "";
+  const rightName = dbSetName ? normKey(dbSetName) : "";
+  const normDbCode = dbSetCode ? normKey(dbSetCode) : "";
+  if (rightName && DISTINCT_REPRINT_COLLECTIONS.has(rightName) && !leftName && normDbCode !== "plst") {
+    return false;
+  }
+  if (!leftName || !rightName) return true;
+  const code = normKey(offerSetCode ?? dbSetCode ?? "");
+  return areSetNamesCompatible(code, leftName, rightName);
 }
 
 function getCanonicalVariantKey(productId: string, offer: TcgOffer): string {
@@ -204,7 +231,7 @@ function resolveCardConditionForDb(offer: TcgOffer): TcgOffer["condition"] {
 async function getOrCreateTcgItemAndVariant(
   offer: TcgOffer,
   db: QueryExecutor,
-): Promise<{ productId: string; variantId: string }> {
+): Promise<{ productId: string; variantId: string } | null> {
   const isSingle = offer.category === "SINGLE";
   const itemName = (isSingle ? offer.cardName : offer.title) ?? offer.title;
   const normName = normKey(itemName);
@@ -215,19 +242,33 @@ async function getOrCreateTcgItemAndVariant(
   const collectorNumber = isSingle ? (offer.collectorNumber ?? null) : null;
   const normNumber = collectorNumber ? normKey(collectorNumber).replace(/^#/, "") : null;
 
-  let productId: string | undefined;
-  if (isSingle) {
-    const existing = await db.query<{ productId: string }>(
-      `SELECT product_id::text AS "productId"
+  const findCompatibleSingle = async (): Promise<{ productId?: string | undefined; ambiguous: boolean }> => {
+    const existing = await db.query<{ productId: string; setCode: string | null; setName: string | null }>(
+      `SELECT product_id::text AS "productId", set_code AS "setCode", set_name AS "setName"
        FROM tcg_items
        WHERE product_category = 'SINGLE'
          AND game = $1
-         AND COALESCE(normalized_set_code, normalized_set_name) = $2
+         AND (
+           COALESCE(normalized_set_code, normalized_set_name) = $2
+           OR ($5::text IS NOT NULL AND normalized_set_name = $5
+               AND ($6::text IS NULL OR normalized_set_code IS NULL OR normalized_set_code = $6))
+         )
          AND normalized_collector_number = $3
          AND normalized_name = $4`,
-      [offer.game, normSetCode ?? normSetName, normNumber, normName],
+      [offer.game, normSetCode ?? normSetName, normNumber, normName, normSetName, normSetCode],
     );
-    productId = existing.rows[0]?.productId;
+    const compatible = existing.rows.filter(r =>
+      isCandidateTcgItemCompatible(setCode, setName, r.setCode, r.setName),
+    );
+    if (compatible.length > 1) return { ambiguous: true };
+    return { productId: compatible[0]?.productId, ambiguous: false };
+  };
+
+  let productId: string | undefined;
+  if (isSingle) {
+    const found = await findCompatibleSingle();
+    if (found.ambiguous) return null;
+    productId = found.productId;
   } else {
     const existing = await db.query<{ productId: string }>(
       `SELECT product_id::text AS "productId"
@@ -278,17 +319,9 @@ async function getOrCreateTcgItemAndVariant(
     } else {
       await db.query("DELETE FROM products WHERE id = $1::bigint", [createdProductId]);
       if (isSingle) {
-        const reread = await db.query<{ productId: string }>(
-          `SELECT product_id::text AS "productId"
-           FROM tcg_items
-           WHERE product_category = 'SINGLE'
-             AND game = $1
-             AND COALESCE(normalized_set_code, normalized_set_name) = $2
-             AND normalized_collector_number = $3
-             AND normalized_name = $4`,
-          [offer.game, normSetCode ?? normSetName, normNumber, normName],
-        );
-        productId = reread.rows[0]?.productId;
+        const found = await findCompatibleSingle();
+        if (found.ambiguous || !found.productId) return null;
+        productId = found.productId;
       } else {
         const reread = await db.query<{ productId: string }>(
           `SELECT product_id::text AS "productId"
@@ -299,8 +332,8 @@ async function getOrCreateTcgItemAndVariant(
           [offer.game, normName],
         );
         productId = reread.rows[0]?.productId;
+        if (!productId) throw new Error("Failed to resolve tcg_items row");
       }
-      if (!productId) throw new Error("Failed to resolve tcg_items row");
     }
   }
 
@@ -367,14 +400,16 @@ export async function persistTcgOfferInTransaction(
   const canMatch = !isAccessoryOrUnknown && unresolvedReasons.length === 0;
 
   let resolved: { productId: string; variantId: string } | null = null;
+  let identityCollision = false;
   if (canMatch) {
     resolved = await getOrCreateTcgItemAndVariant(offer, db);
+    if (!resolved) identityCollision = true;
   }
 
   const directUrl = offer.variantUrl ?? offer.productUrl;
   const cardCondition = resolveCardConditionForDb(offer);
   const isActive = !isAccessoryOrUnknown && offer.priceCents > 0;
-  const matchStatus = canMatch ? "MATCH" : "PENDING";
+  const matchStatus = canMatch && resolved ? "MATCH" : "PENDING";
 
   const { rows: listingRows } = await db.query<{ id: string }>(
     `INSERT INTO listings (
@@ -480,7 +515,7 @@ export async function persistTcgOfferInTransaction(
     status: "PENDING",
     listingId,
     priceObservationId: observation.id,
-    reasons: unresolvedReasons,
+    reasons: identityCollision ? [...unresolvedReasons, "ambiguous_set_identity_collision"] : unresolvedReasons,
   };
 }
 
@@ -1257,36 +1292,72 @@ async function batchResolveTcgItemsAndVariants(
   }
 
   const itemPayload = JSON.stringify([...uniqueItems.values()]);
+  const ambiguousItemKeys = new Set<string>();
 
-  // Lookup existing items in 1 set-based query.
+  // Lookup existing items in 1 set-based query, returning set metadata to reject collisions.
   const lookupSql = `
     WITH input AS (
       SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
-        "itemKey" text, game text, category text, "normName" text, "setKey" text, "normNumber" text
+        "itemKey" text, game text, category text, "normName" text,
+        "setKey" text, "normSetCode" text, "normSetName" text, "normNumber" text
       )
     )
-    SELECT i."itemKey", t.product_id::text AS "productId"
+    SELECT i."itemKey", t.product_id::text AS "productId", t.set_code AS "setCode", t.set_name AS "setName"
     FROM input i
     JOIN tcg_items t
       ON t.game = i.game
      AND t.product_category = i.category
      AND (
        (i.category = 'SINGLE'
-         AND COALESCE(t.normalized_set_code, t.normalized_set_name) = i."setKey"
+         AND (
+           COALESCE(t.normalized_set_code, t.normalized_set_name) = COALESCE(i."normSetCode", i."normSetName")
+           OR (i."normSetName" IS NOT NULL AND t.normalized_set_name = i."normSetName"
+               AND (i."normSetCode" IS NULL OR t.normalized_set_code IS NULL OR t.normalized_set_code = i."normSetCode"))
+         )
          AND t.normalized_collector_number = i."normNumber"
          AND t.normalized_name = i."normName")
        OR
        (i.category = 'SEALED' AND t.normalized_name = i."normName")
      )`;
 
-  const existingItems = await db.query<{ itemKey: string; productId: string }>(lookupSql, [itemPayload]);
+  const applyItemLookupRows = (
+    rows: Array<{ itemKey: string; productId: string; setCode: string | null; setName: string | null }>,
+  ) => {
+    const byKey = new Map<string, Array<{ productId: string; setCode: string | null; setName: string | null }>>();
+    for (const row of rows) {
+      const list = byKey.get(row.itemKey) ?? [];
+      list.push(row);
+      byKey.set(row.itemKey, list);
+    }
+    for (const [itemKey, candidates] of byKey.entries()) {
+      const item = uniqueItems.get(itemKey);
+      if (!item) continue;
+      if (item.category === "SEALED") {
+        if (candidates[0]) itemIds.set(itemKey, candidates[0].productId);
+        continue;
+      }
+      const compatible = candidates.filter(c =>
+        isCandidateTcgItemCompatible(item.setCode, item.setName, c.setCode, c.setName),
+      );
+      if (compatible.length === 1) {
+        itemIds.set(itemKey, compatible[0]!.productId);
+      } else if (compatible.length > 1) {
+        ambiguousItemKeys.add(itemKey);
+      }
+    }
+  };
+
+  const existingItems = await db.query<{
+    itemKey: string;
+    productId: string;
+    setCode: string | null;
+    setName: string | null;
+  }>(lookupSql, [itemPayload]);
   statements++;
-  for (const row of existingItems.rows) {
-    itemIds.set(row.itemKey, row.productId);
-  }
+  applyItemLookupRows(existingItems.rows);
 
   const missingItems = [...uniqueItems.values()]
-    .filter(i => !itemIds.has(i.itemKey))
+    .filter(i => !itemIds.has(i.itemKey) && !ambiguousItemKeys.has(i.itemKey))
     .sort((a, b) => a.itemKey.localeCompare(b.itemKey));
   if (missingItems.length > 0) {
     const insertRes = await db.query<{ itemKey: string; productId: string; inserted: boolean }>(
@@ -1349,13 +1420,16 @@ async function batchResolveTcgItemsAndVariants(
       await db.query(`DELETE FROM products WHERE id = ANY($1::bigint[])`, [unusedProductIds]);
       statements++;
       const stillMissing = missingItems.filter(i => !itemIds.has(i.itemKey));
-      const reread = await db.query<{ itemKey: string; productId: string }>(lookupSql, [
+      const reread = await db.query<{
+        itemKey: string;
+        productId: string;
+        setCode: string | null;
+        setName: string | null;
+      }>(lookupSql, [
         JSON.stringify(stillMissing),
       ]);
       statements++;
-      for (const row of reread.rows) {
-        itemIds.set(row.itemKey, row.productId);
-      }
+      applyItemLookupRows(reread.rows);
     }
   }
 
@@ -1550,6 +1624,10 @@ export async function persistTcgOfferBatchInTransaction(
       summary.saved++;
     } else {
       summary.pending++;
+      if (canMatch && !variantId) {
+        summary.pendingReasons["ambiguous_set_identity_collision"] =
+          (summary.pendingReasons["ambiguous_set_identity_collision"] ?? 0) + 1;
+      }
       for (const r of unresolvedReasons) {
         summary.pendingReasons[r] = (summary.pendingReasons[r] ?? 0) + 1;
       }

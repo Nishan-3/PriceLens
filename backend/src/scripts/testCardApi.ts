@@ -10,6 +10,7 @@ dbUrl.searchParams.set("options", "-c search_path=" + schema);
 process.env.DATABASE_URL = dbUrl.href;
 
 const { pool, shutdownPool } = await import("../config/database.js");
+process.env.API_ALLOWED_ORIGINS = "https://frontend.example";
 const { app } = await import("../app.js");
 
 interface ApiEnvelope<T = unknown> {
@@ -368,6 +369,18 @@ async function runTests(): Promise<void> {
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
+    const ready = await fetch(baseUrl + "/ready");
+    assert.equal(ready.status, 200);
+    assert.equal(ready.headers.get("x-powered-by"), null);
+    const allowed = await fetch(baseUrl + "/api/cards", { method: "OPTIONS", headers: { Origin: "https://frontend.example" } });
+    assert.equal(allowed.status, 204);
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "https://frontend.example");
+    const denied = await fetch(baseUrl + "/health", { headers: { Origin: "https://other.example" } });
+    assert.equal(denied.headers.get("access-control-allow-origin"), null);
+    const oversized = await fetch(baseUrl + "/api/cards", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify("x".repeat(103_000)),
+    });
+    assert.equal(oversized.status, 413);
     const now = new Date();
     const freshTime = new Date(now.getTime() - 2 * 3600_000); // 2h ago
     const staleTime = new Date(now.getTime() - 30 * 3600_000); // 30h ago (>24h)

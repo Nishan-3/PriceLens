@@ -6,13 +6,14 @@ All monetary amounts are represented as **non-negative integer cents** (`priceCe
 
 Standard JSON envelopes:
 - Success: `{ "success": true, "data": ..., "pagination": { ... } }`
-- Error: `{ "success": false, "message": "..." }` (`400` validation error, `404` not found, `500` sanitized server error)
+- Error: `{ "success": false, "message": "..." }` (`400` validation error, `404` not found, `413` body over 100 KiB, `500` sanitized server error)
 
 ---
 
 ## Health & Legacy Product Routes
 
-- `GET /health` — Service liveness check.
+- `GET /health` — Service liveness check (no database access).
+- `GET /ready` — Readiness: `200 { "success": true }`, or `503` when the database query fails. Not cached.
 - `GET /api/products` — Legacy electronics catalog search (`search`, `brand`, `page`, `limit`).
 - `GET /api/products/:id` — Legacy electronics product lookup.
 
@@ -26,6 +27,7 @@ Searches canonical collectible items (`tcg_items`) across `TCG`, `SPORTS`, and `
 
 **Query parameters (strictly validated via Zod; unknown parameters return `400`):**
 - `q` / `search` (`string`, 1–200 chars): Case-insensitive literal token search across card name, set name, set code, collector number, and player name (`%` and `_` are treated literally).
+- `market`: `US | ALL` (default `US`: active US retailers and USD listings; also accepted by every `/api/cards` route)
 - `domain`: `TCG | SPORTS | NON_SPORTS`
 - `game`: Canonical uppercase game label (e.g. `POKEMON`, `MTG`, `LORCANA`, `ONE_PIECE`, `YUGIOH`, `SOCCER`, `ANIME_CARDS`)
 - `franchise` / `series`: Series or franchise filter
@@ -105,3 +107,148 @@ Returns persisted `price_history` observations for a card along with per-currenc
 - `currency`: 3-letter ISO code or `UNKNOWN`
 - `page` (default `1`), `limit` (`1..100`, default `50`, bounded offset `<= 100,000`)
 - `sort`: `observed_desc | observed_asc` (default `observed_desc`)
+
+## Frontend integration
+
+The default card market is US (active US retailers and USD listings). Pass `market=ALL` to browse other markets and format each total in its returned currency. Treat product, variant and listing IDs as strings. All prices are integer cents or null. Search and history use separate pagination limits. Keep canceled or superseded autocomplete responses out of the UI.
+
+- `GET /api/cards/suggestions?q=char&limit=8` returns `query`, `normalizedQuery`, `didYouMean` and `suggestions` inside `data`. It accepts market, game, category and domain filters.
+- `GET /api/cards/stats?market=US` returns catalog and retailer counts. A listing count is an inventory count. Use the offer groups to determine how many retailers can actually be compared on a given card.
+- Use `group.summary.retailerCount >= 2` for cross-retailer comparisons. The API can also return groups with one retailer. Check `freshness.isFresh` and `eligibility` before showing a price recommendation. For a compact list, pass `includeIneligible=false&includeUnavailable=false`.
+- Render `deliveredPriceCents` as exact. Label `estimatedDeliveredPriceCents` as an estimate when `shippingBasis=ESTIMATED`. Preserve nulls as unavailable. `UNKNOWN`, `UNSUPPORTED` and `MINIMUM_NOT_MET` have different explanations. Policy source and verification time are available when recorded. Checkout determines the final amount. Exact delivered sorting uses exact totals only.
+- A 400 indicates invalid input, 404 indicates a missing resource in the requested market, and 413 indicates a body above 100 KiB. `GET /health` checks liveness. `GET /ready` returns 503 if its database query fails. Serve through a same-origin proxy or set `API_ALLOWED_ORIGINS` to comma-separated, exact frontend origins. The API does not enable credentialed CORS.
+
+## Frontend response contracts
+
+TypeScript shapes for `data`, taken from the service types and a captured local response set. `Cents` is an integer or `null`; IDs are decimal strings; timestamps are ISO-8601 UTC strings. Fields can be added over time, so ignore unknown keys.
+
+```ts
+type Cents = number | null;
+interface Envelope<T> { success: true; data: T; pagination?: Pagination }
+interface ErrorEnvelope { success: false; message: string }
+interface Pagination { page: number; limit: number; total: number; totalPages: number }
+
+interface CurrencyPrice {
+  currency: string; lowestInStockPriceCents: Cents; highestInStockPriceCents: Cents;
+  inStockOfferCount: number; retailerCount: number;
+}
+
+// GET /api/cards (array, paginated) and the `card` field of offers/history
+interface CardSummary {
+  id: string; collectibleDomain: "TCG" | "SPORTS" | "NON_SPORTS"; game: string;
+  category: "SINGLE" | "SEALED"; name: string;
+  setCode: string | null; setName: string | null; collectorNumber: string | null;
+  rarity: string | null; series: string | null; edition: string | null; artworkVariant: string | null;
+  isPromo: boolean; imageUrl: string | null;
+  // sports/non-sports attributes, null for TCG
+  sport: string | null; league: string | null; playerName: string | null; team: string | null;
+  releaseYear: number | null; parallelName: string | null; serialNumbered: string | null;
+  isRookie: boolean; isAutograph: boolean; isMemorabilia: boolean;
+  packCount: number | null; cardsPerPack: number | null;
+  variantCount: number; activeOfferCount: number; inStockOfferCount: number; retailerCount: number;
+  lowestInStockPriceCents: Cents; lowestInStockCurrency: string | null;
+  priceByCurrency: CurrencyPrice[]; createdAt: string; updatedAt: string;
+}
+
+// GET /api/cards/:id  -> CardSummary & { variants: VariantSummary[] }
+// GET /api/cards/:id/variants -> VariantSummary[] (paginated)
+interface VariantSummary {
+  variantId: string; productId: string; language: string | null; finish: string | null; imageUrl: string | null;
+  activeOfferCount: number; inStockOfferCount: number; retailerCount: number;
+  lowestInStockPriceCents: Cents; lowestInStockCurrency: string | null; priceByCurrency: CurrencyPrice[];
+  createdAt: string; updatedAt: string;
+}
+
+// GET /api/cards/suggestions
+interface Suggestions {
+  query: string; normalizedQuery: string; didYouMean: string | null;
+  suggestions: { text: string; normalizedText: string; sampleProductId: string; collectibleDomain: string;
+    game: string; itemCount: number; matchType: "EXACT" | "PREFIX" | "CONTAINS" | "FUZZY"; similarity: number }[];
+}
+
+// GET /api/cards/stats
+interface CatalogStats {
+  totalItems: number; totalVariants: number; registeredRetailers: number; stockedRetailers: number;
+  activeListings: number; inStockListings: number;
+  domains: { domain: string; itemCount: number }[];
+  games: { domain: string; game: string; itemCount: number }[];
+  retailers: { id: string; name: string; slug: string }[];
+}
+
+// GET /api/cards/:id/offers
+interface RetailerRef { id: string; name: string; slug: string }
+interface Offer {
+  listingId: string; variantId: string; retailer: RetailerRef; offerKey: string; title: string;
+  productUrl: string; imageUrl: string | null; currency: string;
+  itemPriceCents: Cents; shippingCents: Cents; shippingStatus: "KNOWN" | "UNKNOWN";
+  shippingBasis: "EXACT" | "ESTIMATED" | "UNKNOWN" | "UNSUPPORTED" | "MINIMUM_NOT_MET";
+  deliveredPriceCents: Cents;            // exact only
+  estimatedShippingCents: Cents; estimatedDeliveredPriceCents: Cents; // label as estimates
+  shippingPolicySourceUrl: string | null; shippingPolicyVerifiedAt: string | null;
+  inStock: boolean | null; availableQuantity: number | null;
+  language: string | null; finish: string | null; edition: string | null;
+  isGraded: boolean; condition: string | null; gradingCompany: string | null; grade: string | null; certNumber: string | null;
+  freshness: { observedAt: string; lastCheckedAt: string | null; lastSeenAt: string; ageSeconds: number;
+    isFresh: boolean; freshnessPolicyHours: number };
+  eligibility: { eligibleForItemComparison: boolean; eligibleForDeliveredComparison: boolean;
+    exclusionReasons: string[] };   // e.g. STALE_OBSERVATION, OUT_OF_STOCK, UNKNOWN_SHIPPING, MISSING_PRICE, *_MISMATCH
+}
+interface OfferGroup {
+  groupKey: string;
+  compatibility: { variantId: string; language: string | null; finish: string | null; edition: string | null;
+    artworkVariant: string | null; series: string | null; rarity: string | null; isGraded: boolean;
+    condition: string | null; gradingCompany: string | null; grade: string | null; currency: string };
+  comparisonBasis: "DELIVERED" | "ITEM" | "NONE";
+  summary: { availableOfferCount: number; deliveredComparableCount: number; excludedOfferCount: number;
+    retailerCount: number; lowestItemPriceCents: Cents; highestItemPriceCents: Cents; lowestDeliveredPriceCents: Cents;
+    cheapestItemRetailer: RetailerRef | null; cheapestDeliveredRetailer: RetailerRef | null };
+  offers: Offer[]; deliveredOffers: Offer[]; excludedOffers: Offer[];
+}
+interface OffersComparison {
+  card: CardSummary; freshnessPolicyHours: number;
+  summary: { totalActiveCandidates: number; comparableGroupCount: number; totalGroupCount: number;
+    availableOfferCount: number; deliveredComparableCount: number; excludedOfferCount: number;
+    lowestItemPriceCents: Cents; lowestItemCurrency: string | null;
+    lowestDeliveredPriceCents: Cents; lowestDeliveredCurrency: string | null };
+  groups: OfferGroup[];
+}
+
+// GET /api/cards/:id/price-history (paginated over observations)
+interface PriceHistory {
+  card: CardSummary;
+  summary: { totalObservations: number; mixedCurrencies: boolean;
+    historicalMinPriceCents: Cents; historicalMaxPriceCents: Cents; historicalMinDeliveredPriceCents: Cents;
+    latestObservedPriceCents: Cents; latestObservedCurrency: string | null; latestObservedAt: string | null;
+    observedPriceChanges: number;
+    byCurrency: { currency: string; observationCount: number; historicalMinPriceCents: Cents;
+      historicalMaxPriceCents: Cents; historicalMinDeliveredPriceCents: Cents; latestObservedPriceCents: Cents;
+      latestObservedShippingCents: Cents; latestObservedDeliveredPriceCents: Cents; latestObservedInStock: boolean | null;
+      latestObservedAt: string; observedPriceChanges: number; observedPriceDrops: number; observedPriceIncreases: number }[] };
+  observations: { observationId: string; listingId: string; scrapeJobId: string; retailerId: string;
+    retailerName: string; retailerSlug: string; variantId: string; language: string | null; finish: string | null;
+    cardCondition: string | null; isGraded: boolean; gradingCompany: string | null; grade: string | null;
+    priceCents: Cents; shippingCents: Cents; deliveredPriceCents: Cents; currency: string; inStock: boolean | null;
+    observedAt: string; previousPriceCents: Cents; priceDeltaCents: Cents; isPriceChange: boolean }[];
+}
+```
+
+Client rules: when `mixedCurrencies` is true, chart history per currency rather than on one axis. `comparisonBasis = "NONE"` means the group has no eligible offer to recommend. A history query that returns 404 means the card is not in the requested `market`; retry with `market=ALL` only if your UI offers other markets.
+
+## Refresh worker supervision
+
+Run `node dist/scripts/runPriceRefresh.js --execute --daemon` as a separate foreground process under the existing process supervisor. Start with the CLI's conservative limits (five retailers per cycle, two workers, five pages, 15 requests per retailer and a 300-second pause). Use the same database configuration and approved migrations. For a read-only rehearsal, substitute `--dry-run --cycles 2 --interval-seconds 0`.
+
+Collect one JSON `refresh_cycle` record per completed cycle. Track the last sample time, 24-hour US/USD freshness, overdue retailers, expired leases, failed/rate-limited jobs and HTTP failure rate. Alert when fresh coverage stays below 95%, leases remain expired across cycles, or the heartbeat disappears for longer than the configured interval plus the longest expected cycle. Configure restart-on-failure with backoff, send SIGTERM for draining, and allow time for pending requests and database writes to finish. Multi-day production throughput and freshness are still unverified.
+
+In `--daemon` mode a failing cycle (for example, a database restart) is logged as one JSON `refresh_cycle_error` line on stderr (`cycle`, `consecutiveFailures`, `backoffMs`, `message`) and retried after a linear backoff of max(interval, 1 s) × failures, capped at 15 minutes. After `--max-consecutive-failures` (default 3) the process exits nonzero so the supervisor restarts it; on start, expired leases from the old process are returned to PENDING. Each statement is bounded by `REFRESH_STATEMENT_TIMEOUT_MS` (default 300000) so a lock wait surfaces as a failed cycle rather than a silent stall. Idle-connection errors are logged as `refresh_pool_error`. Per-cycle HTTP volume stays bounded by `--max-retailers × --max-requests` (75 by default).
+
+### 72-hour freshness soak
+
+The soak sampler is read-only and runs as its own process beside the daemon:
+
+```sh
+nohup npm run soak:freshness -- --hours 72 --interval-minutes 15 > soak.log 2>&1 &
+npm run soak:freshness -- --summarize .metrics/soak/freshness-<start>.jsonl
+```
+
+It appends one snapshot per interval to `.metrics/soak/` (private, git-ignored) with US/USD 24-hour freshness, overdue retailers, expired leases and heartbeat age (time since the last finished scrape job). The run passes when the samples span at least 72 hours, every sample has at least 95% fresh coverage, no two consecutive samples show expired leases and the heartbeat age never exceeds `--heartbeat-limit-seconds` (default 3600).

@@ -1,14 +1,17 @@
 import "dotenv/config";
 import pg from "pg";
+import { findCardOfferCandidates } from "../repositories/cardRepository.js";
+import { buildCardOffersComparison } from "../services/cardComparisonService.js";
 
 const limitArg = process.argv.indexOf("--limit");
 const limit = limitArg !== -1 ? Math.min(100, Math.max(1, Number(process.argv[limitArg + 1] ?? 50))) : 50;
 const requireSpread = process.argv.includes("--spread-only");
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const verify = process.argv.includes("--verify");
+if (!Number.isInteger(limit)) throw new Error("--limit requires an integer");
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, options: "-c default_transaction_read_only=on" });
 
-try {
-  const { rows } = await pool.query<{
+type ComparisonRow = {
     domain: string;
     game: string;
     product_category: string;
@@ -35,8 +38,9 @@ try {
       url: string;
       observed_at: string;
     }>;
-  }>(
-    `WITH copies AS (
+};
+
+const groupSql = `WITH copies AS (
        SELECT l.*, jsonb_build_array(
          lower(COALESCE(l.edition, ti_ref.edition)), lower(l.artwork_variant),
          lower(COALESCE(l.series, ti_ref.series)), lower(COALESCE(l.rarity, ti_ref.rarity)),
@@ -64,9 +68,9 @@ try {
          tv.language,
          tv.finish,
          l.is_graded,
-         l.card_condition,
-         l.grading_company,
-         l.grade,
+         CASE WHEN NOT l.is_graded THEN l.card_condition END AS card_condition,
+         CASE WHEN l.is_graded THEN l.grading_company END AS grading_company,
+         CASE WHEN l.is_graded THEN lower(trim(l.grade)) END AS grade,
          l.latest_currency AS currency,
          r.name AS retailer_name,
          l.retailer_id,
@@ -85,6 +89,7 @@ try {
        JOIN tcg_items ti ON ti.product_id = tv.product_id
        WHERE l.listing_domain = 'TCG'
          AND l.is_active AND r.is_active
+         AND (NOT $2::boolean OR (r.country_code = 'US' AND l.latest_currency = 'USD'))
          AND l.latest_price_cents > 0 AND COALESCE(l.available_quantity, 1) > 0
          AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
          AND l.game = ti.game AND l.product_category = ti.product_category
@@ -128,7 +133,39 @@ try {
        GROUP BY full_copy_key, domain, game, product_category, product_id, card_name, set_label, collector_number,
                 variant_id, language, finish, is_graded, card_condition, grading_company, grade, currency
        HAVING count(DISTINCT retailer_id) >= 2${requireSpread ? " AND max(price_cents) > min(price_cents)" : ""}
-     )
+     )`;
+const client = await pool.connect();
+try {
+  await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  if (verify) {
+    const { rows } = await client.query<{ product_id: string; groups: number }>(
+      groupSql + `, totals AS (
+        SELECT product_id, count(*)::int AS groups FROM ranked_groups GROUP BY 1
+      ), sample AS (
+        SELECT i.product_id, coalesce(t.groups, 0) AS groups,
+          row_number() OVER (PARTITION BY i.game, i.product_category, t.groups IS NOT NULL
+                             ORDER BY md5('pricelens-parity-v1:' || i.product_id)) AS sample_rank
+        FROM tcg_item_market_rollups m JOIN tcg_items i USING (product_id)
+        LEFT JOIN totals t USING (product_id)
+        WHERE m.us_active_offer_count > 0
+      )
+      SELECT product_id, groups FROM sample ORDER BY sample_rank, product_id LIMIT $1`,
+      [limit, true],
+    );
+    const query = { market: "US", currency: "USD", includeIneligible: false, includeUnavailable: false } as const;
+    const mismatches = [];
+    for (const row of rows) {
+      const found = await findCardOfferCandidates(row.product_id, query, client);
+      const count = found ? buildCardOffersComparison(found.card, found.candidates, query).groups.filter(group =>
+        group.summary.retailerCount >= 2 &&
+        (!requireSpread || group.summary.highestItemPriceCents! > group.summary.lowestItemPriceCents!),
+      ).length : 0;
+      if (count !== row.groups) mismatches.push({ productId: row.product_id, sql: row.groups, engine: count });
+    }
+    console.log(JSON.stringify({ sampled: rows.length, positives: rows.filter(row => row.groups > 0).length, mismatches }));
+    if (!rows.length || mismatches.length) process.exitCode = 1;
+  } else {
+  const { rows } = await client.query<ComparisonRow>(groupSql + `
      SELECT
        domain, game, product_category, product_id, card_name, set_label, collector_number,
        variant_id, language, finish, is_graded, card_condition, grading_company, grade, currency,
@@ -136,7 +173,7 @@ try {
      FROM ranked_groups
      ORDER BY game_rank ASC, retailer_count DESC, (max_price - min_price) DESC
      LIMIT $1::int`,
-    [limit],
+    [limit, false],
   );
 
   console.log(`=== PERSISTENT CROSS-RETAILER COMPARISONS (${rows.length} VERIFIED) ===`);
@@ -156,6 +193,9 @@ try {
       );
     }
   }
+  }
+  await client.query("COMMIT");
 } finally {
+  client.release(true);
   await pool.end();
 }

@@ -542,6 +542,59 @@ async function runTests(): Promise<void> {
     sleep: async () => {},
   });
   assert.equal(autoReport.cyclesExecuted, 2);
+  const stop = new AbortController();
+  const cycles: number[] = [];
+  const daemon = await runAutomatedRefreshScheduler({
+    pool, httpClient, dryRun: true, retailerSlug: "small-overdue",
+    intervalSeconds: 0, signal: stop.signal,
+    onCycleComplete: ({ cycle }) => {
+      cycles.push(cycle);
+      if (cycle === 2) stop.abort();
+    },
+  });
+  assert.deepEqual(cycles, [1, 2]);
+  assert.equal(daemon.aborted, true);
+  assert.equal(daemon.cycles.length, 0);
+
+  // Daemon failure tolerance: a transient DB failure is reported and retried; a persistent one
+  // is rethrown at the cap so the supervisor restarts the process.
+  let poolFailuresLeft = 0;
+  const flakyPool = new Proxy(pool, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if ((prop === "query" || prop === "connect") && typeof value === "function") {
+        return (...callArgs: unknown[]) => {
+          if (poolFailuresLeft > 0) {
+            poolFailuresLeft--;
+            return Promise.reject(new Error("simulated connection loss"));
+          }
+          return value.apply(target, callArgs);
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const cycleErrors: { cycle: number; consecutiveFailures: number; backoffMs: number }[] = [];
+  const backoffs: number[] = [];
+  poolFailuresLeft = 1;
+  const recoveredRun = await runAutomatedRefreshScheduler({
+    pool: flakyPool, httpClient, dryRun: true, retailerSlug: "small-overdue", cycles: 3, intervalSeconds: 0,
+    maxConsecutiveCycleFailures: 3,
+    onCycleError: ({ cycle, consecutiveFailures, backoffMs }) => cycleErrors.push({ cycle, consecutiveFailures, backoffMs }),
+    sleep: async ms => { backoffs.push(ms); },
+  });
+  assert.deepEqual(cycleErrors, [{ cycle: 1, consecutiveFailures: 1, backoffMs: 1000 }]);
+  assert.equal(recoveredRun.cyclesExecuted, 2);
+  assert.equal(backoffs[0], 1000);
+  poolFailuresLeft = Number.POSITIVE_INFINITY;
+  await assert.rejects(
+    runAutomatedRefreshScheduler({
+      pool: flakyPool, httpClient, dryRun: true, retailerSlug: "small-overdue", intervalSeconds: 0,
+      maxConsecutiveCycleFailures: 2, sleep: async () => {},
+    }),
+    /simulated connection loss/,
+  );
+  poolFailuresLeft = 0;
   assert.ok(autoReport.lastSnapshot !== null);
   assert.equal((await collectSchedulerMonitoringSnapshot(pool)).expiredRunningLeases, 0);
   console.log("PASS duplicate job prevention, concurrent claiming, rollback, fairness, and graceful shutdown");

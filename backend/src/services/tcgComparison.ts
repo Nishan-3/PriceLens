@@ -58,8 +58,8 @@ function normCollectorNumber(value: string | null | undefined): string {
   return norm(value).replace(/^#/, "").replace(/^0+(?=\d)/, "");
 }
 
-const GENERIC_ERA_SET_CODES = new Set(["xy", "ex", "dp", "pl", "hgss", "bw", "sm", "swsh", "sv"]);
-const DISTINCT_REPRINT_COLLECTIONS = new Set([
+export const GENERIC_ERA_SET_CODES = new Set(["xy", "ex", "dp", "pl", "hgss", "bw", "sm", "swsh", "sv"]);
+export const DISTINCT_REPRINT_COLLECTIONS = new Set([
   "the list",
   "mystery booster",
   "mystery booster 2",
@@ -80,7 +80,7 @@ function isSyntheticCodeSetName(value: string, setCode: string): boolean {
   return cleaned === setCode || /^[a-z]{1,6}[-]?\d{1,3}(?:-[a-z0-9]+)?\s*-/i.test(cleaned);
 }
 
-function areSetNamesCompatible(setCode: string, leftName: string, rightName: string): boolean {
+export function areSetNamesCompatible(setCode: string, leftName: string, rightName: string): boolean {
   if (leftName === rightName) return true;
 
   // Synthetic bracket labels like "OP17 - OP17-099" or "BT-26 - BT26-050 UR" are code-derived placeholders, not conflicting set names.
@@ -294,8 +294,18 @@ export function compareTcgOffers(
   }
 
   rankedOffers.sort((a, b) => a.totalCents - b.totalCents);
-  const lowestTotalCents = rankedOffers[0]?.totalCents ?? null;
-  const cheapestOffers = rankedOffers.filter(o => o.totalCents === lowestTotalCents);
+  // Do not claim a cheapest delivered winner when any in-stock target-currency match lacks shipping.
+  const hasUnknownShippingCompetitor = excludedOffers.some(
+    ({ reasons }) =>
+      reasons.includes("UNKNOWN_SHIPPING") &&
+      !reasons.includes("OUT_OF_STOCK") &&
+      !reasons.includes("UNKNOWN_AVAILABILITY") &&
+      !reasons.includes("UNKNOWN_CURRENCY") &&
+      !reasons.includes("UNSUPPORTED_CURRENCY"),
+  );
+  const lowestTotalCents = hasUnknownShippingCompetitor ? null : (rankedOffers[0]?.totalCents ?? null);
+  const cheapestOffers =
+    lowestTotalCents === null ? [] : rankedOffers.filter(o => o.totalCents === lowestTotalCents);
 
   return {
     matchedOffers,

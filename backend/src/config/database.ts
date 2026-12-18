@@ -23,6 +23,7 @@ function databaseUrl(): string {
 export const pool = new pg.Pool({
   connectionString: databaseUrl(),
   max: 10,
+  statement_timeout: 15_000,
   idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 5_000,
 });

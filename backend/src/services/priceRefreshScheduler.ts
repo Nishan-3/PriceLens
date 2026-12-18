@@ -1220,7 +1220,18 @@ export interface AutomatedRefreshOptions extends PriceRefreshSchedulerOptions {
     summary: PriceRefreshCycleSummary;
     snapshot: SchedulerMonitoringSnapshot;
   }) => void;
+  /**
+   * When set, a cycle that throws (e.g. a transient database outage) is reported through
+   * onCycleError and retried after a linear backoff instead of ending the run. The error is
+   * rethrown once this many consecutive cycles have failed, so a supervisor can restart the
+   * process. Unset keeps the original fail-fast behaviour.
+   */
+  maxConsecutiveCycleFailures?: number;
+  onCycleError?: (info: { cycle: number; consecutiveFailures: number; backoffMs: number; error: unknown }) => void;
 }
+
+/** Longest pause between retries of a failing daemon cycle. */
+export const MAX_CYCLE_FAILURE_BACKOFF_MS = 15 * 60_000;
 
 export interface AutomatedRefreshReport {
   aborted: boolean;
@@ -1336,6 +1347,7 @@ export async function runAutomatedRefreshScheduler(
     cycles: [],
   };
 
+  let consecutiveFailures = 0;
   for (let cycle = 1; cycle <= maxCycles; cycle++) {
     if (options.signal?.aborted) {
       report.aborted = true;
@@ -1346,12 +1358,26 @@ export async function runAutomatedRefreshScheduler(
     }
 
     const cycleStart = Date.now();
-    const summary = await runPriceRefreshCycle(options);
+    let summary: PriceRefreshCycleSummary;
+    let snapshot: SchedulerMonitoringSnapshot;
+    try {
+      summary = await runPriceRefreshCycle(options);
+      snapshot = await collectSchedulerMonitoringSnapshot(options.pool);
+      consecutiveFailures = 0;
+    } catch (error) {
+      consecutiveFailures++;
+      const limit = options.maxConsecutiveCycleFailures;
+      if (limit === undefined || consecutiveFailures >= limit || options.signal?.aborted) throw error;
+      const backoffMs = Math.min(MAX_CYCLE_FAILURE_BACKOFF_MS, Math.max(intervalMs, 1000) * consecutiveFailures);
+      options.onCycleError?.({ cycle, consecutiveFailures, backoffMs, error });
+      if (cycle >= maxCycles) throw error;
+      await sleep(backoffMs, options.signal);
+      continue;
+    }
     const durationMs = Math.max(1, Date.now() - cycleStart);
     const cycleOffers = summary.results.reduce((acc, r) => acc + r.offersProcessed, 0);
     const cycleRequests = summary.results.reduce((acc, r) => acc + r.requestsSent, 0);
     const cycleFailures = summary.results.reduce((acc, r) => acc + r.failedRequests, 0);
-    const snapshot = await collectSchedulerMonitoringSnapshot(options.pool);
 
     const entry = {
       cycle,
@@ -1367,7 +1393,7 @@ export async function runAutomatedRefreshScheduler(
     report.totalRequestsSent += cycleRequests;
     report.totalFailedRequests += cycleFailures;
     report.lastSnapshot = snapshot;
-    report.cycles.push(entry);
+    if (Number.isFinite(maxCycles)) report.cycles.push(entry);
     options.onCycleComplete?.(entry);
 
     if (summary.aborted || options.signal?.aborted) {

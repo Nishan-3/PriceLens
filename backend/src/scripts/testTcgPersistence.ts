@@ -766,7 +766,168 @@ try {
     [baxterRetailer.id, endpointUrl],
   );
   assert.equal(primaryValidatorRow.rows[0]?.etag, '"primary-root-etag"');
-  console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, and safe delisting");
+
+  // 7. Set-collision guard: pre-014 prevents false match (routes to PENDING); post-014 allows separate canonical items.
+  await createScrapeJob(
+    { retailerId: baxterRetailer.id, targetUrl: `${endpointUrl}/set-collision`, scheduledAt: new Date("2026-12-18T12:00:00Z") },
+    pool,
+  );
+  const collisionClaim = await claimNextScrapeJob({ workerId: "test-collision", retailerId: baxterRetailer.id }, pool);
+  assert.ok(collisionClaim);
+  const baseMadRatter = {
+    retailerSlug: baxterEntry.slug,
+    retailerName: baxterEntry.name,
+    offerKey: "shopify:mad-ratter-eld:1",
+    externalProductId: "9901",
+    externalVariantId: "99011",
+    sku: null,
+    title: "Mad Ratter (130/269) [Throne of Eldraine]",
+    collectibleDomain: "TCG" as const,
+    category: "SINGLE" as const,
+    game: "MTG" as const,
+    cardName: "Mad Ratter",
+    setName: "Throne of Eldraine",
+    setCode: "ELD",
+    collectorNumber: "130/269",
+    language: "English",
+    finish: "Normal",
+    isGraded: false,
+    condition: "NM" as const,
+    gradingCompany: null,
+    grade: null,
+    certNumber: null,
+    series: null,
+    edition: null,
+    rarity: null,
+    artworkVariant: null,
+    isPromo: false,
+    barcode: null,
+    availableQuantity: 2,
+    sport: null,
+    league: null,
+    playerName: null,
+    team: null,
+    releaseYear: null,
+    parallelName: null,
+    serialNumbered: null,
+    isRookie: false,
+    isAutograph: false,
+    isMemorabilia: false,
+    packCount: null,
+    cardsPerPack: null,
+    priceCents: 50,
+    currency: "USD",
+    shippingCents: null,
+    inStock: true,
+    productUrl: "https://baxtersrealm.com/products/mad-ratter-eld",
+    variantUrl: null,
+    imageUrl: null,
+    extractedAt: "2026-12-18T12:00:00Z",
+  };
+  const pre014Batch = await persistTcgOfferBatchInTransaction(
+    {
+      retailerId: baxterRetailer.id,
+      scrapeJobId: collisionClaim.id,
+      catalogScope: `${endpointUrl}/set-collision`,
+      scanGeneration: 1,
+      checkedAt: "2026-12-18T12:00:00Z",
+      offers: [
+        baseMadRatter,
+        {
+          ...baseMadRatter,
+          offerKey: "shopify:mad-ratter-list:1",
+          externalProductId: "9902",
+          externalVariantId: "99021",
+          title: "Mad Ratter [The List]",
+          setName: "The List",
+          setCode: "ELD",
+          productUrl: "https://baxtersrealm.com/products/mad-ratter-list",
+        },
+      ],
+    },
+    pool,
+  );
+  assert.equal(pre014Batch.saved, 1);
+  assert.equal(pre014Batch.pending, 1);
+  assert.equal(pre014Batch.pendingReasons["ambiguous_set_identity_collision"], 1);
+
+  applySqlFile(psql, baseUrl, schema, "migrations/014_prevent_tcg_set_collisions.sql");
+  const post014Batch = await persistTcgOfferBatchInTransaction(
+    {
+      retailerId: baxterRetailer.id,
+      scrapeJobId: collisionClaim.id,
+      catalogScope: `${endpointUrl}/set-collision`,
+      scanGeneration: 1,
+      checkedAt: "2026-12-18T12:01:00Z",
+      offers: [
+        {
+          ...baseMadRatter,
+          offerKey: "shopify:mad-ratter-list:1",
+          externalProductId: "9902",
+          externalVariantId: "99021",
+          title: "Mad Ratter [The List]",
+          setName: "The List",
+          setCode: "ELD",
+          productUrl: "https://baxtersrealm.com/products/mad-ratter-list",
+          extractedAt: "2026-12-18T12:01:00Z",
+        },
+      ],
+    },
+    pool,
+  );
+  assert.equal(post014Batch.saved, 1);
+  assert.equal(post014Batch.pending, 0);
+  await finalizeScrapeJob(collisionClaim, pool);
+  const distinctCanonical = await pool.query<{ cnt: number }>(
+    `SELECT count(*)::int AS cnt FROM tcg_items WHERE game = 'MTG' AND normalized_name = 'mad ratter'`,
+  );
+  assert.equal(distinctCanonical.rows[0]?.cnt, 2);
+  // The 014 down migration refuses (atomically) while distinct List/original items would collide.
+  assert.throws(() => applySqlFile(psql, baseUrl, schema, "migrations/rollback/014_prevent_tcg_set_collisions.down.sql"));
+  const indexDef = await pool.query<{ def: string }>(
+    `SELECT pg_get_indexdef(indexrelid) AS def FROM pg_index WHERE indexrelid = to_regclass('uq_tcg_items_single_identity')`,
+  );
+  assert.match(indexDef.rows[0]?.def ?? "", /tcg_canonical_set_identity/);
+  const pending = await pool.query(
+    `UPDATE listings SET variant_id=NULL, match_status='PENDING' WHERE offer_key=$1 RETURNING id::text`,
+    [baseMadRatter.offerKey],
+  );
+  const correctedId = pending.rows[0].id;
+  const ledger = path.join(tempDir, "corrected-singles.jsonl");
+  writeFileSync(ledger, JSON.stringify({ id: correctedId, action: "SEALED_SINGLE" }) + "\n");
+  const historyBefore = await findPriceHistoryByListingId(correctedId, pool);
+  const journal = path.join(tempDir, "recovery-journal.jsonl");
+  const runRecovery = (...extra: string[]) => spawnSync(process.execPath, [
+    "--import", "tsx", "src/scripts/recoverPendingOffers.ts", "--only-recoverable", "--ledger", ledger, ...extra,
+  ], { cwd: backendRoot, env: { ...process.env, DATABASE_URL: testUrl.href }, encoding: "utf8" });
+  const listingState = async () =>
+    (await pool.query("SELECT match_status, variant_id::text AS variant_id FROM listings WHERE id=$1", [correctedId])).rows[0];
+  // --execute without a journal is refused.
+  assert.notEqual(runRecovery("--execute").status, 0);
+  for (const [mode, expected] of [[[], "PENDING"], [["--simulate"], "PENDING"], [["--execute", "--backup", journal], "MATCH"]] as const) {
+    const result = runRecovery(...mode);
+    assert.equal(result.status, 0, result.stderr);
+    if (mode[0] === "--simulate") assert.match(result.stdout, /simulatedMatches: 1/);
+    assert.equal((await listingState()).match_status, expected);
+  }
+  const journalLines = readFileSync(journal, "utf8").trim().split("\n");
+  assert.equal(journalLines.length, 2);
+  assert.equal(JSON.parse(journalLines[1]!).action, "MATCH");
+  // An existing journal is never overwritten.
+  assert.notEqual(runRecovery("--execute", "--backup", journal).status, 0);
+  const matchedState = await listingState();
+  const previewRollback = runRecovery("--rollback", journal);
+  assert.match(previewRollback.stdout, /restored: 1/);
+  assert.deepEqual(await listingState(), matchedState);
+  const rollback = runRecovery("--rollback", journal, "--execute");
+  assert.equal(rollback.status, 0, rollback.stderr);
+  assert.match(rollback.stdout, /restored: 1, conflicts: 0/);
+  assert.deepEqual(await listingState(), { match_status: "PENDING", variant_id: null });
+  // A second rollback sees the row no longer in the journaled "after" state and leaves it alone.
+  assert.match(runRecovery("--rollback", journal, "--execute").stdout, /restored: 0, conflicts: 1/);
+  assert.deepEqual(await findPriceHistoryByListingId(correctedId, pool), historyBefore);
+  console.log("PASS scoped corrected single preview, simulation, journaled re-match and guarded rollback preserve price history");
+  console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, safe delisting, and set-collision prevention");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);

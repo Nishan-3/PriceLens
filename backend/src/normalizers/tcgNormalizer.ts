@@ -574,7 +574,7 @@ function parseLanguage(
 }
 
 function isBracketCollectorCode(value: string): boolean {
-  return /^(?:[A-Z]{2,6}-[A-Z]{0,3}\d{1,4}|[A-Z]{2,5}\d{3,4})$/.test(value.trim().toUpperCase());
+  return /^(?:[A-Z0-9]{2,6}-[A-Z]{0,3}\d{1,4}|[A-Z]{2,5}\d{3,4})$/.test(value.trim().toUpperCase());
 }
 
 function parseSetAndNumber(
@@ -610,7 +610,7 @@ function parseSetAndNumber(
       collectorNumber ??= dualMatch[2].toUpperCase();
     } else if (isBracketCollectorCode(bracket)) {
       collectorNumber ??= bracket.toUpperCase();
-      const prefix = bracket.match(/^([A-Z]{2,6})(?:-|(?=\d))/)?.[1];
+      const prefix = bracket.match(/^(?=[A-Z0-9]*[A-Z])([A-Z0-9]{2,6})(?:-|(?=\d))/)?.[1];
       if (!setCode && prefix) setCode = prefix.toUpperCase();
     } else if (!setName) {
       setName = bracket;
@@ -623,7 +623,7 @@ function parseSetAndNumber(
       if (
         !/^\d{1,4}(?:\/\d{1,4})?$/.test(p) &&
         !/^[A-Z0-9]{2,6}$/.test(p) &&
-        !/^(Red|Yellow|Blue|Enchanted|Alternate Art|Alt Art|Showcase|Borderless|Extended Art|Full Art|Foil|Galaxy Foil|Prerelease|Staff Prerelease|Prerelease Staff|Intro Pack|Theme Deck Exclusive|SP|TR|Manga|Parallel|AA)$/i.test(p)
+        !/^(Red|Yellow|Blue|Enchanted|Alternate Art|Alt Art|Showcase|Borderless|Extended Art|Full Art|Foil|Galaxy Foil|Prerelease|Staff Prerelease|Prerelease Staff|Intro Pack|Theme Deck Exclusive|SP|TR|Manga|Parallel|AA|Reprint|Misprint|Unlimited Misprint|1st Edition|Unlimited|Promo|Promotional)$/i.test(p)
       ) {
         setName = p;
         break;
@@ -697,6 +697,13 @@ function parseSetAndNumber(
   // Disambiguate shared reprint/era codes so DB canonical identity keys never collapse distinct sets.
   if (setName && /^the\s+list$/i.test(setName)) {
     setCode = "PLST";
+  } else if (setCode && /^(?:LIST|PLIST)$/i.test(setCode) && !setName) {
+    setCode = "PLST";
+    setName = "The List";
+  } else if (setName && /^mystery\s+booster$/i.test(setName)) {
+    setCode = "MB1";
+  } else if (setName && /^mystery\s+booster\s+2$/i.test(setName)) {
+    setCode = "MB2";
   } else if (setName && /^xy\s+trainer\s+kit\b.*\blatias\b/i.test(setName)) {
     setCode = "XY-TK-LATIAS";
   } else if (setName && /^xy\s+trainer\s+kit\b.*\blatios\b/i.test(setName)) {
@@ -1023,13 +1030,25 @@ export function recoverPendingListingAttributes(row: {
         ? (row.cardCondition && row.cardCondition !== "UNKNOWN" ? row.cardCondition : parseCondition(row.title))
         : null;
 
+  const effectiveSetName = row.setName ?? parsedCard.setName;
+  const disambiguatedSetCode =
+    effectiveSetName && /^the\s+list$/i.test(effectiveSetName)
+      ? "PLST"
+      : effectiveSetName && /^mystery\s+booster$/i.test(effectiveSetName)
+        ? "MB1"
+        : effectiveSetName && /^mystery\s+booster\s+2$/i.test(effectiveSetName)
+          ? "MB2"
+          : parsedCard.setCode && /^(?:PLST|MB1|MB2|XY-TK-LATIAS|XY-TK-LATIOS)$/.test(parsedCard.setCode)
+            ? parsedCard.setCode
+            : null;
+
   return {
     collectibleDomain: franchise.collectibleDomain,
     game,
     category,
     cardName: parsedCard.cardName ?? row.title,
-    setCode: row.setCode ?? parsedCard.setCode,
-    setName: row.setName ?? parsedCard.setName,
+    setCode: disambiguatedSetCode ?? row.setCode ?? parsedCard.setCode,
+    setName: effectiveSetName,
     collectorNumber: row.collectorNumber ?? parsedCard.collectorNumber,
     language,
     finish,

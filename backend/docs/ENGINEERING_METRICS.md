@@ -1636,3 +1636,11 @@ Raw snapshots and optional benchmark samples stay under ignored .metrics/. SHA-2
 ### 2026-12-18 independent audit (uncommitted)
 
 On a restored pre-cleanup dataset of 2,613,453 listings, the independent engine replay found 23,518 products with at least two eligible retailers. The final working tree passed all 20 verification scripts. Under two concurrent listing deactivations migration 012 left one active offer for a product with zero, while migration 013 reported zero under the same test. The historical dataset and benchmark conditions are detailed in the [independent audit](INDEPENDENT_AUDIT_REPORT.md).
+
+### 2026-12-18 continuation (local working tree)
+
+Read-only SQL/engine verification on the historical restore sampled 100 US/USD products, including 18 SQL positives, with zero group-count discrepancies. The corrected-single fixture verified one ledger-scoped re-match and zero price-history changes. The unbounded scheduler test emitted two cycle callbacks and retained zero cycle entries after shutdown. Production re-match yield and sustained refresh rates remain unmeasured.
+
+### 2026-12-18 hardening pass (uncommitted at time of writing)
+
+Read-only preview on the local working database scoped to the 5,525 `SEALED_SINGLE` ledger rows found 0 re-matchable listings: all 5,525 lack a source condition, 5,307 lack a finish and 2,485 lack a stored collector number. Across 16 retailers, 4,451 of these rows were re-checked within 24 hours and remained PENDING. The read-only The List diagnostic reported 255 List listings on original-printing items, 0 in the reverse direction and 3 PLST code collisions, compared with 270 and 230 on the historical restore. Migration 014 was not applied. A disposable-schema test verified that a journaled re-match followed by a guarded rollback restores the listing with zero price-history changes. The 014 down migration refuses, without changing anything, while distinct List and original items exist. A single soak sample reported 95.47% 24-hour US/USD freshness. No daemon was running, so the heartbeat age was 5,566 s. Both results come from one sample and are not a soak result.

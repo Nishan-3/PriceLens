@@ -1,4 +1,7 @@
+import { lookup as dnsLookupNative } from "node:dns/promises";
+import https from "node:https";
 import { isIP } from "node:net";
+import { Readable } from "node:stream";
 
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -76,6 +79,13 @@ export class RequestBudget implements SharedRequestBudget {
   }
 }
 
+export interface DnsLookupAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export type DnsLookupFn = (hostname: string) => Promise<DnsLookupAddress[]>;
+
 export interface FetchPolicyOptions {
   timeoutMs?: number;
   maxBytes?: number;
@@ -91,10 +101,13 @@ export interface FetchPolicyOptions {
   requestBudget?: SharedRequestBudget;
   signal?: AbortSignal;
   allowedHosts?: ReadonlySet<string>;
+  allowCrossHostRedirects?: boolean;
+  allowNonStandardPorts?: boolean;
   userAgent?: string;
   respectRobots?: boolean;
   ifNoneMatch?: string | null;
   ifModifiedSince?: string | null;
+  dnsLookup?: DnsLookupFn;
   fetcher?: typeof fetch;
 }
 
@@ -129,30 +142,124 @@ interface RobotsRules {
   sitemaps: string[];
 }
 
-function isPrivateOrLocalHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (lower === "localhost" || lower.endsWith(".localhost") || lower.endsWith(".local")) {
-    return true;
+function stripIpv6BracketsAndZone(host: string): string {
+  const withoutBrackets = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  const zoneIdx = withoutBrackets.indexOf("%");
+  return zoneIdx === -1 ? withoutBrackets : withoutBrackets.slice(0, zoneIdx);
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map(p => Number(p));
+  if (octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets as [number, number, number, number];
+}
+
+function isUnsafeIpv4Octets([a, b, c]: [number, number, number, number]): boolean {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function expandIpv6Words(rawIp: string): number[] | null {
+  const ip = stripIpv6BracketsAndZone(rawIp).toLowerCase();
+  const lastColon = ip.lastIndexOf(":");
+  let normalized = ip;
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes(".")) {
+    const embedded = parseIpv4Octets(ip.slice(lastColon + 1));
+    if (!embedded) return null;
+    const hi = ((embedded[0] << 8) | embedded[1]).toString(16);
+    const lo = ((embedded[2] << 8) | embedded[3]).toString(16);
+    normalized = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
   }
-  const ipVersion = isIP(lower);
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (missing < 0) return null;
+  const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+  const words = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? Number.parseInt(g, 16) : Number.NaN));
+  return words.some(Number.isNaN) ? null : words;
+}
+
+export function isUnsafeIpAddress(rawIp: string): boolean {
+  const clean = stripIpv6BracketsAndZone(rawIp.trim().toLowerCase());
+  const ipVersion = isIP(clean);
   if (ipVersion === 4) {
-    const parts = lower.split(".").map(Number);
-    const [a, b] = parts;
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b !== undefined && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
+    const octets = parseIpv4Octets(clean);
+    return octets === null || isUnsafeIpv4Octets(octets);
   }
   if (ipVersion === 6) {
-    if (lower === "::1" || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80")) {
+    const words = expandIpv6Words(clean);
+    if (!words) return true;
+    const [w0, w1, w2, w3, w4, w5, w6, w7] = words as [
+      number, number, number, number, number, number, number, number,
+    ];
+    // :: (unspecified) and ::1 (loopback)
+    if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0 && w6 === 0 && (w7 === 0 || w7 === 1)) {
       return true;
     }
+    // ::ffff:0:0/96 (IPv4-mapped IPv6) and ::/96 (IPv4-compatible IPv6)
+    if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && (w5 === 0xffff || w5 === 0)) {
+      return isUnsafeIpv4Octets([(w6 >> 8) & 0xff, w6 & 0xff, (w7 >> 8) & 0xff, w7 & 0xff]);
+    }
+    // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64)
+    if (w0 === 0x0064 && w1 === 0xff9b && ((w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0) || w2 === 1)) {
+      return isUnsafeIpv4Octets([(w6 >> 8) & 0xff, w6 & 0xff, (w7 >> 8) & 0xff, w7 & 0xff]);
+    }
+    if (w0 === 0x0100 && w1 === 0 && w2 === 0 && w3 === 0) return true; // 100::/64 discard
+    if (w0 === 0x2001 && (w1 === 0 || w1 === 0x0db8)) return true; // 2001::/32 Teredo, 2001:db8::/32 docs
+    if (w0 === 0x2002) return true; // 2002::/16 6to4
+    if ((w0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((w0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((w0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
+  return false;
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = stripIpv6BracketsAndZone(hostname.trim().toLowerCase()).replace(/\.+$/, "");
+  if (!lower) return true;
+  if (
+    lower === "localhost" ||
+    lower === "metadata" ||
+    lower.endsWith(".localhost") ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".localdomain") ||
+    lower.endsWith(".internal") ||
+    lower.endsWith(".arpa")
+  ) {
+    return true;
+  }
+  if (isIP(lower) !== 0) {
+    return isUnsafeIpAddress(lower);
+  }
+  // Reject unqualified single-label hostnames (e.g., "redis", "postgres", "metadata").
+  if (!lower.includes(".")) {
+    return true;
   }
   return false;
 }
 
 function normalizeHost(hostname: string): string {
-  return hostname.toLowerCase().replace(/^www\./, "");
+  return stripIpv6BracketsAndZone(hostname.toLowerCase()).replace(/\.+$/, "").replace(/^www\./, "");
 }
 
 const MULTI_PART_TLDS = new Set([
@@ -181,7 +288,11 @@ function isAllowedHostname(hostname: string, allowedHosts?: ReadonlySet<string>)
   return false;
 }
 
-function validateUrl(rawUrl: string, allowedHosts?: ReadonlySet<string>): URL {
+function validateUrl(
+  rawUrl: string,
+  allowedHosts?: ReadonlySet<string>,
+  allowNonStandardPorts = false,
+): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -190,6 +301,13 @@ function validateUrl(rawUrl: string, allowedHosts?: ReadonlySet<string>): URL {
   }
   if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
     throw new TcgHttpError("INVALID_URL", `Only credential-free HTTPS URLs are allowed: ${rawUrl}`, rawUrl);
+  }
+  if (!allowNonStandardPorts && parsed.port !== "" && parsed.port !== "443") {
+    throw new TcgHttpError(
+      "DISALLOWED_HOST",
+      `Non-standard port rejected (${parsed.port}): ${rawUrl}`,
+      rawUrl,
+    );
   }
   if (isPrivateOrLocalHostname(parsed.hostname)) {
     throw new TcgHttpError("DISALLOWED_HOST", `Private/local host rejected: ${parsed.hostname}`, rawUrl);
@@ -202,6 +320,146 @@ function validateUrl(rawUrl: string, allowedHosts?: ReadonlySet<string>): URL {
     );
   }
   return parsed;
+}
+
+async function defaultDnsLookup(hostname: string): Promise<DnsLookupAddress[]> {
+  const results = await dnsLookupNative(hostname, { all: true, verbatim: true });
+  return results.map(r => ({
+    address: r.address,
+    family: r.family === 6 ? 6 : 4,
+  }));
+}
+
+async function resolveAndValidatePinnedAddress(
+  targetUrl: URL,
+  dnsLookup: DnsLookupFn,
+  signal: AbortSignal,
+): Promise<DnsLookupAddress> {
+  const cleanHost = stripIpv6BracketsAndZone(targetUrl.hostname).replace(/\.+$/, "");
+  const literalFamily = isIP(cleanHost);
+  if (literalFamily === 4 || literalFamily === 6) {
+    if (isUnsafeIpAddress(cleanHost)) {
+      throw new TcgHttpError("DISALLOWED_HOST", `Private/unsafe IP rejected: ${cleanHost}`, targetUrl.href);
+    }
+    return { address: cleanHost, family: literalFamily };
+  }
+
+  let addresses: DnsLookupAddress[];
+  try {
+    signal.throwIfAborted();
+    addresses = await new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve().then(() => dnsLookup(cleanHost)).then(resolve, reject)
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    });
+  } catch (cause) {
+    if (cause instanceof TcgHttpError) throw cause;
+    const msg = cause instanceof Error ? cause.message : String(cause);
+    throw new TcgHttpError("NETWORK", `DNS lookup failed for ${cleanHost}: ${msg}`, targetUrl.href, undefined, null, cause);
+  }
+
+  if (addresses.length === 0) {
+    throw new TcgHttpError("DISALLOWED_HOST", `DNS lookup returned no addresses for ${cleanHost}`, targetUrl.href);
+  }
+
+  // Reject if ANY resolved address is private, loopback, link-local, CGNAT, or reserved.
+  for (const addr of addresses) {
+    if (isUnsafeIpAddress(addr.address)) {
+      throw new TcgHttpError(
+        "DISALLOWED_HOST",
+        `DNS resolved ${cleanHost} to unsafe IP ${addr.address}`,
+        targetUrl.href,
+      );
+    }
+  }
+
+  const ipv4 = addresses.find(a => a.family === 4);
+  return ipv4 ?? addresses[0]!;
+}
+
+/**
+ * Converts a Node response into a Fetch API Response. Throws TcgHttpError (never a raw
+ * RangeError/TypeError) when the server's status line or headers cannot be represented.
+ */
+export function incomingMessageToResponse(
+  res: Readable & { statusCode?: number | undefined; statusMessage?: string | undefined; headers: Record<string, string | string[] | undefined> },
+  url: string,
+): Response {
+  const status = res.statusCode ?? 0;
+  if (!Number.isInteger(status) || status < 200 || status > 599) {
+    throw new TcgHttpError("NETWORK", `Invalid HTTP status ${status}`, url);
+  }
+  try {
+    const responseHeaders = new Headers();
+    for (const [k, v] of Object.entries(res.headers)) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) responseHeaders.append(k, item);
+      } else {
+        responseHeaders.set(k, v);
+      }
+    }
+    const hasBody = status !== 204 && status !== 205 && status !== 304 && !(status >= 300 && status < 400);
+    const bodyStream = hasBody ? (Readable.toWeb(res) as ReadableStream<Uint8Array>) : null;
+    if (!hasBody) res.resume();
+    let statusText = res.statusMessage ?? "";
+    if (!/^[\t\x20-\x7e\x80-\xff]*$/.test(statusText)) statusText = "";
+    return new Response(bodyStream, { status, statusText, headers: responseHeaders });
+  } catch (cause) {
+    throw new TcgHttpError("NETWORK", "Malformed HTTP response", url, status, null, cause);
+  }
+}
+
+async function pinnedHttpsFetch(
+  targetUrl: URL,
+  pinned: DnsLookupAddress,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const port = targetUrl.port ? Number(targetUrl.port) : 443;
+    const req = https.request(
+      {
+        protocol: "https:",
+        hostname: stripIpv6BracketsAndZone(targetUrl.hostname),
+        agent: false,
+        family: pinned.family,
+        port,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: "GET",
+        headers: {
+          ...headers,
+          Host: targetUrl.host,
+        },
+        servername: isIP(stripIpv6BracketsAndZone(targetUrl.hostname)) ? undefined : targetUrl.hostname,
+        lookup: (_hostname, _opts, cb) => {
+          cb(null, pinned.address, pinned.family);
+        },
+        signal,
+      },
+      res => {
+        if (settled) return;
+        settled = true;
+        try {
+          resolve(incomingMessageToResponse(res, targetUrl.href));
+        } catch (error) {
+          // A hostile server can send a status/header the Fetch API rejects; this callback runs
+          // outside any promise chain, so an uncaught throw here would crash the process.
+          res.destroy();
+          reject(error);
+        }
+      },
+    );
+
+    req.on("error", err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    req.end();
+  });
 }
 
 export function parseRetryAfterMs(headerValue: string | null, maxWaitMs = DEFAULT_MAX_RETRY_WAIT_MS): number | null {
@@ -561,9 +819,13 @@ export class PoliteHttpClient {
     const maxRedirects = merged.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
     const maxConcurrentPerHost = merged.maxConcurrentPerHost ?? DEFAULT_MAX_CONCURRENT_PER_HOST;
     const userAgent = merged.userAgent ?? DEFAULT_USER_AGENT;
-    const fetcher = merged.fetcher ?? globalThis.fetch;
+    const customFetcher = merged.fetcher;
+    const allowNonStandardPorts = Boolean(merged.allowNonStandardPorts);
 
-    let currentUrl = validateUrl(targetUrl, merged.allowedHosts);
+    let currentUrl = validateUrl(targetUrl, merged.allowedHosts, allowNonStandardPorts);
+    const initialRegDomain = getRegistrableDomain(currentUrl.hostname);
+    const visitedUrls = new Set<string>([currentUrl.href]);
+
     for (let hop = 0; hop <= maxRedirects; hop++) {
       throwIfAborted(merged.signal, currentUrl.href);
       if (merged.maxRequests != null && this.metrics.requestsSent >= merged.maxRequests) {
@@ -619,12 +881,18 @@ export class PoliteHttpClient {
         merged.signal?.addEventListener("abort", onParentAbort, { once: true });
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
+          const pinnedAddress =
+            !customFetcher || merged.dnsLookup
+              ? await resolveAndValidatePinnedAddress(currentUrl, merged.dnsLookup ?? defaultDnsLookup, controller.signal)
+              : null;
           this.metrics.requestsSent++;
-          const response = await fetcher(currentUrl.href, {
-            redirect: "manual",
-            signal: controller.signal,
-            headers,
-          });
+          const response = customFetcher
+            ? await customFetcher(currentUrl.href, {
+                redirect: "manual",
+                signal: controller.signal,
+                headers,
+              })
+            : await pinnedHttpsFetch(currentUrl, pinnedAddress!, headers, controller.signal);
 
           if (response.status === 304) {
             await response.body?.cancel();
@@ -651,18 +919,31 @@ export class PoliteHttpClient {
             if (hop === maxRedirects) {
               throw new TcgHttpError("REDIRECT_LOOP", `Exceeded ${maxRedirects} redirects`, currentUrl.href, response.status);
             }
-            const nextUrl = new URL(location, currentUrl);
-            const nextHost = normalizeHost(nextUrl.hostname);
-            const hostAllowed = nextHost === host || isAllowedHostname(nextUrl.hostname, merged.allowedHosts);
+            let nextUrl: URL;
+            try {
+              nextUrl = new URL(location, currentUrl);
+            } catch (cause) {
+              throw new TcgHttpError("INVALID_URL", `Invalid redirect Location: ${location}`, currentUrl.href, response.status, null, cause);
+            }
+            const validatedNext = validateUrl(nextUrl.href, merged.allowedHosts, allowNonStandardPorts);
+            const nextHost = normalizeHost(validatedNext.hostname);
+            const sameRegistrable = getRegistrableDomain(validatedNext.hostname) === initialRegDomain;
+            const hostAllowed =
+              nextHost === host ||
+              (merged.allowedHosts ? isAllowedHostname(validatedNext.hostname, merged.allowedHosts) : sameRegistrable || Boolean(merged.allowCrossHostRedirects));
             if (!hostAllowed) {
               throw new TcgHttpError(
                 "DISALLOWED_HOST",
-                `Cross-host redirect blocked (${currentUrl.hostname} -> ${nextUrl.hostname})`,
+                `Cross-host redirect blocked (${currentUrl.hostname} -> ${validatedNext.hostname})`,
                 currentUrl.href,
                 response.status,
               );
             }
-            currentUrl = validateUrl(nextUrl.href, merged.allowedHosts);
+            if (visitedUrls.has(validatedNext.href)) {
+              throw new TcgHttpError("REDIRECT_LOOP", `Redirect cycle detected (${validatedNext.href})`, currentUrl.href, response.status);
+            }
+            visitedUrls.add(validatedNext.href);
+            currentUrl = validatedNext;
             continue;
           }
 
@@ -779,7 +1060,7 @@ export class PoliteHttpClient {
 
   async fetchText(targetUrl: string, options: FetchPolicyOptions = {}): Promise<FetchedDocument> {
     const merged = { ...this.defaults, ...options };
-    const parsed = validateUrl(targetUrl, merged.allowedHosts);
+    const parsed = validateUrl(targetUrl, merged.allowedHosts, Boolean(merged.allowNonStandardPorts));
     if (merged.respectRobots !== false) {
       const rules = await this.getRobots(parsed.origin, merged);
       if (rules && !isAllowedByRobots(parsed.pathname + parsed.search, rules)) {

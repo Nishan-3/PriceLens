@@ -10,7 +10,8 @@ import {
   loadRetailerDirectory,
 } from "../ingestion/retailerDirectory.js";
 import { discoverShopifyCollectionFeeds, ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
-import { PoliteHttpClient, runWithBoundedConcurrency } from "../ingestion/tcgHttpClient.js";
+import { PassThrough } from "node:stream";
+import { PoliteHttpClient, TcgHttpError, incomingMessageToResponse, isUnsafeIpAddress, runWithBoundedConcurrency } from "../ingestion/tcgHttpClient.js";
 import { WooCommerceAdapter } from "../ingestion/woocommerceAdapter.js";
 import {
   normalizeGenericCatalogProduct,
@@ -1054,5 +1055,165 @@ assert.equal(subfeeds[0]?.fitsUnder25kLimit, true);
 assert.equal(subfeeds[1]?.handle, "huge-col");
 assert.equal(subfeeds[1]?.fitsUnder25kLimit, false);
 console.log("PASS Shopify collection sub-feed discovery deduplicates and flags 25k limit");
+
+// 7. SSRF, DNS pinning, redirect hardening, normalizer collector/set fixes, and honest unknown shipping.
+for (const unsafeIp of [
+  "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254",
+  "100.64.0.1", "0.0.0.0", "224.0.0.1", "198.18.0.1", "::1", "::",
+  "fe80::1", "fc00::1", "fd12:3456::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+  "::ffff:7f00:1", "64:ff9b::10.0.0.1", "2001:db8::1",
+]) {
+  assert.equal(isUnsafeIpAddress(unsafeIp), true, `Expected unsafe IP: ${unsafeIp}`);
+}
+for (const publicIp of ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"]) {
+  assert.equal(isUnsafeIpAddress(publicIp), false, `Expected safe public IP: ${publicIp}`);
+}
+
+// Pinned-socket responses: malformed status lines become TcgHttpError instead of crashing the process.
+function fakeIncoming(statusCode: number, statusMessage: string, body = "") {
+  const stream = Object.assign(new PassThrough(), {
+    statusCode, statusMessage, headers: { "content-type": "text/plain", "set-cookie": ["a=1", "b=2"] },
+  });
+  stream.end(body);
+  return stream;
+}
+for (const [status, message] of [[999, "Weird"], [101, "Switching"], [200, "Bad\u0100Text"]] as const) {
+  const res = fakeIncoming(status, message, "x");
+  if (status === 200) {
+    const ok = incomingMessageToResponse(res, "https://example.com/");
+    assert.equal(ok.statusText, "");
+    assert.equal(await ok.text(), "x");
+  } else {
+    assert.throws(() => incomingMessageToResponse(res, "https://example.com/"), (e: unknown) => e instanceof TcgHttpError && e.code === "NETWORK");
+  }
+}
+const converted = incomingMessageToResponse(fakeIncoming(200, "OK", "body"), "https://example.com/");
+assert.equal(converted.headers.get("content-type"), "text/plain");
+assert.equal(await converted.text(), "body");
+assert.equal(incomingMessageToResponse(fakeIncoming(301, "Moved"), "https://example.com/").body, null);
+
+let ssrfFetchCalls = 0;
+const ssrfHttp = new PoliteHttpClient({
+  minHostDelayMs: 0,
+  maxRetries: 0,
+  respectRobots: false,
+  dnsLookup: async host => {
+    if (host === "rebind.example") return [{ address: "169.254.169.254", family: 4 }];
+    if (host === "mixed.example") return [{ address: "93.184.216.34", family: 4 }, { address: "10.0.0.2", family: 4 }];
+    if (host === "cdn.safe.example") return [{ address: "127.0.0.1", family: 4 }];
+    return [{ address: "93.184.216.34", family: 4 }];
+  },
+  fetcher: async input => {
+    ssrfFetchCalls++;
+    const u = String(input);
+    if (u === "https://safe.example/redirect-evil") {
+      return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal" } });
+    }
+    if (u === "https://safe.example/redirect-private-dns") {
+      return new Response(null, { status: 302, headers: { Location: "https://cdn.safe.example/secret" } });
+    }
+    if (u === "https://safe.example/loop-a") {
+      return new Response(null, { status: 302, headers: { Location: "https://safe.example/loop-b" } });
+    }
+    if (u === "https://safe.example/loop-b") {
+      return new Response(null, { status: 302, headers: { Location: "https://safe.example/loop-a" } });
+    }
+    if (u === "https://safe.example/redirect-sub") {
+      return new Response(null, { status: 302, headers: { Location: "https://sub.safe.example/ok" } });
+    }
+    if (u === "https://sub.safe.example/ok") {
+      return Response.json({ ok: true });
+    }
+    return new Response("ok", { status: 200 });
+  },
+});
+
+for (const badUrl of [
+  "http://safe.example/products.json",
+  "https://user:pass@safe.example/products.json",
+  "https://safe.example:8443/products.json",
+  "https://localhost/products.json",
+  "https://metadata.google.internal/computeMetadata/v1/",
+  "https://redis/info",
+  "https://[::ffff:127.0.0.1]/admin",
+  "https://rebind.example/products.json",
+  "https://mixed.example/products.json",
+]) {
+  await assert.rejects(
+    ssrfHttp.fetchText(badUrl),
+    err => err instanceof TcgHttpError && (err.code === "INVALID_URL" || err.code === "DISALLOWED_HOST"),
+    `Expected SSRF block for ${badUrl}`,
+  );
+}
+assert.equal(ssrfFetchCalls, 0, "DNS/URL SSRF blocks must prevent fetcher invocation");
+
+await assert.rejects(
+  ssrfHttp.fetchText("https://safe.example/redirect-evil"),
+  err => err instanceof TcgHttpError && err.code === "DISALLOWED_HOST",
+);
+await assert.rejects(
+  ssrfHttp.fetchText("https://safe.example/redirect-private-dns"),
+  err => err instanceof TcgHttpError && err.code === "DISALLOWED_HOST",
+);
+await assert.rejects(
+  ssrfHttp.fetchText("https://safe.example/loop-a"),
+  err => err instanceof TcgHttpError && err.code === "REDIRECT_LOOP",
+);
+const subRedirected = await ssrfHttp.fetchJson<{ ok: boolean }>("https://safe.example/redirect-sub");
+assert.equal(subRedirected.data.ok, true);
+
+// Normalizer regressions: numeric-prefix bracket codes, misprint/reprint parens, LIST/PLIST -> PLST
+const [ygoNumericPrefix] = normalizeShopifyProduct(
+  {
+    id: 9201,
+    title: "A Case for K9 (Secret Rare) [26LP-EN011] Secret Rare",
+    handle: "a-case-for-k9",
+    product_type: "Yu-Gi-Oh! Singles",
+    variants: [{ id: 92011, title: "Near Mint", price: "2.00", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(ygoNumericPrefix?.collectorNumber, "26LP-EN011");
+assert.equal(ygoNumericPrefix?.setCode, "26LP");
+
+const [misprintSingle] = normalizeShopifyProduct(
+  {
+    id: 9202,
+    title: "Trade-In (Unlimited Misprint) [SDWD-EN025] Common",
+    handle: "trade-in-sdwd",
+    product_type: "Yu-Gi-Oh! Singles",
+    variants: [{ id: 92021, title: "Near Mint", price: "1.00", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.notEqual(misprintSingle?.setName, "Unlimited Misprint");
+assert.equal(misprintSingle?.collectorNumber, "SDWD-EN025");
+
+const recoveredList = recoverPendingListingAttributes({
+  title: "Arasta of the Endless Web [The List]",
+  url: "https://shop.example/products/arasta-the-list",
+  game: "MTG",
+  productCategory: "SINGLE",
+  setCode: "PLIST",
+  setName: "The List",
+  collectorNumber: "205",
+  language: "English",
+  finish: "Normal",
+  isGraded: false,
+  cardCondition: "NM",
+  gradingCompany: null,
+  grade: null,
+});
+assert.equal(recoveredList.setCode, "PLST");
+
+// Honest shipping in compareTcgOffers: unknown shipping on an active competitor withholds cheapest delivered winner.
+const partialShipCmp = compareTcgOffers(reference, [
+  { ...reference, priceCents: 9000, shippingCents: 500 },
+  { ...cheaperMatching, priceCents: 8000, shippingCents: null },
+]);
+assert.equal(partialShipCmp.lowestTotalCents, null);
+assert.equal(partialShipCmp.cheapestOffers.length, 0);
+console.log("PASS SSRF/DNS/redirect hardening, normalizer collector fixes, and honest unknown shipping");
+
 console.log("PASS universal franchises (TCG/Sports/Non-Sports), subdomain redirects, WooCommerce, JSON-LD Sitemap, and pending recovery");
 console.log("All offline TCG ingestion tests passed.");

@@ -33,6 +33,13 @@ const maxRetailers = intFlag("--max-retailers", 5);
 const concurrency = Math.min(4, intFlag("--concurrency", 2));
 const maxPagesPerRetailer = intFlag("--max-pages", 5);
 const maxRequestsPerRetailer = intFlag("--max-requests", 15);
+const maxConsecutiveFailures = intFlag("--max-consecutive-failures", 3);
+// Bounds any single statement (including lock waits) so a stuck query cannot silently stall the
+// daemon; the supervisor's heartbeat alert then sees a failed cycle instead of an endless one.
+const statementTimeoutMs = Number.isInteger(Number(process.env.REFRESH_STATEMENT_TIMEOUT_MS)) &&
+  Number(process.env.REFRESH_STATEMENT_TIMEOUT_MS) >= 1000
+  ? Number(process.env.REFRESH_STATEMENT_TIMEOUT_MS)
+  : 300_000;
 
 if (!dryRun && !executeLive) {
   console.error(
@@ -60,6 +67,12 @@ process.once("SIGTERM", () => onSignal("SIGTERM"));
 const pool = new pg.Pool({
   connectionString: dbUrl,
   max: Math.max(4, concurrency + 2),
+  connectionTimeoutMillis: 5000,
+  statement_timeout: statementTimeoutMs,
+});
+// Without a listener, an idle-client error (e.g. database restart) would crash the process.
+pool.on("error", error => {
+  console.error(JSON.stringify({ event: "refresh_pool_error", at: new Date().toISOString(), message: error.message }));
 });
 
 try {
@@ -69,6 +82,19 @@ try {
       dryRun,
       force,
       cycles: cyclesArg,
+      ...(daemonMode ? { onCycleComplete: ({ summary, snapshot, cycle, durationMs, offersPerSecond, httpFailureRate }) => {
+        console.log(JSON.stringify({
+          event: "refresh_cycle", at: new Date().toISOString(), cycle, durationMs, offersPerSecond, httpFailureRate,
+          processedJobs: summary.processedJobs, partialJobs: summary.partialJobs,
+          failedJobs: summary.failedJobs, rateLimitedJobs: summary.rateLimitedJobs, ...snapshot,
+        }));
+      }, maxConsecutiveCycleFailures: maxConsecutiveFailures,
+      onCycleError: ({ cycle, consecutiveFailures, backoffMs, error }) => {
+        console.error(JSON.stringify({
+          event: "refresh_cycle_error", at: new Date().toISOString(), cycle, consecutiveFailures, backoffMs,
+          message: error instanceof Error ? error.message : String(error),
+        }));
+      } } : {}),
       intervalSeconds,
       ...(maxRuntimeSeconds !== undefined ? { maxRuntimeSeconds } : {}),
       ...(retailerSlug !== undefined ? { retailerSlug } : {}),
