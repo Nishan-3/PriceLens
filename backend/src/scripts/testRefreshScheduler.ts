@@ -96,6 +96,17 @@ async function setupIsolatedSchema(): Promise<void> {
       CONSTRAINT uq_catalog_scan_retailer UNIQUE (retailer_id),
       FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE RESTRICT
     );
+    CREATE TABLE ${schema}.catalog_checkpoint_pages (
+      LIKE public.catalog_checkpoint_pages INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (retailer_id, catalog_url, page_key),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
+    );
+    CREATE TABLE ${schema}.catalog_subfeed_checkpoints (
+      LIKE public.catalog_subfeed_checkpoints INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_catalog_subfeed_retailer_endpoint UNIQUE (retailer_id, endpoint_url),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
+    );
   `);
 }
 
@@ -145,7 +156,7 @@ async function runTests(): Promise<void> {
     if (url.includes("mock-two.invalid") && mode === "rate_limit") {
       return new Response("Too Many Requests", {
         status: 429,
-        headers: { "retry-after": "120", "content-type": "text/plain" },
+        headers: { "retry-after": "7200", "content-type": "text/plain" },
       });
     }
     if (url.includes("mock-three.invalid") && mode === "access_denied") {
@@ -327,7 +338,7 @@ async function runTests(): Promise<void> {
   });
   assert.equal(rlRun.rateLimitedJobs, 1);
   assert.equal(rlRun.results[0]?.status, "RATE_LIMITED");
-  assert.ok((rlRun.results[0]?.retryDelaySeconds ?? 0) >= 120);
+  assert.ok((rlRun.results[0]?.retryDelaySeconds ?? 0) >= 7200);
   const r2State = await pool.query<{ retailer_lifecycle_status: string }>(
     `SELECT retailer_lifecycle_status FROM retailers WHERE id = $1::bigint`,
     [r2],
@@ -412,7 +423,8 @@ async function runTests(): Promise<void> {
     `UPDATE scrape_jobs SET started_at = now() - interval '2 hours', lease_expires_at = now() - interval '1 hour' WHERE id = $1::bigint`,
     [j1b.id],
   );
-  const recovered = await recoverExpiredScrapeJobs(pool);
+  assert.deepEqual(await recoverExpiredScrapeJobs(pool, { retailerId: r2 }), []);
+  const recovered = await recoverExpiredScrapeJobs(pool, { retailerId: r1 });
   assert.equal(recovered.length, 1);
   assert.equal(recovered[0]?.id, j1b.id);
   assert.equal(recovered[0]?.status, "PENDING");
@@ -432,6 +444,53 @@ async function runTests(): Promise<void> {
   assert.equal(cappedBudgetRun.results[0]?.requestsSent, 1);
   assert.equal(cappedBudgetRun.results[0]?.jobId, j1b.id);
   console.log("PASS pending retry reclamation, running job skip, lease recovery, and budget cap enforcement");
+
+  // A bounded page is progress. Retain the last complete check and resume the next page.
+  const previousComplete = (await pool.query("SELECT last_refreshed_at FROM retailers WHERE id=$1", [r1])).rows[0].last_refreshed_at;
+  mode = "initial";
+  const partial = await runPriceRefreshCycle({
+    pool, httpClient, retailerSlug: "mock-one", force: true, defaultPageSize: 1, maxPagesPerRetailer: 1,
+  });
+  assert.equal(partial.results[0]?.status, "PARTIAL");
+  assert.equal(partial.succeededJobs, 0);
+  assert.equal(partial.partialJobs, 1);
+  const progress = (await pool.query(
+    `SELECT last_refreshed_at, next_refresh_at, next_page FROM retailers r
+     JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id WHERE r.id=$1`, [r1],
+  )).rows[0];
+  assert.deepEqual(progress.last_refreshed_at, previousComplete);
+  assert.equal(progress.next_page, 2);
+  assert.ok(progress.next_refresh_at.getTime() < Date.now()+3600_000);
+  const resumed = await runPriceRefreshCycle({
+    pool, httpClient, retailerSlug: "mock-one", force: true, defaultPageSize: 1, maxPagesPerRetailer: 1,
+  });
+  assert.equal(resumed.results[0]?.status, "SUCCEEDED");
+  assert.equal(resumed.results[0]?.delistedCount, 0);
+  console.log("PASS partial refresh retains completion time and resumes next page");
+
+  await pool.query(
+    `UPDATE catalog_scan_checkpoints SET scan_status='INTERRUPTED', next_page=1251, page_size=20,
+     last_error='HTTP 400: HTTP' WHERE retailer_id=$1`, [r1],
+  );
+  const limitedPaused = await runPriceRefreshCycle({
+    pool,
+    retailerSlug: "mock-one",
+    dryRun: true,
+    force: true,
+    enableShopifySubfeeds: false,
+  });
+  assert.equal(limitedPaused.plan[0]?.action, "SKIP_PAUSED");
+  assert.equal(limitedPaused.plannedCount, 0);
+
+  const limitedSubfeeds = await runPriceRefreshCycle({
+    pool,
+    retailerSlug: "mock-one",
+    dryRun: true,
+    force: true,
+    enableShopifySubfeeds: true,
+  });
+  assert.equal(limitedSubfeeds.plan[0]?.action, "ENQUEUE");
+  assert.equal(limitedSubfeeds.plannedCount, 1);
 
   // Transaction rollback test
   await pool.query("BEGIN");

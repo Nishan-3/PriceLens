@@ -103,6 +103,12 @@ async function setupIsolatedSchema(): Promise<void> {
         REFERENCES ${schema}.scrape_jobs(id, retailer_id) ON DELETE RESTRICT,
       CONSTRAINT uq_price_history_listing_job UNIQUE (listing_id, scrape_job_id)
     );
+    CREATE TABLE ${schema}.retailer_shipping_policies (
+      LIKE public.retailer_shipping_policies INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_retailer_shipping_policy UNIQUE (retailer_id, country_code, currency),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
+    );
   `);
 
   const iso = await pool.query<{ ok: boolean }>(
@@ -710,6 +716,14 @@ async function runTests(): Promise<void> {
       url: "https://gamma-games.invalid/anime-pack",
     });
 
+    await pool.query(
+      `INSERT INTO retailer_shipping_policies (
+         retailer_id, country_code, currency, policy_status,
+         flat_rate_cents, free_shipping_threshold_cents, source_url, verified_at
+       ) VALUES ($1::bigint, 'US', 'USD', 'CONDITIONAL_FREE', 500, 5000, 'https://gamma-games.invalid/policies/shipping-policy', $2)`,
+      [storeGamma, freshTime],
+    );
+
     // Seed historical observations for Charizard (Alpha listing)
     const t1 = new Date("2026-12-01T10:00:00.000Z");
     const t2 = new Date("2026-12-05T10:00:00.000Z");
@@ -938,6 +952,27 @@ async function runTests(): Promise<void> {
     const psa10Group = offersData.groups.find(g => g.compatibility.isGraded && g.compatibility.grade === "10");
     assert.ok(psa10Group);
     assert.equal(psa10Group.summary.lowestDeliveredPriceCents, 56000);
+
+    // Verify policy-estimated shipping remains cleanly separated from exact delivered shipping.
+    const policyOffersRes = await requestJson<{
+      groups: Array<{
+        offers: Array<{
+          shippingStatus: string;
+          shippingBasis: string;
+          deliveredPriceCents: number | null;
+          estimatedShippingCents: number | null;
+          estimatedDeliveredPriceCents: number | null;
+        }>;
+      }>;
+    }>(baseUrl, `/api/cards/${nonSportsCard.productId}/offers?market=ALL`);
+    assert.equal(policyOffersRes.status, 200);
+    const gammaPolicyOffer = policyOffersRes.body.data?.groups[0]?.offers[0];
+    assert.ok(gammaPolicyOffer);
+    assert.equal(gammaPolicyOffer.shippingStatus, "UNKNOWN");
+    assert.equal(gammaPolicyOffer.shippingBasis, "ESTIMATED");
+    assert.equal(gammaPolicyOffer.deliveredPriceCents, null);
+    assert.equal(gammaPolicyOffer.estimatedShippingCents, 500);
+    assert.equal(gammaPolicyOffer.estimatedDeliveredPriceCents, 1200);
     console.log("PASS GET /api/cards/:id/offers compatible grouping, shipping, stale, zero-price, and inactive exclusion");
 
     // 5. Test Historical Price API

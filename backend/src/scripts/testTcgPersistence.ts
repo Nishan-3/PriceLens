@@ -388,10 +388,10 @@ try {
       return Response.json({ products: [] });
     }
     if (scenario === "PHASE3_UNCHANGED_304") {
-      if (limit === "2" && headers.get("if-none-match") === '"full-v1"') {
+      if (limit === "2" && page === "1" && headers.get("if-none-match") === '"full-v1"') {
         return new Response(null, { status: 304, headers: { ETag: '"full-v1"' } });
       }
-      if (limit === "2") {
+      if (limit === "2" && page === "1") {
         return Response.json(
           { products: [page1CardA, page2CardB, page2CardC] },
           { headers: { ETag: '"full-v1"' } },
@@ -537,10 +537,57 @@ try {
     }, guard);
     const row = await guard.query("SELECT variant_id, match_status, finish FROM listings WHERE id=$1", [listingA.id]);
     assert.deepEqual(row.rows[0], { variant_id: null, match_status: "PENDING", finish: null });
+
+    // Cross-scope subfeed scan starting at scanGeneration=1 must still refresh newer observations.
+    await guard.query(`UPDATE listings SET last_scan_id = 3 WHERE id = $1`, [listingA.id]);
+    const crossScopeLater = "2026-12-16T11:05:00Z";
+    const crossScopeRes = await persistTcgOfferBatchInTransaction({
+      retailerId: baxterRetailer.id,
+      scrapeJobId: unrelatedJob.id,
+      catalogScope: `${endpointUrl}/subfeed`,
+      scanGeneration: 1,
+      checkedAt: crossScopeLater,
+      offers: [{ ...latest, extractedAt: crossScopeLater, finish: null }],
+    }, guard);
+    assert.equal(crossScopeRes.listingsUpserted, 1);
+    assert.equal(crossScopeRes.priceHistoryWritten, 0);
+    assert.equal(crossScopeRes.unchangedSnapshotsSkipped, 1);
   } finally {
     try { await guard.query("ROLLBACK"); } finally { guard.release(true); }
   }
-  console.log("PASS stale and tied batches, stale 304 responses and unresolved identity reset");
+  console.log("PASS stale and tied batches, stale 304 responses, cross-scope subfeed updates, and unresolved identity reset");
+
+  scenario = "PHASE1_CAP";
+  const forwardOnlyOptions = {
+    retailerId: baxterRetailer.id,
+    preferredEndpointUrl: endpointUrl,
+    preferredCurrency: "USD",
+    skipDiscoveryIfCached: true,
+    preserveExistingInventory: true,
+    pageSize: 1,
+    pool,
+  };
+  const firstSlice = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    ...forwardOnlyOptions, maxPages: 1, extractedAt: "2026-12-16T11:20:00Z",
+  });
+  assert.equal(firstSlice.paginationStatus, "CAPPED");
+  assert.equal(firstSlice.nextPage, 2);
+  const inventoryBeforeResume = await findListingsByRetailerId(baxterRetailer.id, pool);
+  const retained = inventoryBeforeResume.find(l => l.offerKey === "shopify:50002:500021")!;
+  const retainedHistory = await findPriceHistoryByListingId(retained.id, pool);
+
+  scenario = "PHASE2_RESUME_SHIFTED";
+  const continued = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    ...forwardOnlyOptions, maxPages: 5, extractedAt: "2026-12-16T11:30:00Z",
+  });
+  assert.equal(continued.resumedFromPage, 2);
+  assert.equal(continued.paginationStatus, "EXHAUSTED");
+  assert.equal(continued.reconciliationRan, true);
+  assert.equal(continued.persistence.delistedCount, 0);
+  const retainedAfter = (await findListingsByRetailerId(baxterRetailer.id, pool)).find(l => l.id === retained.id);
+  assert.equal(retainedAfter?.isActive, true);
+  assert.deepEqual(await findPriceHistoryByListingId(retained.id, pool), retainedHistory);
+  console.log("PASS continuation completes from the saved page and preserves earlier inventory and price history");
 
   // 5. Conditional ETags must clear when the target scope has 0 listings in DB.
   const allCheckpoints = await loadAllCatalogCheckpoints(pool);

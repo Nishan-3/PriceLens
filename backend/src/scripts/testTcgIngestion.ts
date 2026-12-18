@@ -9,7 +9,7 @@ import {
   discoverRetailerBatchFiles,
   loadRetailerDirectory,
 } from "../ingestion/retailerDirectory.js";
-import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
+import { discoverShopifyCollectionFeeds, ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
 import { PoliteHttpClient, runWithBoundedConcurrency } from "../ingestion/tcgHttpClient.js";
 import { WooCommerceAdapter } from "../ingestion/woocommerceAdapter.js";
 import {
@@ -297,6 +297,15 @@ assert.equal(cmp.rejectedOffers.length, 5);
 assert.ok(cmp.rejectedOffers.some(r => r.reasons.includes("ACCESSORY_EXCLUDED")));
 assert.equal(cmp.uncertainOffers.length, 1);
 assert.deepEqual(cmp.uncertainOffers[0]?.reasons, ["MISSING_LANGUAGE"]);
+const setCodeCmp = compareTcgOffers(reference, [
+  { ...cheaperMatching, setName: "SV03: Obsidian Flames" },
+  { ...cheaperMatching, setCode: "PAL", setName: reference.setName },
+  { ...cheaperMatching, setName: "Scarlet & Violet: Base Set" },
+]);
+assert.equal(setCodeCmp.matchedOffers.length, 1);
+assert.equal(setCodeCmp.rejectedOffers.length, 2);
+assert.deepEqual(setCodeCmp.rejectedOffers[0]?.reasons, ["SET_MISMATCH"]);
+assert.deepEqual(setCodeCmp.rejectedOffers[1]?.reasons, ["SET_MISMATCH"]);
 console.log("PASS strict comparison excludes accessories, unresolved identity, and UNKNOWN currency");
 
 // 5. Mocked HTTP client, platform detector, and Shopify pagination + anti-bot block detection.
@@ -489,6 +498,72 @@ const [gradedEventPromo] = normalizeShopifyProduct(
 assert.equal(gradedEventPromo?.category, "SINGLE");
 assert.equal(gradedEventPromo?.isGraded, true);
 assert.equal(gradedEventPromo?.gradingCompany, "PSA");
+
+// Phase 4 regressions: set-code guard for The List, One Piece (SP), single vs sealed false-positives, non-TCG exclusion.
+const mh2Original = {
+  ...listCard!,
+  setName: "Modern Horizons 2",
+  setCode: "MH2",
+};
+assert.equal(compareTcgOffers(mh2Original, [listCard!]).rejectedOffers[0]?.reasons.includes("SET_MISMATCH"), true);
+
+const [opBase] = normalizeShopifyProduct(
+  {
+    id: 9107,
+    title: "Edward.Newgate [OP02-004]",
+    handle: "edward-base",
+    product_type: "One Piece Singles",
+    variants: [{ id: 91071, title: "Near Mint", price: "0.58", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [opSp] = normalizeShopifyProduct(
+  {
+    id: 9108,
+    title: "Edward.Newgate (SP) [OP04 - OP02-004]",
+    handle: "edward-sp",
+    product_type: "One Piece Singles",
+    variants: [{ id: 91081, title: "Near Mint", price: "109.00", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(opSp?.artworkVariant, "SP");
+assert.notEqual(opBase?.artworkVariant, "SP");
+assert.equal(compareTcgOffers(opBase!, [opSp!]).rejectedOffers.length, 1);
+
+const [mkCaseSingle] = normalizeShopifyProduct(
+  {
+    id: 9109,
+    title: "Case of the Trampled Garden [Murders at Karlov Manor]",
+    handle: "case-of-the-trampled-garden",
+    product_type: "MTG Single",
+    variants: [{ id: 91091, title: "Near Mint", price: "0.35", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [ygoStarterSingle] = normalizeShopifyProduct(
+  {
+    id: 9110,
+    title: "Blue-Eyes White Dragon [SDK-001]",
+    handle: "sdk-001",
+    product_type: "Yu-Gi-Oh! Singles",
+    variants: [{ id: 91101, title: "Near Mint", price: "25.00", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [funkoNonTcg] = normalizeShopifyProduct(
+  {
+    id: 9111,
+    title: "Funko Pop! Games: Pokemon - Pikachu #353",
+    handle: "funko-pikachu",
+    product_type: "Collectibles",
+    variants: [{ id: 91111, title: "Default Title", price: "14.99", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(mkCaseSingle?.category, "SINGLE");
+assert.equal(ygoStarterSingle?.category, "SINGLE");
+assert.equal(funkoNonTcg?.category, "UNKNOWN");
 console.log("PASS normalizer precision: events, sealed decks, BinderPOS SKU priority, and PSA slabs");
 
 // 7. Link: rel=\"next\" continuation tokens, repeated-page detection, conditional 304, 429 Retry-After, and shared selective enrichment.
@@ -508,6 +583,10 @@ const optHttp = new PoliteHttpClient({
     if (u.startsWith("https://cursor.example/products.json")) {
       const parsed = new URL(u);
       const cursor = parsed.searchParams.get("page_info");
+      const page = parsed.searchParams.get("page") ?? "1";
+      if (!cursor && page !== "1") {
+        return Response.json({ products: [] }, { headers: { ETag: '"etag-c3"' } });
+      }
       if (!cursor) {
         return Response.json(
           { products: [charizardProduct] },
@@ -610,7 +689,7 @@ const repeatRes = await optAdapter.ingestFeed(repeatEntry, {
   extractedAt,
 });
 assert.equal(repeatRes.repeatedPagesDetected, 1);
-assert.equal(repeatRes.paginationStatus, "EXHAUSTED");
+assert.equal(repeatRes.paginationStatus, "INTERRUPTED");
 assert.equal(repeatRes.offers.length, 5);
 
 const conditional304 = await optAdapter.ingestFeed(repeatEntry, {
@@ -626,6 +705,13 @@ const conditional304 = await optAdapter.ingestFeed(repeatEntry, {
 assert.equal(conditional304.notModifiedPages, 1);
 assert.equal(conditional304.paginationStatus, "EXHAUSTED");
 assert.equal(conditional304.offers.length, 0);
+
+const unchangedFilteredPage = await optAdapter.ingestFeed(repeatEntry, {
+  endpointUrl: "https://repeat.example/products.json", currency: "USD", maxPages: 1, pageSize: 1,
+  existingPageEtags: { "page:1": { etag: '"etag-r1"', lastModified: null, isLastPage: false, offerKeys: [] } },
+});
+assert.equal(unchangedFilteredPage.paginationStatus, "CAPPED");
+assert.equal(unchangedFilteredPage.nextPage, 2);
 
 const rateEntry = { ...shopEntry, normalizedDomain: "ratelimit.example", homepageUrl: "https://ratelimit.example/" };
 const rateRes = await optAdapter.ingestFeed(rateEntry, {
@@ -819,5 +905,82 @@ const ldRes = await new JsonLdSitemapAdapter(multiHttp).ingestFeed(ldEntry, {
 assert.equal(ldRes.offers.length, 1);
 assert.equal(ldRes.offers[0]?.setCode, "SPG");
 assert.equal(ldRes.offers[0]?.priceCents, 18999);
+
+const sitemapEndpoint = "https://ld.example/continuation.xml";
+const sitemapPages = [
+  "https://ld.example/products/dead-card",
+  "https://ld.example/products/live-card",
+  "https://ld.example/shop/a-live-card",
+  "https://ld.example/shop/z-last-card",
+];
+const sitemapHttp = new PoliteHttpClient({
+  minHostDelayMs: 0,
+  maxRetries: 0,
+  fetcher: async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) return new Response("User-agent: *\nAllow: /");
+    if (url === sitemapEndpoint) {
+      return new Response(`<urlset>${sitemapPages.map(page => `<url><loc>${page}</loc></url>`).join("")}</urlset>`);
+    }
+    if (url.includes("/dead-card")) return new Response("Not Found", { status: 404 });
+    if (url.endsWith("/products/live-card.json") || url.endsWith("/shop/a-live-card")) {
+      assert.equal(new Headers(init?.headers).get("if-none-match"), '"existing"');
+      return new Response(null, { status: 304 });
+    }
+    return new Response("<html></html>");
+  },
+});
+const sitemap = new JsonLdSitemapAdapter(sitemapHttp);
+const sitemapOptions = {
+  endpointUrl: sitemapEndpoint,
+  currency: "USD",
+  pageSize: 5,
+  extractedAt,
+  existingPageEtags: Object.fromEntries(sitemapPages.map(page => [
+    `sitemap:${page}`, { etag: '"existing"', lastModified: null },
+  ])),
+};
+const unchangedSitemap = await sitemap.ingestFeed(ldEntry, { ...sitemapOptions, startPage: 2, maxPages: 2 });
+assert.equal(unchangedSitemap.notModifiedPages, 2);
+assert.equal(unchangedSitemap.paginationStatus, "CAPPED");
+assert.equal(unchangedSitemap.nextPage, 4);
+
+const staleSitemap = await sitemap.ingestFeed(ldEntry, { ...sitemapOptions, maxPages: 1 });
+assert.equal(staleSitemap.paginationStatus, "CAPPED");
+assert.equal(staleSitemap.nextPage, 2);
+assert.equal(staleSitemap.pageEtags[`sitemap:${sitemapPages[0]}`], undefined);
+
+const exhaustedSitemap = await sitemap.ingestFeed(ldEntry, { ...sitemapOptions, startPage: 4, maxPages: 1 });
+assert.equal(exhaustedSitemap.paginationStatus, "EXHAUSTED");
+assert.equal(exhaustedSitemap.nextPage, 5);
+console.log("PASS sitemap continuation advances across missing products and unchanged pages");
+
+const colHttp = new PoliteHttpClient({
+  minHostDelayMs: 0,
+  maxRetries: 0,
+  fetcher: async input => {
+    const u = String(input);
+    if (u.endsWith("/robots.txt")) return new Response("User-agent: *\nAllow: /");
+    if (u.includes("/collections.json")) {
+      return Response.json({
+        collections: [
+          { handle: "all", title: "All", products_count: 60000 },
+          { handle: "mtg-singles", title: "MTG Singles", products_count: 18000 },
+          { handle: "mtg-singles", title: "Duplicate", products_count: 18000 },
+          { handle: "empty-col", title: "Empty", products_count: 0 },
+          { handle: "huge-col", title: "Huge", products_count: 32000 },
+        ],
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  },
+});
+const subfeeds = await discoverShopifyCollectionFeeds(colHttp, "https://bigstore.example/products.json");
+assert.equal(subfeeds.length, 2);
+assert.equal(subfeeds[0]?.handle, "mtg-singles");
+assert.equal(subfeeds[0]?.fitsUnder25kLimit, true);
+assert.equal(subfeeds[1]?.handle, "huge-col");
+assert.equal(subfeeds[1]?.fitsUnder25kLimit, false);
+console.log("PASS Shopify collection sub-feed discovery deduplicates and flags 25k limit");
 console.log("PASS universal franchises (TCG/Sports/Non-Sports), subdomain redirects, WooCommerce, JSON-LD Sitemap, and pending recovery");
 console.log("All offline TCG ingestion tests passed.");
