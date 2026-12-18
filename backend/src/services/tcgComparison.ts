@@ -58,6 +58,77 @@ function normCollectorNumber(value: string | null | undefined): string {
   return norm(value).replace(/^#/, "").replace(/^0+(?=\d)/, "");
 }
 
+const GENERIC_ERA_SET_CODES = new Set(["xy", "ex", "dp", "pl", "hgss", "bw", "sm", "swsh", "sv"]);
+const DISTINCT_REPRINT_COLLECTIONS = new Set([
+  "the list",
+  "mystery booster",
+  "mystery booster 2",
+  "one piece promotion cards",
+  "promotion cards",
+  "black star promos",
+]);
+
+function normSetDisplay(value: string): string {
+  return value
+    .replace(/[:\-–—]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isSyntheticCodeSetName(value: string, setCode: string): boolean {
+  const cleaned = norm(value);
+  return cleaned === setCode || /^[a-z]{1,6}[-]?\d{1,3}(?:-[a-z0-9]+)?\s*-/i.test(cleaned);
+}
+
+function areSetNamesCompatible(setCode: string, leftName: string, rightName: string): boolean {
+  if (leftName === rightName) return true;
+
+  // Synthetic bracket labels like "OP17 - OP17-099" or "BT-26 - BT26-050 UR" are code-derived placeholders, not conflicting set names.
+  if (isSyntheticCodeSetName(leftName, setCode) || isSyntheticCodeSetName(rightName, setCode)) {
+    const leftPrefix = leftName.match(/^([a-z]{2,6}\d{1,3})\s*-/i)?.[1]?.toLowerCase();
+    const rightPrefix = rightName.match(/^([a-z]{2,6}\d{1,3})\s*-/i)?.[1]?.toLowerCase();
+    if (leftPrefix && leftPrefix !== setCode && !setCode.startsWith(leftPrefix)) return false;
+    if (rightPrefix && rightPrefix !== setCode && !setCode.startsWith(rightPrefix)) return false;
+    return true;
+  }
+
+  // Distinct reprint labels (e.g. MTG "The List" sharing THS/ULG/MH2 setCode with the original set) must never match the original print.
+  if (DISTINCT_REPRINT_COLLECTIONS.has(leftName) || DISTINCT_REPRINT_COLLECTIONS.has(rightName)) {
+    return false;
+  }
+
+  const a = normSetDisplay(leftName);
+  const b = normSetDisplay(rightName);
+  if (a === b) return true;
+
+  // Generic era codes (e.g. Pokémon "XY", "EX") span dozens of distinct sets and must not override differing set names.
+  if (GENERIC_ERA_SET_CODES.has(setCode)) {
+    return false;
+  }
+
+  // Allow safe phrasing variants (e.g. "Obsidian Flames" vs "SV03: Obsidian Flames" or "Scarlet & Violet" vs "Scarlet & Violet: Base Set")
+  // while rejecting distinct sub-products (Commander, Promos, Trainer Kit).
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  const tokensA = new Set(a.split(" "));
+  const tokensB = new Set(b.split(" "));
+  const shared = [...tokensA].filter(t => tokensB.has(t));
+  const extraTokens = [...tokensA, ...tokensB].filter(t => !(tokensA.has(t) && tokensB.has(t)));
+  const hasSubsetQualifier = extraTokens.some(t =>
+    ["commander", "promos", "promo", "prerelease", "kit", "latias", "latios"].includes(t),
+  );
+  if (hasSubsetQualifier) return false;
+
+  if (longer.startsWith(`${shorter} `)) {
+    const tail = longer.slice(shorter.length).trim();
+    if (tail === "base set" || tail === "set") return true;
+  }
+  if (longer.endsWith(` ${shorter}`) && extraTokens.every(t => t === setCode || /^[a-z0-9]{2,6}$/.test(t))) {
+    return true;
+  }
+
+  return shared.length >= 2 && shared.length / Math.max(tokensA.size, tokensB.size) >= 0.7;
+}
+
 function compareSet(
   left: TcgOffer,
   right: TcgOffer,
@@ -68,15 +139,19 @@ function compareSet(
   const leftCode = norm(left.setCode);
   const rightCode = norm(right.setCode);
 
-  if (leftName && rightName) {
-    if (leftName !== rightName) {
+  if (leftCode && rightCode) {
+    if (leftCode !== rightCode) {
+      reasons.push("SET_MISMATCH");
+      return true;
+    }
+    if (leftName && rightName && !areSetNamesCompatible(leftCode, leftName, rightName)) {
       reasons.push("SET_MISMATCH");
       return true;
     }
     return false;
   }
-  if (leftCode && rightCode) {
-    if (leftCode !== rightCode) {
+  if (leftName && rightName) {
+    if (leftName !== rightName) {
       reasons.push("SET_MISMATCH");
       return true;
     }

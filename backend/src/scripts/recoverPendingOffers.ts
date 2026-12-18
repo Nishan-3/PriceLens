@@ -1,5 +1,6 @@
 import "dotenv/config";
 import pg from "pg";
+import { loadRetailerDirectory } from "../ingestion/retailerDirectory.js";
 import { recoverPendingListingAttributes } from "../normalizers/tcgNormalizer.js";
 import { getUnresolvedReasons } from "../services/tcgPersistenceService.js";
 import type { ProductCategory, TcgOffer } from "../types/tcgListing.js";
@@ -8,7 +9,16 @@ function normKey(value: string): string {
   return value.trim().toLowerCase().replace(/[\u2010\u2011]/g, "-").replace(/\s+/g, " ");
 }
 
-const dryRun = process.argv.includes("--dry-run");
+const args = process.argv.slice(2);
+const dryRun = args.includes("--dry-run");
+const recoverableOnly = args.includes("--only-recoverable");
+const scopeIndex = args.indexOf("--retailer-file");
+const scopePath = scopeIndex === -1 ? null : args[scopeIndex + 1];
+if (scopeIndex !== -1 && (!scopePath || scopePath.startsWith("--"))) {
+  throw new Error("--retailer-file requires a retailer directory path");
+}
+const retailerSlugs = scopePath ? loadRetailerDirectory([scopePath]).entries.map(entry => entry.slug) : null;
+if (retailerSlugs?.length === 0) throw new Error("No retailers found in the supplied directory");
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 
 try {
@@ -37,6 +47,7 @@ try {
     retailerSlug: string;
     retailerName: string;
     lastSeenAt: Date;
+    rowVersion: string;
   }>(`
     SELECT l.id::text AS id,
            l.retailer_id::text AS "retailerId",
@@ -61,19 +72,23 @@ try {
            l.offer_key AS "offerKey",
            r.slug AS "retailerSlug",
            r.name AS "retailerName",
-           l.last_seen_at AS "lastSeenAt"
+           l.last_seen_at AS "lastSeenAt",
+           l.xmin::text AS "rowVersion"
     FROM listings l
     JOIN retailers r ON r.id = l.retailer_id
     WHERE l.listing_domain = 'TCG'
       AND l.is_active = TRUE
       AND l.match_status = 'PENDING'
+      AND ($1::text[] IS NULL OR r.slug = ANY($1::text[]))
     ORDER BY l.id
-  `);
+  `, [retailerSlugs]);
 
   const previouslyPending = pendingRows.length;
   let recovered = 0;
   let newlyExcluded = 0;
   let metadataUpdatedOnly = 0;
+  let skippedNonCards = 0;
+  let changedConcurrently = 0;
   const remainingReasons: Record<string, number> = {};
 
   const client = await pool.connect();
@@ -84,6 +99,10 @@ try {
       const isExcluded = next.category === "ACCESSORY" || next.category === "UNKNOWN";
 
       if (isExcluded) {
+        if (recoverableOnly) {
+          skippedNonCards++;
+          continue;
+        }
         newlyExcluded++;
         if (!dryRun) {
           await client.query(
@@ -154,10 +173,24 @@ try {
         imageUrl: row.imageUrl,
         extractedAt: row.lastSeenAt.toISOString(),
       });
+      if (recoverableOnly && Number(row.priceCents) <= 0) {
+        reasons.push("missing_positive_price");
+      }
 
       if (reasons.length === 0) {
         recovered++;
         if (!dryRun) {
+          const current = await client.query(
+            `SELECT 1 FROM listings
+             WHERE id = $1::bigint AND xmin::text = $2 AND is_active AND match_status = 'PENDING'
+             FOR UPDATE`,
+            [row.id, row.rowVersion],
+          );
+          if (current.rowCount === 0) {
+            recovered--;
+            changedConcurrently++;
+            continue;
+          }
           const isSingle = next.category === "SINGLE";
           const itemName = (isSingle ? next.cardName : row.title) ?? row.title;
           const normName = normKey(itemName);
@@ -313,7 +346,7 @@ try {
           next.finish !== row.finish ||
           next.setCode !== row.setCode ||
           next.setName !== row.setName;
-        if (changedFields) {
+        if (changedFields && !recoverableOnly) {
           metadataUpdatedOnly++;
           if (!dryRun) {
             await client.query(
@@ -355,9 +388,13 @@ try {
   console.log("=== PENDING LISTINGS RECOVERY ===");
   console.log({
     dryRun,
+    recoverableOnly,
+    scopedRetailers: retailerSlugs?.length ?? null,
     previouslyPending,
     recoveredToMatched: recovered,
     newlyExcludedNonCards: newlyExcluded,
+    skippedNonCards,
+    changedConcurrently,
     partialAttributesEnriched: metadataUpdatedOnly,
     remainingPending: previouslyPending - recovered - newlyExcluded,
     recoveryRatePct:

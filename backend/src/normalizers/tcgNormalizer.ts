@@ -222,6 +222,9 @@ export function classifyCategory(
     tags.some(t => /^event:/i.test(t)) ||
     /\b(release\s+event|prerelease\s+event|draft\s+series|mahjong\s+experience|tournament\s+entry|league\s+cup|league\s+challenge|event\s+ticket)\b/i.test(
       combined,
+    ) ||
+    /\b(funko\s*pop|youtooz|chronograph\s*watch|diver-style\s*watch|stainless\s*steel.*watch|vinyl\s*figure|gift\s*certificate|dungeon\s*crawl\s*classics|box\s*break|group\s*break|break\s*spot|headgear\s*classics|apple\s*ii|colecovision)\b/i.test(
+      combined,
     )
   ) {
     return "UNKNOWN";
@@ -235,8 +238,20 @@ export function classifyCategory(
     return "ACCESSORY";
   }
 
+  const hasStrongSingleEvidence =
+    meta.cardTypeAttr !== null ||
+    meta.table.size > 0 ||
+    /\bsingles?\b/i.test(product.product_type ?? "") ||
+    tags.some(t => /^singles?$/i.test(t) || /single$/i.test(t)) ||
+    /\b\d{1,4}\/\d{1,4}\b/.test(titleWithoutDates) ||
+    /\[(?:[A-Z]{2,6}-\d{1,4}|[A-Z]{2,5}\d{1,3}\s*-\s*[A-Z]{2,5}\d{1,3}-\d{1,4})\]/i.test(titleWithoutDates) ||
+    /\b(near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|rookie\s*card|\brc\b)\b/i.test(
+      `${variantText} ${product.title}`,
+    );
+
   if (
-    /\b(booster\s*box|booster\s*pack|booster\s*bundle|elite\s*trainer\s*box|\betb\b|scene\s*box|(?:league\s*)?battle\s*deck|starter\s*deck|structure\s*deck|theme\s*deck|commander\s*deck|challenger\s*deck|blitz\s*deck|armory\s*deck|event\s*deck|intro\s*pack|collector\s*booster|play\s*booster|draft\s*booster|prerelease(?:\s+(?:kit|pack|box))?|build\s*(?:&|and)\s*battle|collection\s*box|gift\s*box|blister|hobby\s*box|blaster\s*box|mega\s*box|value\s*box|fat\s*pack|sealed|display\s*box|case\b|tin\b)\b/i.test(
+    !hasStrongSingleEvidence &&
+    /\b(booster\s*box|booster\s*pack|booster\s*bundle|elite\s*trainer\s*box|\betb\b|scene\s*box|(?:league\s*)?battle\s*deck|starter\s*deck|structure\s*deck|theme\s*deck|commander\s*deck|challenger\s*deck|blitz\s*deck|armory\s*deck|event\s*deck|intro\s*pack|collector\s*booster|play\s*booster|draft\s*booster|prerelease\s+(?:kit|pack|box)|build\s*(?:&|and)\s*battle|collection\s*box|gift\s*box|blister|hobby\s*box|blaster\s*box|mega\s*box|value\s*box|fat\s*pack|sealed|display\s*box|(?:booster|sealed|display)\s+case\b|(?:collector|pok[eé]mon|tcg|mini|pok[eé]\s*ball)\s+tin\b)\b/i.test(
       combined,
     )
   ) {
@@ -244,16 +259,9 @@ export function classifyCategory(
   }
 
   if (
-    meta.cardTypeAttr !== null ||
-    meta.table.size > 0 ||
-    /\bsingles?\b/i.test(product.product_type ?? "") ||
-    tags.some(t => /^singles?$/i.test(t) || /single$/i.test(t)) ||
-    /\b\d{1,4}\/\d{1,4}\b/.test(titleWithoutDates) ||
+    hasStrongSingleEvidence ||
     /\b([A-Z]{2,5}\d{0,3}-\d{1,4}|[A-Z]{2,5}\d{3,4})\b/i.test(titleWithoutDates) ||
-    /(?:^|\s)#[A-Z0-9]{1,6}\b/i.test(titleWithoutDates) ||
-    /\b(near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|rookie\s*card|\brc\b)\b/i.test(
-      `${variantText} ${product.title}`,
-    )
+    /(?:^|\s)#[A-Z0-9]{1,6}\b/i.test(titleWithoutDates)
   ) {
     return "SINGLE";
   }
@@ -705,7 +713,7 @@ function parseUniversalAttributes(
 
   const artMatch = title.match(
     /\b(Alternate\s+Art|Alt\s+Art|Full\s+Art|Borderless|Extended\s+Art|Showcase|Enchanted|Illustration\s+Rare|Special\s+Illustration\s+Rare)\b/i,
-  );
+  ) ?? title.match(/\(\s*(SP|TR|Manga|Parallel|AA)\s*\)/i);
   const artworkVariant = artMatch?.[1] ?? null;
   const editionMatch = title.match(/\b(1st\s+Edition|Unlimited|Limited\s+Edition)\b/i);
   const edition = editionMatch?.[1] ?? null;

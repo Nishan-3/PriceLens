@@ -45,7 +45,7 @@ try {
      ), eligible AS (
        SELECT
          COALESCE(l.collectible_domain, ti.collectible_domain) AS domain,
-         l.copy_key,
+         l.copy_key || jsonb_build_array(ti.is_promo, ti.pack_count, ti.cards_per_pack) AS full_copy_key,
          ti.game,
          ti.product_category,
          ti.product_id,
@@ -68,7 +68,7 @@ try {
          l.url,
          COALESCE(l.last_checked_at, l.last_seen_at) AS observed_at,
          ROW_NUMBER() OVER (
-           PARTITION BY l.retailer_id, l.copy_key, l.variant_id, l.is_graded, l.card_condition, l.grading_company, l.grade, l.latest_currency
+           PARTITION BY l.retailer_id, l.copy_key, ti.is_promo, ti.pack_count, ti.cards_per_pack, l.variant_id, l.is_graded, l.card_condition, l.grading_company, l.grade, l.latest_currency
            ORDER BY l.latest_price_cents ASC, l.id
          ) AS rn
        FROM copies l
@@ -117,7 +117,7 @@ try {
            ORDER BY price_cents ASC, retailer_name ASC
          ) AS offers
        FROM dedup
-       GROUP BY copy_key, domain, game, product_category, product_id, card_name, set_label, collector_number,
+       GROUP BY full_copy_key, domain, game, product_category, product_id, card_name, set_label, collector_number,
                 variant_id, language, finish, is_graded, card_condition, grading_company, grade, currency
        HAVING count(DISTINCT retailer_id) >= 2 AND max(price_cents) > min(price_cents)
      )
