@@ -873,6 +873,25 @@ async function runTests(): Promise<void> {
     assert.equal(p3.body.pagination?.total, 4);
     console.log("PASS GET /api/cards multi-domain search, filters, sorting, and pagination");
 
+    // price_asc cheapest-first path must equal the full aggregate for every page and scan size,
+    // including scans too small to prove the page (which must fall back, not truncate).
+    {
+      const { searchCards } = await import("../repositories/cardRepository.js");
+      const { cardSearchQuerySchema } = await import("../schemas/cardQuerySchema.js");
+      let compared = 0;
+      for (const shape of ["inStockOnly=true&currency=USD&sort=price_asc", "sort=price_asc", "domain=TCG&sort=price_asc"]) {
+        for (const [page, limit] of [[1, 1], [1, 2], [2, 2], [1, 10], [3, 1]] as const) {
+          const q = cardSearchQuerySchema.parse({ ...Object.fromEntries(new URLSearchParams(shape)), page: String(page), limit: String(limit) });
+          const full = await searchCards(q, pool, { cheapestFirst: false });
+          for (const scan of [1, 2, 3, 1000]) {
+            assert.deepEqual(await searchCards(q, pool, { cheapestFirstScanListings: scan }), full, `${shape} p${page} l${limit} k${scan}`);
+            compared++;
+          }
+        }
+      }
+      console.log(`PASS price_asc cheapest-first ranking equals the full aggregate (${compared} comparisons incl. forced fallbacks)`);
+    }
+
     // 2. Test SQL injection & literal wildcard safety
     const literalWildcard = await requestJson<Array<{ id: string }>>(
       baseUrl,

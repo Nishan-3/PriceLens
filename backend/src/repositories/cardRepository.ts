@@ -485,9 +485,22 @@ function buildCurrencyRollupSubquery(
     ) agg ON TRUE`;
 }
 
+/** Largest offset + limit served by the cheapest-first price_asc path; deeper pages use the full aggregate. */
+const CHEAPEST_FIRST_MAX_RANK = 500;
+/** Cheapest qualifying listings read by that path before it proves (or abandons) the page. */
+const CHEAPEST_FIRST_SCAN_LISTINGS = 5000;
+
+export interface SearchCardsOptions {
+  /** Test/verification hook: false forces the full price aggregate. */
+  cheapestFirst?: boolean;
+  /** Test hook: listings read by the cheapest-first path (default CHEAPEST_FIRST_SCAN_LISTINGS). */
+  cheapestFirstScanListings?: number;
+}
+
 export async function searchCards(
   query: CardSearchQuery,
   client: DatabaseExecutor = pool,
+  options: SearchCardsOptions = {},
 ): Promise<{
   cards: CardSummaryRecord[];
   pagination: { page: number; limit: number; total: number; totalPages: number };
@@ -756,6 +769,95 @@ export async function searchCards(
           ? `sm.sort_price_cents DESC NULLS LAST, lower(ti.name) ASC, ti.name ASC, ti.raw_product_id ASC`
           : `COALESCE(sm.sort_offer_count, 0) DESC, lower(ti.name) ASC, ti.name ASC, ti.raw_product_id ASC`;
 
+    // Listings that count toward an item's sort price. Shared verbatim by the exact full
+    // aggregate and the bounded cheapest-first path so both rank by the same definition.
+    const sortListingPredicates = `
+         l.listing_domain = 'TCG'
+         AND l.is_active = TRUE
+         AND l.match_status = 'MATCH'
+         AND l.latest_in_stock = TRUE
+         AND l.latest_price_cents > 0
+         AND COALESCE(l.available_quantity, 1) > 0
+         AND l.latest_currency IS NOT NULL
+         AND l.latest_currency <> 'UNKNOWN'
+         AND l.last_checked_at IS NOT NULL
+         AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
+         ${sortCurrencyPredicate}`;
+    const sortRetailerJoin = `JOIN retailers r ON r.id = l.retailer_id AND r.is_active = TRUE AND ${marketListingSqlPredicate(market, "r", "l")}`;
+    const fullPagedKeys = (gate: string) => `
+        SELECT
+          pk_inner.raw_product_id,
+          row_number() OVER () AS sort_order
+        FROM (
+          SELECT ti.raw_product_id
+          FROM filtered_keys ti
+          LEFT JOIN sort_metrics sm ON sm.raw_product_id = ti.raw_product_id
+          ${gate}
+          ORDER BY ${sortExpr}
+          LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+        ) pk_inner`;
+
+    // Bounded cheapest-first ranking for price_asc: read the K cheapest qualifying listings
+    // (index-only via idx_listings_us_usd_in_stock_checked), rank their items, and accept the
+    // page only when it is provably identical to the full aggregate: N = offset + limit items were
+    // found and the N-th item's price is below the K-th listing price (or the scan was complete),
+    // so every listing at or below that price was seen. Otherwise the full aggregate runs.
+    const useCheapestFirst =
+      options.cheapestFirst !== false &&
+      effectiveSort === "price_asc" && market === "US" && searchNorm === null &&
+      offset + query.limit <= CHEAPEST_FIRST_MAX_RANK;
+    const pScanLimit = useCheapestFirst
+      ? pb.add(Math.max(1, Math.floor(options.cheapestFirstScanListings ?? CHEAPEST_FIRST_SCAN_LISTINGS)))
+      : null;
+    const pRankLimit = useCheapestFirst ? pb.add(offset + query.limit) : null;
+    const cheapestFirstCtes = useCheapestFirst
+      ? `
+      cheapest AS MATERIALIZED (
+        SELECT l.variant_id, l.latest_price_cents
+        FROM listings l
+        ${sortRetailerJoin}
+        WHERE ${sortListingPredicates}
+        ORDER BY l.latest_price_cents ASC
+        LIMIT ${pScanLimit}::int
+      ),
+      cheapest_bound AS (
+        SELECT count(*) AS scanned, max(latest_price_cents) AS max_price FROM cheapest
+      ),
+      cheapest_ranked AS MATERIALIZED (
+        SELECT c.raw_product_id, c.sort_price_cents, f.name
+        FROM (
+          SELECT tv.product_id AS raw_product_id, min(ch.latest_price_cents)::bigint AS sort_price_cents
+          FROM cheapest ch
+          JOIN tcg_item_variants tv ON tv.variant_id = ch.variant_id
+          GROUP BY tv.product_id
+        ) c
+        JOIN filtered_keys f ON f.raw_product_id = c.raw_product_id
+        ORDER BY c.sort_price_cents ASC, lower(f.name) ASC, f.name ASC, c.raw_product_id ASC
+        LIMIT ${pRankLimit}::int
+      ),
+      cheapest_ok AS (
+        SELECT (SELECT count(*) FROM cheapest_ranked) = ${pRankLimit}::int
+          AND (
+            b.scanned < ${pScanLimit}::int
+            OR (SELECT max(sort_price_cents) FROM cheapest_ranked) < b.max_price
+          ) AS ok
+        FROM cheapest_bound b
+      ),`
+      : "";
+    const pagedKeysSql = useCheapestFirst
+      ? `
+        SELECT ranked.raw_product_id, ranked.rn - ${pOffset}::int AS sort_order
+        FROM (
+          SELECT cr.raw_product_id,
+                 row_number() OVER (ORDER BY cr.sort_price_cents ASC, lower(cr.name) ASC, cr.name ASC, cr.raw_product_id ASC) AS rn
+          FROM cheapest_ranked cr
+          WHERE (SELECT ok FROM cheapest_ok)
+        ) ranked
+        WHERE ranked.rn > ${pOffset}::int
+        UNION ALL
+        ${fullPagedKeys("WHERE NOT (SELECT ok FROM cheapest_ok)")}`
+      : fullPagedKeys("");
+
     sql = `
       WITH filtered_keys AS MATERIALIZED (
         SELECT ti.product_id AS raw_product_id, ti.name
@@ -774,31 +876,11 @@ export async function searchCards(
         JOIN tcg_item_variants tv ON tv.product_id = f.raw_product_id
         JOIN listings l
           ON l.variant_id = tv.variant_id
-         AND l.listing_domain = 'TCG'
-         AND l.is_active = TRUE
-         AND l.match_status = 'MATCH'
-         AND l.latest_in_stock = TRUE
-         AND l.latest_price_cents > 0
-         AND COALESCE(l.available_quantity, 1) > 0
-         AND l.latest_currency IS NOT NULL
-         AND l.latest_currency <> 'UNKNOWN'
-         AND l.last_checked_at IS NOT NULL
-         AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
-         ${sortCurrencyPredicate}
-        JOIN retailers r ON r.id = l.retailer_id AND r.is_active = TRUE AND ${marketListingSqlPredicate(market, "r", "l")}
+         AND ${sortListingPredicates}
+        ${sortRetailerJoin}
         GROUP BY tv.product_id
-      ),
-      paged_keys AS (
-        SELECT
-          pk_inner.raw_product_id,
-          row_number() OVER () AS sort_order
-        FROM (
-          SELECT ti.raw_product_id
-          FROM filtered_keys ti
-          LEFT JOIN sort_metrics sm ON sm.raw_product_id = ti.raw_product_id
-          ORDER BY ${sortExpr}
-          LIMIT ${pLimit}::int OFFSET ${pOffset}::int
-        ) pk_inner
+      ),${cheapestFirstCtes}
+      paged_keys AS (${pagedKeysSql}
       ),
       paged AS (
         SELECT ${itemSelectColumns}, pk.sort_order
@@ -901,14 +983,21 @@ export async function searchCards(
             LIMIT ${pLimit}::int OFFSET ${pOffset}::int
           )`;
         })()
-      : `paged AS (
-          SELECT
-            ti.*,
-            row_number() OVER (ORDER BY ${orderExpr}) AS sort_order
-          FROM filtered ti
-          LEFT JOIN available_products ap ON ap.raw_product_id = ti.raw_product_id
-          ORDER BY ${orderExpr}
-          LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+      : `paged_keys AS (
+          -- Rank narrow keys only (top-N sort in memory), then fetch full rows for the page.
+          SELECT k.raw_product_id, row_number() OVER () AS sort_order
+          FROM (
+            SELECT ti.raw_product_id
+            FROM filtered ti
+            LEFT JOIN available_products ap ON ap.raw_product_id = ti.raw_product_id
+            ORDER BY ${orderExpr}
+            LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+          ) k
+        ),
+        paged AS (
+          SELECT ti.*, pk.sort_order
+          FROM paged_keys pk
+          JOIN filtered ti ON ti.raw_product_id = pk.raw_product_id
         )`;
 
     sql = `
@@ -954,13 +1043,19 @@ export async function searchCards(
         ${whereClause}
       ),
       ${totalsCte},
+      paged_keys AS (
+        SELECT k.raw_product_id, row_number() OVER () AS sort_order
+        FROM (
+          SELECT ti.raw_product_id
+          FROM filtered ti
+          ORDER BY ${orderExpr}
+          LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+        ) k
+      ),
       paged AS (
-        SELECT
-          ti.*,
-          row_number() OVER (ORDER BY ${orderExpr}) AS sort_order
-        FROM filtered ti
-        ORDER BY ${orderExpr}
-        LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+        SELECT ti.*, pk.sort_order
+        FROM paged_keys pk
+        JOIN filtered ti ON ti.raw_product_id = pk.raw_product_id
       )
       SELECT
         ti.*,
