@@ -75,6 +75,11 @@ pool.on("error", error => {
   console.error(JSON.stringify({ event: "refresh_pool_error", at: new Date().toISOString(), message: error.message }));
 });
 
+if (daemonMode) {
+  // Supervisors restart crashed workers; each start is logged so restarts can be counted.
+  console.log(JSON.stringify({ event: "refresh_daemon_start", at: new Date().toISOString(), pid: process.pid }));
+}
+
 try {
   if (daemonMode || args.includes("--cycles")) {
     const report = await runAutomatedRefreshScheduler({
@@ -83,10 +88,18 @@ try {
       force,
       cycles: cyclesArg,
       ...(daemonMode ? { onCycleComplete: ({ summary, snapshot, cycle, durationMs, offersPerSecond, httpFailureRate }) => {
+        const sum = (pick: (r: (typeof summary.results)[number]) => number) => summary.results.reduce((acc, r) => acc + pick(r), 0);
+        const errorCodes: Record<string, number> = {};
+        for (const r of summary.results) if (r.errorCode) errorCodes[r.errorCode] = (errorCodes[r.errorCode] ?? 0) + 1;
         console.log(JSON.stringify({
           event: "refresh_cycle", at: new Date().toISOString(), cycle, durationMs, offersPerSecond, httpFailureRate,
           processedJobs: summary.processedJobs, partialJobs: summary.partialJobs,
-          failedJobs: summary.failedJobs, rateLimitedJobs: summary.rateLimitedJobs, ...snapshot,
+          failedJobs: summary.failedJobs, rateLimitedJobs: summary.rateLimitedJobs, pausedRetailers: summary.pausedRetailers,
+          requestsSent: sum(r => r.requestsSent), failedRequests: sum(r => r.failedRequests), http304: sum(r => r.http304Count),
+          offersProcessed: sum(r => r.offersProcessed), priceHistoryWritten: sum(r => r.priceHistoryWritten),
+          unchangedSnapshotsSkipped: sum(r => r.unchangedSnapshotsSkipped), jobErrorCodes: errorCodes,
+          rssMb: Math.round(process.memoryUsage().rss / 1048576), cpuSeconds: Math.round(process.cpuUsage().user / 1e6),
+          ...snapshot,
         }));
       }, maxConsecutiveCycleFailures: maxConsecutiveFailures,
       onCycleError: ({ cycle, consecutiveFailures, backoffMs, error }) => {

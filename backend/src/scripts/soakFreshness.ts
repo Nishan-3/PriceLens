@@ -1,5 +1,6 @@
 import "dotenv/config";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import pg from "pg";
 import { collectSchedulerMonitoringSnapshot, type SchedulerMonitoringSnapshot } from "../services/priceRefreshScheduler.js";
@@ -25,6 +26,109 @@ export const FRESH_COVERAGE_TARGET_PCT = 95;
 export interface SoakSample extends SchedulerMonitoringSnapshot {
   lastJobFinishedAt: string | null;
   heartbeatAgeSeconds: number | null;
+  /** Diagnostics only; the pass/fail rules in summarizeSoak do not read these. */
+  extended?: ExtendedMetrics;
+}
+
+export interface DaemonLogTotals {
+  starts: number;
+  cycles: number;
+  cycleErrors: number;
+  poolErrors: number;
+  requestsSent: number;
+  failedRequests: number;
+  http304: number;
+  offersProcessed: number;
+  priceHistoryWritten: number;
+  unchangedSnapshotsSkipped: number;
+  rateLimitedJobs: number;
+  /** Jobs that ended with each HTTP error code (FORBIDDEN/ANTI_BOT_BLOCKED ≈ 403, RATE_LIMITED = 429). */
+  jobErrorCodes: Record<string, number>;
+  lastCycleAt: string | null;
+  lastRssMb: number | null;
+}
+
+export interface ExtendedMetrics {
+  inStockListings: number;
+  inStockFresh24h: number;
+  inStockFresh24hPct: number;
+  freshMatchedInStock: number;
+  comparableProducts: number;
+  comparableGroups: number;
+  priceHistoryRows: number;
+  priceHistoryMaxId: string | null;
+  staleRetailers: { slug: string; listings: number; fresh: number; freshPct: number }[];
+  retailersBelowTarget: number;
+  /** Daemon log activity since the previous sample. */
+  daemon: DaemonLogTotals | null;
+  host: { loadAvg1m: number; freeMemMb: number; samplerRssMb: number };
+}
+
+export function emptyDaemonTotals(): DaemonLogTotals {
+  return {
+    starts: 0, cycles: 0, cycleErrors: 0, poolErrors: 0, requestsSent: 0, failedRequests: 0, http304: 0,
+    offersProcessed: 0, priceHistoryWritten: 0, unchangedSnapshotsSkipped: 0, rateLimitedJobs: 0,
+    jobErrorCodes: {}, lastCycleAt: null, lastRssMb: null,
+  };
+}
+
+/** Folds daemon JSON log lines (stdout and stderr) into counters. Non-JSON lines are ignored. */
+export function accumulateDaemonLog(totals: DaemonLogTotals, text: string): DaemonLogTotals {
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    let e: Record<string, unknown>;
+    try {
+      e = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const n = (key: string) => (typeof e[key] === "number" ? (e[key] as number) : 0);
+    if (e.event === "refresh_daemon_start") totals.starts++;
+    else if (e.event === "refresh_cycle_error") totals.cycleErrors++;
+    else if (e.event === "refresh_pool_error") totals.poolErrors++;
+    else if (e.event === "refresh_cycle") {
+      totals.cycles++;
+      totals.requestsSent += n("requestsSent");
+      totals.failedRequests += n("failedRequests");
+      totals.http304 += n("http304");
+      totals.offersProcessed += n("offersProcessed");
+      totals.priceHistoryWritten += n("priceHistoryWritten");
+      totals.unchangedSnapshotsSkipped += n("unchangedSnapshotsSkipped");
+      totals.rateLimitedJobs += n("rateLimitedJobs");
+      for (const [code, count] of Object.entries((e.jobErrorCodes ?? {}) as Record<string, number>)) {
+        totals.jobErrorCodes[code] = (totals.jobErrorCodes[code] ?? 0) + count;
+      }
+      totals.lastCycleAt = typeof e.at === "string" ? e.at : totals.lastCycleAt;
+      totals.lastRssMb = typeof e.rssMb === "number" ? e.rssMb : totals.lastRssMb;
+    }
+  }
+  return totals;
+}
+
+/** Reads only bytes appended since the previous call, so each sample reports new daemon activity. */
+class LogTail {
+  private offset: number;
+  constructor(private readonly file: string) {
+    this.offset = fs.existsSync(file) ? fs.statSync(file).size : 0;
+  }
+  readNew(): string {
+    if (!fs.existsSync(this.file)) return "";
+    const size = fs.statSync(this.file).size;
+    if (size < this.offset) this.offset = 0; // rotated or truncated
+    if (size === this.offset) return "";
+    const fd = fs.openSync(this.file, "r");
+    try {
+      const buffer = Buffer.alloc(size - this.offset);
+      fs.readSync(fd, buffer, 0, buffer.length, this.offset);
+      // Keep a trailing partial line for the next read.
+      const lastNewline = buffer.lastIndexOf(0x0a);
+      if (lastNewline === -1) return "";
+      this.offset += lastNewline + 1;
+      return buffer.subarray(0, lastNewline + 1).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
 }
 
 export interface SoakSummary {
@@ -87,7 +191,91 @@ export function summarizeSoak(samples: SoakSample[], heartbeatLimitSeconds: numb
   };
 }
 
-async function sampleOnce(pool: pg.Pool): Promise<SoakSample> {
+const US_USD_ACTIVE = `l.is_active AND r.is_active AND r.country_code = 'US' AND l.latest_currency = 'USD'`;
+const FRESH = `l.last_checked_at BETWEEN now() - interval '24 hours' AND now()`;
+const IN_STOCK = `l.latest_in_stock = TRUE AND l.latest_price_cents > 0`;
+
+async function collectExtended(pool: pg.Pool, tails: LogTail[]): Promise<ExtendedMetrics> {
+  const { rows: [totals] } = await pool.query<{ in_stock: number; in_stock_fresh: number; fresh_matched_in_stock: number }>(`
+    SELECT count(*) FILTER (WHERE ${IN_STOCK})::int AS in_stock,
+           count(*) FILTER (WHERE ${IN_STOCK} AND ${FRESH})::int AS in_stock_fresh,
+           count(*) FILTER (WHERE ${IN_STOCK} AND ${FRESH} AND l.match_status = 'MATCH')::int AS fresh_matched_in_stock
+    FROM listings l JOIN retailers r ON r.id = l.retailer_id
+    WHERE ${US_USD_ACTIVE}`);
+  // SQL approximation of comparability: >= 2 distinct retailers with a fresh, matched, in-stock offer.
+  const { rows: [comparable] } = await pool.query<{ products: number; groups: number }>(`
+    WITH eligible AS (
+      SELECT tv.product_id, l.variant_id, l.card_condition, l.is_graded, l.grading_company, l.grade, l.retailer_id
+      FROM listings l JOIN retailers r ON r.id = l.retailer_id
+      JOIN tcg_item_variants tv ON tv.variant_id = l.variant_id
+      WHERE ${US_USD_ACTIVE} AND ${IN_STOCK} AND ${FRESH} AND l.match_status = 'MATCH')
+    SELECT (SELECT count(*)::int FROM (SELECT product_id FROM eligible GROUP BY 1 HAVING count(DISTINCT retailer_id) >= 2) p) AS products,
+           (SELECT count(*)::int FROM (SELECT 1 FROM eligible GROUP BY variant_id, card_condition, is_graded, grading_company, grade
+                                       HAVING count(DISTINCT retailer_id) >= 2) g) AS groups`);
+  const { rows: retailers } = await pool.query<{ slug: string; listings: number; fresh: number }>(`
+    SELECT r.slug, count(*)::int AS listings, count(*) FILTER (WHERE ${FRESH})::int AS fresh
+    FROM listings l JOIN retailers r ON r.id = l.retailer_id
+    WHERE ${US_USD_ACTIVE} GROUP BY r.slug`);
+  const { rows: [history] } = await pool.query<{ n: number; max_id: string | null }>(
+    `SELECT count(*)::int AS n, max(id)::text AS max_id FROM price_history`,
+  );
+  const perRetailer = retailers.map(r => ({ ...r, freshPct: Number(((r.fresh * 100) / r.listings).toFixed(2)) }));
+  const below = perRetailer.filter(r => r.freshPct < FRESH_COVERAGE_TARGET_PCT).sort((a, b) => a.freshPct - b.freshPct);
+  let daemon: DaemonLogTotals | null = null;
+  if (tails.length > 0) {
+    daemon = emptyDaemonTotals();
+    for (const tail of tails) accumulateDaemonLog(daemon, tail.readNew());
+  }
+  return {
+    inStockListings: totals!.in_stock,
+    inStockFresh24h: totals!.in_stock_fresh,
+    inStockFresh24hPct: totals!.in_stock > 0 ? Number(((totals!.in_stock_fresh * 100) / totals!.in_stock).toFixed(2)) : 100,
+    freshMatchedInStock: totals!.fresh_matched_in_stock,
+    comparableProducts: comparable!.products,
+    comparableGroups: comparable!.groups,
+    priceHistoryRows: history!.n,
+    priceHistoryMaxId: history!.max_id,
+    staleRetailers: below.slice(0, 25),
+    retailersBelowTarget: below.length,
+    daemon,
+    host: {
+      loadAvg1m: Number(os.loadavg()[0]!.toFixed(2)),
+      freeMemMb: Math.round(os.freemem() / 1048576),
+      samplerRssMb: Math.round(process.memoryUsage().rss / 1048576),
+    },
+  };
+}
+
+/** Totals across samples for the report; informational, never part of the pass decision. */
+export function summarizeDiagnostics(samples: SoakSample[]) {
+  const daemon = emptyDaemonTotals();
+  for (const s of samples) {
+    const d = s.extended?.daemon;
+    if (!d) continue;
+    for (const key of ["starts", "cycles", "cycleErrors", "poolErrors", "requestsSent", "failedRequests", "http304",
+      "offersProcessed", "priceHistoryWritten", "unchangedSnapshotsSkipped", "rateLimitedJobs"] as const) {
+      daemon[key] += d[key];
+    }
+    for (const [code, count] of Object.entries(d.jobErrorCodes)) daemon.jobErrorCodes[code] = (daemon.jobErrorCodes[code] ?? 0) + count;
+    daemon.lastCycleAt = d.lastCycleAt ?? daemon.lastCycleAt;
+    daemon.lastRssMb = d.lastRssMb ?? daemon.lastRssMb;
+  }
+  const ext = samples.map(s => s.extended).filter((e): e is ExtendedMetrics => Boolean(e));
+  const first = ext[0];
+  const last = ext.at(-1);
+  return {
+    daemon,
+    // The log tail starts at the end of the existing log, so the daemon's initial start (which
+    // precedes the sampler) is never counted: every start observed here is a supervisor restart.
+    workerRestarts: daemon.starts,
+    minInStockFresh24hPct: ext.length ? Math.min(...ext.map(e => e.inStockFresh24hPct)) : null,
+    comparableProductsFirstLast: first && last ? [first.comparableProducts, last.comparableProducts] : null,
+    priceHistoryGrowth: first && last ? last.priceHistoryRows - first.priceHistoryRows : null,
+    maxRetailersBelowTarget: ext.length ? Math.max(...ext.map(e => e.retailersBelowTarget)) : null,
+  };
+}
+
+async function sampleOnce(pool: pg.Pool, tails: LogTail[] = []): Promise<SoakSample> {
   const snapshot = await collectSchedulerMonitoringSnapshot(pool);
   const { rows } = await pool.query<{ last: Date | null }>(
     `SELECT max(finished_at) AS last FROM scrape_jobs WHERE status IN ('SUCCEEDED', 'FAILED')`,
@@ -97,6 +285,7 @@ async function sampleOnce(pool: pg.Pool): Promise<SoakSample> {
     ...snapshot,
     lastJobFinishedAt: last ? last.toISOString() : null,
     heartbeatAgeSeconds: last ? Math.round((Date.parse(snapshot.sampledAt) - last.getTime()) / 1000) : null,
+    extended: await collectExtended(pool, tails),
   };
 }
 
@@ -113,7 +302,8 @@ async function main(): Promise<void> {
   if (summarizeIdx !== -1) {
     const file = args[summarizeIdx + 1];
     if (!file) throw new Error("--summarize requires a JSONL path");
-    console.log(JSON.stringify(summarizeSoak(readSamples(file), heartbeatLimitSeconds, hours), null, 2));
+    const samples = readSamples(file);
+    console.log(JSON.stringify({ ...summarizeSoak(samples, heartbeatLimitSeconds, hours), diagnostics: summarizeDiagnostics(samples) }, null, 2));
     return;
   }
 
@@ -126,19 +316,23 @@ async function main(): Promise<void> {
   const pool = new pg.Pool({
     connectionString: process.env.DATABASE_URL,
     max: 1,
-    statement_timeout: 60_000,
+    statement_timeout: 180_000,
     options: "-c default_transaction_read_only=on",
   });
   pool.on("error", () => console.error(JSON.stringify({ event: "soak_pool_error" })));
   const controller = new AbortController();
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => controller.abort());
 
+  const logIdx = args.indexOf("--daemon-log");
+  const tails = logIdx !== -1 && args[logIdx + 1]
+    ? args[logIdx + 1]!.split(",").filter(Boolean).map(file => new LogTail(file))
+    : [];
   const deadline = Date.now() + hours * 3_600_000;
   console.error(JSON.stringify({ event: "soak_started", out, hours, intervalMinutes: intervalMs / 60_000 }));
   try {
     while (!controller.signal.aborted && Date.now() <= deadline) {
       try {
-        const sample = await sampleOnce(pool);
+        const sample = await sampleOnce(pool, tails);
         fs.appendFileSync(out, JSON.stringify(sample) + "\n", { mode: 0o600 });
       } catch (error) {
         // A failed sample is itself evidence; record it and keep sampling.
@@ -153,7 +347,7 @@ async function main(): Promise<void> {
     await pool.end();
   }
   const samples = fs.existsSync(out) ? readSamples(out) : [];
-  console.log(JSON.stringify({ out, ...summarizeSoak(samples, heartbeatLimitSeconds, hours) }, null, 2));
+  console.log(JSON.stringify({ out, ...summarizeSoak(samples, heartbeatLimitSeconds, hours), diagnostics: summarizeDiagnostics(samples) }, null, 2));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { summarizeSoak, type SoakSample } from "./soakFreshness.js";
+import { accumulateDaemonLog, emptyDaemonTotals, summarizeDiagnostics, summarizeSoak, type SoakSample } from "./soakFreshness.js";
 
 const start = Date.parse("2026-12-18T00:00:00Z");
 function sample(minutes: number, fresh: number, expired = 0, heartbeat: number | null = 300): SoakSample {
@@ -37,4 +37,30 @@ assert.equal(silent.maxHeartbeatAgeSeconds, 7200);
 assert.equal(silent.passed, false);
 
 assert.equal(summarizeSoak([], 3600, 72).passed, false);
+const log = [
+  JSON.stringify({ event: "refresh_daemon_start", pid: 1 }),
+  "Received SIGTERM; stopping new refresh claims",
+  JSON.stringify({ event: "refresh_cycle", at: "2026-12-18T00:05:00Z", requestsSent: 40, failedRequests: 2, http304: 3,
+    offersProcessed: 900, priceHistoryWritten: 50, unchangedSnapshotsSkipped: 850, rateLimitedJobs: 1,
+    jobErrorCodes: { RATE_LIMITED: 1, FORBIDDEN: 1 }, rssMb: 210 }),
+  JSON.stringify({ event: "refresh_cycle_error", message: "x" }),
+  JSON.stringify({ event: "refresh_daemon_start", pid: 2 }),
+  "{not json",
+].join("\n");
+const totals = accumulateDaemonLog(emptyDaemonTotals(), log);
+assert.equal(totals.starts, 2);
+assert.equal(totals.cycles, 1);
+assert.equal(totals.cycleErrors, 1);
+assert.equal(totals.requestsSent, 40);
+assert.equal(totals.unchangedSnapshotsSkipped, 850);
+assert.deepEqual(totals.jobErrorCodes, { RATE_LIMITED: 1, FORBIDDEN: 1 });
+assert.equal(totals.lastRssMb, 210);
+const withDaemon = healthy.slice(0, 2).map(s => ({ ...s, extended: {
+  inStockListings: 10, inStockFresh24h: 9, inStockFresh24hPct: 90, freshMatchedInStock: 8, comparableProducts: 3,
+  comparableGroups: 4, priceHistoryRows: 100, priceHistoryMaxId: "100", staleRetailers: [], retailersBelowTarget: 0,
+  daemon: totals, host: { loadAvg1m: 1, freeMemMb: 1, samplerRssMb: 1 } } }));
+const diag = summarizeDiagnostics(withDaemon);
+assert.equal(diag.workerRestarts, 4, "every start observed after the sampler began is a restart");
+assert.equal(diag.daemon.requestsSent, 80);
+assert.equal(summarizeSoak(withDaemon, 3600, 0).passed, true, "diagnostics never change the pass decision");
 console.log("PASS soak summary enforces 72h coverage, 95% freshness, lease recovery and heartbeat rules");
