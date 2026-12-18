@@ -21,7 +21,9 @@ import {
   loadAllCatalogCheckpoints,
   updateCatalogSubfeedCheckpointInTransaction,
   persistTcgOfferInTransaction,
+  isCandidateTcgItemCompatible,
   persistTcgOfferBatchInTransaction,
+  selectCompatibleTcgItem,
 } from "../services/tcgPersistenceService.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -882,6 +884,52 @@ try {
     `SELECT count(*)::int AS cnt FROM tcg_items WHERE game = 'MTG' AND normalized_name = 'mad ratter'`,
   );
   assert.equal(distinctCanonical.rows[0]?.cnt, 2);
+  // Identity guard follows migration 014: a shared specific code identifies the set across name spellings,
+  // reprint collections and generic era codes still need compatible names, and duplicates resolve only
+  // to the single candidate carrying the offer's own canonical key.
+  assert.equal(isCandidateTcgItemCompatible("STA", "Strixhaven: Mystical Archive", "STA", "Strixhaven: School of Mages Mystical Archive"), true);
+  assert.equal(isCandidateTcgItemCompatible("ELD", "The List", "ELD", "Throne of Eldraine"), false);
+  assert.equal(isCandidateTcgItemCompatible("XY", "Flashfire", "XY", "Furious Fists"), false);
+  assert.equal(isCandidateTcgItemCompatible("STX", "Strixhaven", "STA", "Strixhaven: Mystical Archive"), false);
+  const dupes = [
+    { productId: "1", setCode: null, setName: "Battle for Zendikar" },
+    { productId: "2", setCode: "BFZ", setName: "Battle for Zendikar" },
+  ];
+  assert.deepEqual(selectCompatibleTcgItem("BFZ", "Battle for Zendikar", dupes), { productId: "2", ambiguous: false });
+  assert.deepEqual(selectCompatibleTcgItem(null, "Battle for Zendikar", dupes), { productId: "1", ambiguous: false });
+  assert.deepEqual(selectCompatibleTcgItem("BFZ", "Battle for Zendikar", [dupes[1]!, { ...dupes[1]!, productId: "3" }]), { ambiguous: true });
+  assert.deepEqual(selectCompatibleTcgItem("BFZ", "Battle for Zendikar", []), { ambiguous: false });
+
+  await createScrapeJob(
+    { retailerId: baxterRetailer.id, targetUrl: `${endpointUrl}/set-alias`, scheduledAt: new Date("2026-12-18T12:05:00Z") },
+    pool,
+  );
+  const aliasClaim = await claimNextScrapeJob({ workerId: "test-alias", retailerId: baxterRetailer.id }, pool);
+  assert.ok(aliasClaim);
+  const duressBase = {
+    ...baseMadRatter, offerKey: "shopify:duress-sta-a:1", externalProductId: "9911", externalVariantId: "99111",
+    title: "Duress [Strixhaven: School of Mages Mystical Archive]", cardName: "Duress", setCode: "STA",
+    setName: "Strixhaven: School of Mages Mystical Archive", collectorNumber: "29",
+    productUrl: "https://baxtersrealm.com/products/duress-sta-a", extractedAt: "2026-12-18T12:05:00Z",
+  };
+  const aliasBatch = await persistTcgOfferBatchInTransaction({
+    retailerId: baxterRetailer.id, scrapeJobId: aliasClaim.id, catalogScope: `${endpointUrl}/set-alias`, scanGeneration: 1,
+    checkedAt: "2026-12-18T12:05:00Z",
+    offers: [duressBase, {
+      ...duressBase, offerKey: "shopify:duress-sta-b:1", externalProductId: "9912", externalVariantId: "99121",
+      title: "Duress [Strixhaven: Mystical Archive]", setName: "Strixhaven: Mystical Archive",
+      productUrl: "https://baxtersrealm.com/products/duress-sta-b",
+    }],
+  }, pool);
+  assert.equal(aliasBatch.pending, 0, JSON.stringify(aliasBatch.pendingReasons));
+  assert.equal(aliasBatch.saved, 2);
+  const duressItems = await pool.query<{ cnt: number }>(
+    `SELECT count(*)::int AS cnt FROM tcg_items WHERE game = 'MTG' AND normalized_name = 'duress'`,
+  );
+  assert.equal(duressItems.rows[0]?.cnt, 1, "set-name alias under the same code reuses one canonical item");
+  await finalizeScrapeJob(aliasClaim, pool);
+  console.log("PASS same-code set-name aliases match one canonical item; duplicates resolve by canonical key");
+
   // The 014 down migration refuses (atomically) while distinct List/original items would collide.
   assert.throws(() => applySqlFile(psql, baseUrl, schema, "migrations/rollback/014_prevent_tcg_set_collisions.down.sql"));
   const indexDef = await pool.query<{ def: string }>(
@@ -916,6 +964,14 @@ try {
   // An existing journal is never overwritten.
   assert.notEqual(runRecovery("--execute", "--backup", journal).status, 0);
   const matchedState = await listingState();
+  // --include-matched is ledger-only and re-match-only; on an already-correct MATCH row it changes nothing.
+  assert.notEqual(spawnSync(process.execPath, ["--import", "tsx", "src/scripts/recoverPendingOffers.ts", "--include-matched", "--ledger", ledger],
+    { cwd: backendRoot, env: { ...process.env, DATABASE_URL: testUrl.href }, encoding: "utf8" }).status, 0);
+  const idempotent = runRecovery("--include-matched", "--simulate");
+  assert.equal(idempotent.status, 0, idempotent.stderr);
+  assert.match(idempotent.stdout, /variantChanged: 0/);
+  assert.match(idempotent.stdout, /simulatedMatches: 1/);
+  assert.deepEqual(await listingState(), matchedState);
   const previewRollback = runRecovery("--rollback", journal);
   assert.match(previewRollback.stdout, /restored: 1/);
   assert.deepEqual(await listingState(), matchedState);

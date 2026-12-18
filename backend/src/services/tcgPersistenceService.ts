@@ -153,6 +153,36 @@ function normKey(value: string): string {
   return value.trim().toLowerCase().replace(/[\u2010\u2011]/g, "-").replace(/\s+/g, " ");
 }
 
+/**
+ * JS mirror of SQL tcg_canonical_set_identity() (migration 014): the set code is the identity,
+ * except reprint collections (The List, Mystery Booster...) and generic era codes (XY, EX...),
+ * which are scoped by code and name together.
+ */
+export function canonicalSetKey(normSetCode: string | null, normSetName: string | null): string {
+  const useScoped =
+    (normSetName !== null && DISTINCT_REPRINT_COLLECTIONS.has(normSetName)) ||
+    (normSetCode !== null && GENERIC_ERA_SET_CODES.has(normSetCode));
+  return useScoped ? `${normSetCode ?? ""}|${normSetName ?? ""}` : (normSetCode ?? normSetName ?? "");
+}
+
+/**
+ * Picks the canonical single for an offer among same-name, same-number candidates.
+ * Several compatible candidates are only resolved when exactly one carries the offer's own
+ * canonical set key (the row the unique index assigns); otherwise the offer stays ambiguous.
+ */
+export function selectCompatibleTcgItem<T extends { productId: string; setCode: string | null; setName: string | null }>(
+  offerSetCode: string | null,
+  offerSetName: string | null,
+  candidates: T[],
+): { productId?: string; ambiguous: boolean } {
+  const compatible = candidates.filter(c => isCandidateTcgItemCompatible(offerSetCode, offerSetName, c.setCode, c.setName));
+  if (compatible.length <= 1) return { ...(compatible[0] ? { productId: compatible[0].productId } : {}), ambiguous: false };
+  const offerKey = canonicalSetKey(offerSetCode ? normKey(offerSetCode) : null, offerSetName ? normKey(offerSetName) : null);
+  const exact = compatible.filter(c =>
+    canonicalSetKey(c.setCode ? normKey(c.setCode) : null, c.setName ? normKey(c.setName) : null) === offerKey);
+  return exact.length === 1 ? { productId: exact[0]!.productId, ambiguous: false } : { ambiguous: true };
+}
+
 function getCanonicalItemKey(offer: TcgOffer): string {
   const isSingle = offer.category === "SINGLE";
   const itemName = (isSingle ? offer.cardName : offer.title) ?? offer.title;
@@ -162,10 +192,7 @@ function getCanonicalItemKey(offer: TcgOffer): string {
   }
   const normSetCode = offer.setCode ? normKey(offer.setCode) : null;
   const normSetName = offer.setName ? normKey(offer.setName) : null;
-  const useScoped =
-    (normSetName !== null && DISTINCT_REPRINT_COLLECTIONS.has(normSetName)) ||
-    (normSetCode !== null && GENERIC_ERA_SET_CODES.has(normSetCode));
-  const setKey = useScoped ? `${normSetCode ?? ""}|${normSetName ?? ""}` : (normSetCode ?? normSetName ?? "");
+  const setKey = canonicalSetKey(normSetCode, normSetName);
   const normNum = normKey(offer.collectorNumber ?? "").replace(/^#/, "");
   return `SINGLE|${offer.game}|${setKey}|${normNum}|${normName}`;
 }
@@ -183,6 +210,19 @@ export function isCandidateTcgItemCompatible(
     return false;
   }
   if (!leftName || !rightName) return true;
+  // Same specific set code on both sides identifies the set; only the name spelling differs
+  // ("Strixhaven: Mystical Archive" vs "Strixhaven: School of Mages Mystical Archive"). Reprint
+  // collections and generic era codes still require compatible names, matching migration 014.
+  const normOfferCode = offerSetCode ? normKey(offerSetCode) : "";
+  if (
+    normOfferCode &&
+    normOfferCode === normDbCode &&
+    !GENERIC_ERA_SET_CODES.has(normOfferCode) &&
+    !DISTINCT_REPRINT_COLLECTIONS.has(leftName) &&
+    !DISTINCT_REPRINT_COLLECTIONS.has(rightName)
+  ) {
+    return true;
+  }
   const code = normKey(offerSetCode ?? dbSetCode ?? "");
   return areSetNamesCompatible(code, leftName, rightName);
 }
@@ -257,11 +297,7 @@ async function getOrCreateTcgItemAndVariant(
          AND normalized_name = $4`,
       [offer.game, normSetCode ?? normSetName, normNumber, normName, normSetName, normSetCode],
     );
-    const compatible = existing.rows.filter(r =>
-      isCandidateTcgItemCompatible(setCode, setName, r.setCode, r.setName),
-    );
-    if (compatible.length > 1) return { ambiguous: true };
-    return { productId: compatible[0]?.productId, ambiguous: false };
+    return selectCompatibleTcgItem(setCode, setName, existing.rows);
   };
 
   let productId: string | undefined;
@@ -1336,12 +1372,10 @@ async function batchResolveTcgItemsAndVariants(
         if (candidates[0]) itemIds.set(itemKey, candidates[0].productId);
         continue;
       }
-      const compatible = candidates.filter(c =>
-        isCandidateTcgItemCompatible(item.setCode, item.setName, c.setCode, c.setName),
-      );
-      if (compatible.length === 1) {
-        itemIds.set(itemKey, compatible[0]!.productId);
-      } else if (compatible.length > 1) {
+      const selected = selectCompatibleTcgItem(item.setCode, item.setName, candidates);
+      if (selected.productId) {
+        itemIds.set(itemKey, selected.productId);
+      } else if (selected.ambiguous) {
         ambiguousItemKeys.add(itemKey);
       }
     }

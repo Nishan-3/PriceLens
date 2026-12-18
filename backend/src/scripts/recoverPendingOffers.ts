@@ -3,7 +3,7 @@ import fs from "node:fs";
 import pg from "pg";
 import { loadRetailerDirectory } from "../ingestion/retailerDirectory.js";
 import { recoverPendingListingAttributes } from "../normalizers/tcgNormalizer.js";
-import { getUnresolvedReasons, isCandidateTcgItemCompatible } from "../services/tcgPersistenceService.js";
+import { getUnresolvedReasons, selectCompatibleTcgItem } from "../services/tcgPersistenceService.js";
 import type { ProductCategory, TcgOffer } from "../types/tcgListing.js";
 
 function normKey(value: string): string {
@@ -131,6 +131,14 @@ async function rollbackJournal(journalPath: string, previewOnly: boolean): Promi
   console.log({ dryRun: previewOnly, journaled: entries.length, restored, conflicts, missing });
 }
 const recoverableOnly = args.includes("--only-recoverable");
+// --include-matched re-resolves ledger-listed MATCH rows (e.g. reprints attached to the wrong
+// canonical item). It is limited to an explicit ledger and to the re-match path: matched rows are
+// never deactivated or partially rewritten.
+const includeMatched = args.includes("--include-matched");
+if (includeMatched && (!args.includes("--ledger") || !recoverableOnly)) {
+  throw new Error("--include-matched requires --ledger and --only-recoverable");
+}
+const candidateStatuses = includeMatched ? ["PENDING", "MATCH"] : ["PENDING"];
 const scopeIndex = args.indexOf("--retailer-file");
 const scopePath = scopeIndex === -1 ? null : args[scopeIndex + 1];
 if (scopeIndex !== -1 && (!scopePath || scopePath.startsWith("--"))) {
@@ -217,11 +225,11 @@ try {
     JOIN retailers r ON r.id = l.retailer_id
     WHERE l.listing_domain = 'TCG'
       AND l.is_active = TRUE AND r.is_active = TRUE
-      AND l.match_status = 'PENDING'
+      AND l.match_status::text = ANY($3::text[])
       AND ($1::text[] IS NULL OR r.slug = ANY($1::text[]))
       AND ($2::bigint[] IS NULL OR l.id = ANY($2::bigint[]))
     ORDER BY l.id
-  `, [retailerSlugs, scopedListingIds]);
+  `, [retailerSlugs, scopedListingIds, candidateStatuses]);
 
   const previouslyPending = pendingRows.length;
   let recovered = 0;
@@ -333,9 +341,9 @@ try {
         if (applyWrites) {
           const current = await client.query(
             `SELECT 1 FROM listings
-             WHERE id = $1::bigint AND xmin::text = $2 AND is_active AND match_status = 'PENDING'
+             WHERE id = $1::bigint AND xmin::text = $2 AND is_active AND match_status::text = ANY($3::text[])
              FOR UPDATE`,
-            [row.id, row.rowVersion],
+            [row.id, row.rowVersion, candidateStatuses],
           );
           if (current.rowCount === 0) {
             recovered--;
@@ -370,14 +378,9 @@ try {
                  AND normalized_name = $4`,
               [next.game, normSetCode ?? normSetName, normNum, normName, normSetName, normSetCode],
             );
-            const compatible = findItem.rows.filter(r =>
-              isCandidateTcgItemCompatible(next.setCode, next.setName, r.setCode, r.setName),
-            );
-            if (compatible.length > 1) {
-              isAmbiguous = true;
-            } else {
-              productId = compatible[0]?.productId;
-            }
+            const selected = selectCompatibleTcgItem(next.setCode, next.setName, findItem.rows);
+            isAmbiguous = selected.ambiguous;
+            productId = selected.productId;
           } else {
             const findItem = await client.query<{ productId: string }>(
               `SELECT product_id::text AS "productId"
@@ -442,11 +445,9 @@ try {
                      AND normalized_name = $4`,
                   [next.game, normSetCode ?? normSetName, normNum, normName, normSetName, normSetCode],
                 );
-                const compatible = refetch.rows.filter(r =>
-                  isCandidateTcgItemCompatible(next.setCode, next.setName, r.setCode, r.setName),
-                );
-                if (compatible.length === 1) {
-                  productId = compatible[0]!.productId;
+                const selected = selectCompatibleTcgItem(next.setCode, next.setName, refetch.rows);
+                if (selected.productId) {
+                  productId = selected.productId;
                 } else {
                   isAmbiguous = true;
                 }
@@ -604,6 +605,8 @@ try {
     dryRun,
     simulate,
     journaledChanges: dryRun ? 0 : journal.length,
+    includeMatched,
+    variantChanged: journal.filter(entry => entry.before.variantId !== entry.after.variantId).length,
     recoverableOnly,
     scopedRetailers: retailerSlugs?.length ?? null,
     previouslyPending,
