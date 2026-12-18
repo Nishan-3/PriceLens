@@ -101,6 +101,7 @@ export interface CardOffersComparisonResult {
   summary: {
     totalActiveCandidates: number;
     comparableGroupCount: number;
+    totalGroupCount: number;
     availableOfferCount: number;
     deliveredComparableCount: number;
     excludedOfferCount: number;
@@ -227,6 +228,8 @@ function toOfferView(
     itemPriceCents: row.priceCents,
     listingShippingCents: row.shippingCents,
     currency: row.currency,
+    productCategory: row.productCategory,
+    isGraded: row.isGraded,
     policy: row.shippingPolicy,
   });
 
@@ -497,7 +500,8 @@ export function buildCardOffersComparison(
     freshnessPolicyHours: FRESHNESS_POLICY_HOURS,
     summary: {
       totalActiveCandidates: candidates.length,
-      comparableGroupCount: groups.length,
+      comparableGroupCount: groups.filter(g => g.summary.retailerCount >= 2).length,
+      totalGroupCount: groups.length,
       availableOfferCount: totalAvailableOffers,
       deliveredComparableCount: totalDeliveredComparable,
       excludedOfferCount: totalExcludedOffers,

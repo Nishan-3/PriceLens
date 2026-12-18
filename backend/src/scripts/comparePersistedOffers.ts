@@ -3,6 +3,7 @@ import pg from "pg";
 
 const limitArg = process.argv.indexOf("--limit");
 const limit = limitArg !== -1 ? Math.min(100, Math.max(1, Number(process.argv[limitArg + 1] ?? 50))) : 50;
+const requireSpread = process.argv.includes("--spread-only");
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 
@@ -37,11 +38,18 @@ try {
   }>(
     `WITH copies AS (
        SELECT l.*, jsonb_build_array(
-         lower(l.edition), lower(l.artwork_variant), lower(l.series), lower(l.rarity),
-         l.sport, l.league, l.player_name, l.team, l.release_year, l.parallel_name,
-         l.serial_numbered, l.is_rookie, l.is_autograph, l.is_memorabilia, l.barcode
+         lower(COALESCE(l.edition, ti_ref.edition)), lower(l.artwork_variant),
+         lower(COALESCE(l.series, ti_ref.series)), lower(COALESCE(l.rarity, ti_ref.rarity)),
+         COALESCE(l.sport, ti_ref.sport), COALESCE(l.league, ti_ref.league),
+         COALESCE(l.player_name, ti_ref.player_name), COALESCE(l.team, ti_ref.team),
+         COALESCE(l.release_year, ti_ref.release_year), COALESCE(l.parallel_name, ti_ref.parallel_name),
+         COALESCE(l.serial_numbered, ti_ref.serial_numbered),
+         (l.is_rookie OR ti_ref.is_rookie), (l.is_autograph OR ti_ref.is_autograph),
+         (l.is_memorabilia OR ti_ref.is_memorabilia)
        ) AS copy_key
        FROM listings l
+       JOIN tcg_item_variants tv_ref ON tv_ref.variant_id = l.variant_id
+       JOIN tcg_items ti_ref ON ti_ref.product_id = tv_ref.product_id
      ), eligible AS (
        SELECT
          COALESCE(l.collectible_domain, ti.collectible_domain) AS domain,
@@ -119,7 +127,7 @@ try {
        FROM dedup
        GROUP BY full_copy_key, domain, game, product_category, product_id, card_name, set_label, collector_number,
                 variant_id, language, finish, is_graded, card_condition, grading_company, grade, currency
-       HAVING count(DISTINCT retailer_id) >= 2 AND max(price_cents) > min(price_cents)
+       HAVING count(DISTINCT retailer_id) >= 2${requireSpread ? " AND max(price_cents) > min(price_cents)" : ""}
      )
      SELECT
        domain, game, product_category, product_id, card_name, set_label, collector_number,

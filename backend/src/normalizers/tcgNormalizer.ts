@@ -244,8 +244,11 @@ export function classifyCategory(
     /\bsingles?\b/i.test(product.product_type ?? "") ||
     tags.some(t => /^singles?$/i.test(t) || /single$/i.test(t)) ||
     /\b\d{1,4}\/\d{1,4}\b/.test(titleWithoutDates) ||
-    /\[(?:[A-Z]{2,6}-\d{1,4}|[A-Z]{2,5}\d{1,3}\s*-\s*[A-Z]{2,5}\d{1,3}-\d{1,4})\]/i.test(titleWithoutDates) ||
-    /\b(near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|rookie\s*card|\brc\b)\b/i.test(
+    /\s\/\/\s/.test(titleWithoutDates) ||
+    /\[(?:[A-Z0-9]{2,6}-[A-Z]{0,3}\d{3,4}|[A-Z]{2,5}\d{3,4}|[A-Z]{2,5}\d{1,3}\s*-\s*[A-Z]{2,5}\d{1,3}-\d{1,4})\]/i.test(titleWithoutDates) ||
+    /\((?:[A-Z]{2,5}\d{2,4}|[A-Z0-9]{2,5}-[A-Z0-9]{2,5})\)/i.test(titleWithoutDates) ||
+    /\[(?:starter|blitz|armory|theme)\s*deck\b|\((?:[^)]*\b(?:starter|blitz|armory|theme)\s*deck\b|intro\s*pack|theme\s*deck\s+exclusive|(?:staff\s+)?prerelease(?:\s+(?:staff|promo))?)\)|\[(?:\d{4}\s+)?(?:gift|collection)\s+box\]/i.test(titleWithoutDates) ||
+    /\b(near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|rookie\s*card|\brc\b|common|uncommon|super\s+rare|ultra\s+rare|secret\s+rare|rainbow\s+foil|cold\s+foil|full\s+art|alternate\s+art|alt\s+art)\b/i.test(
       `${variantText} ${product.title}`,
     );
 
@@ -601,7 +604,11 @@ function parseSetAndNumber(
   let collectorNumber = tableNum;
   const bracketMatches = [...product.title.matchAll(/\[([^\]]+)\]/g)].map(m => m[1]?.trim() ?? "").filter(Boolean);
   for (const bracket of bracketMatches) {
-    if (isBracketCollectorCode(bracket)) {
+    const dualMatch = bracket.match(/^([A-Z]{2,5}\d{1,3})\s*-\s*([A-Z]{2,5}\d{1,3}-\d{1,4})$/i);
+    if (dualMatch?.[1] && dualMatch[2]) {
+      if (!setCode) setCode = dualMatch[1].toUpperCase();
+      collectorNumber ??= dualMatch[2].toUpperCase();
+    } else if (isBracketCollectorCode(bracket)) {
       collectorNumber ??= bracket.toUpperCase();
       const prefix = bracket.match(/^([A-Z]{2,6})(?:-|(?=\d))/)?.[1];
       if (!setCode && prefix) setCode = prefix.toUpperCase();
@@ -613,11 +620,20 @@ function parseSetAndNumber(
   if (!setName) {
     const parens = [...product.title.matchAll(/\(([^)]+)\)/g)].map(m => m[1]?.trim() ?? "").filter(Boolean);
     for (const p of parens) {
-      if (!/^\d{1,4}(?:\/\d{1,4})?$/.test(p) && !/^[A-Z0-9]{2,6}$/.test(p) && !/^(Red|Yellow|Blue|Enchanted|Alternate Art|Showcase|Foil|Galaxy Foil)$/i.test(p)) {
+      if (
+        !/^\d{1,4}(?:\/\d{1,4})?$/.test(p) &&
+        !/^[A-Z0-9]{2,6}$/.test(p) &&
+        !/^(Red|Yellow|Blue|Enchanted|Alternate Art|Alt Art|Showcase|Borderless|Extended Art|Full Art|Foil|Galaxy Foil|Prerelease|Staff Prerelease|Prerelease Staff|Intro Pack|Theme Deck Exclusive|SP|TR|Manga|Parallel|AA)$/i.test(p)
+      ) {
         setName = p;
         break;
       }
     }
+  }
+
+  if (!setName) {
+    const dashPromo = product.title.match(/\s-\s(WoTC Promo|Black Star Promo)\b/i);
+    if (dashPromo?.[1]) setName = dashPromo[1];
   }
 
   if (!setCode) {
@@ -676,6 +692,15 @@ function parseSetAndNumber(
   }
   if (!setCode && skuMeta.setCode) {
     setCode = skuMeta.setCode;
+  }
+
+  // Disambiguate shared reprint/era codes so DB canonical identity keys never collapse distinct sets.
+  if (setName && /^the\s+list$/i.test(setName)) {
+    setCode = "PLST";
+  } else if (setName && /^xy\s+trainer\s+kit\b.*\blatias\b/i.test(setName)) {
+    setCode = "XY-TK-LATIAS";
+  } else if (setName && /^xy\s+trainer\s+kit\b.*\blatios\b/i.test(setName)) {
+    setCode = "XY-TK-LATIOS";
   }
 
   const cleanedName = product.title

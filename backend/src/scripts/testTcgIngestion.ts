@@ -464,7 +464,7 @@ const [listCard] = normalizeShopifyProduct(
   },
   { retailerSlug: "tabletop", retailerName: "Tabletop", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
 );
-assert.equal(listCard?.setCode, "MH2");
+assert.equal(listCard?.setCode, "PLST");
 assert.equal(listCard?.collectorNumber, "214/303");
 
 const [psaSlab] = normalizeShopifyProduct(
@@ -564,6 +564,78 @@ const [funkoNonTcg] = normalizeShopifyProduct(
 assert.equal(mkCaseSingle?.category, "SINGLE");
 assert.equal(ygoStarterSingle?.category, "SINGLE");
 assert.equal(funkoNonTcg?.category, "UNKNOWN");
+
+// Audit §3 regressions: Yu-Gi-Oh! starter code, bracketed deck/box tags, split card //, prerelease paren, XY kits.
+const [heavyStorm] = normalizeShopifyProduct(
+  {
+    id: 9112,
+    title: "Heavy Storm [YSD-EN027] Common",
+    handle: "heavy-storm-ysd-en027",
+    variants: [{ id: 91121, title: "Near Mint", price: "0.75", available: true }],
+  },
+  { retailerSlug: "eclipse", retailerName: "Eclipse", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [chakaDeckSingle] = normalizeShopifyProduct(
+  {
+    id: 9113,
+    title: "Chaka & Pell [Starter Deck: The Desert Princess and the Pirates]",
+    handle: "chaka-starter",
+    variants: [{ id: 91131, title: "Near Mint", price: "0.25", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [giftBoxSingle] = normalizeShopifyProduct(
+  {
+    id: 9114,
+    title: "General Veers - Prepared (2) (2) [2026 Gift Box]",
+    handle: "general-veers-gift-box",
+    variants: [{ id: 91141, title: "Near Mint", price: "0.50", available: true }],
+  },
+  { retailerSlug: "magic", retailerName: "Magic", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [splitCardSingle] = normalizeShopifyProduct(
+  {
+    id: 9115,
+    title: "Preserve Tradition // Inner Chi [ZEN025] (Part the Mistveil Zen Blitz Deck)",
+    handle: "preserve-tradition-zen025",
+    variants: [{ id: 91151, title: "Near Mint", price: "0.50", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [mistyPrerelease] = normalizeShopifyProduct(
+  {
+    id: 9116,
+    title: "Misty's Seadra (Prerelease) - WoTC Promo - 009/132",
+    handle: "mistys-seadra",
+    variants: [{ id: 91161, title: "Near Mint", price: "12.00", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [xyLatias] = normalizeShopifyProduct(
+  {
+    id: 9117,
+    title: "Potion (17/30) [XY Trainer Kit: Latias]",
+    handle: "potion-latias",
+    variants: [{ id: 91171, title: "Near Mint", price: "0.25", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [xyLatios] = normalizeShopifyProduct(
+  {
+    id: 9118,
+    title: "Potion (17/30) [XY Trainer Kit: Latios]",
+    handle: "potion-latios",
+    variants: [{ id: 91181, title: "Near Mint", price: "0.25", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(heavyStorm?.category, "SINGLE");
+assert.equal(chakaDeckSingle?.category, "SINGLE");
+assert.equal(giftBoxSingle?.category, "SINGLE");
+assert.equal(splitCardSingle?.category, "SINGLE");
+assert.equal(mistyPrerelease?.category, "SINGLE");
+assert.equal(mistyPrerelease?.setName, "WoTC Promo");
+assert.notEqual(xyLatias?.setCode, xyLatios?.setCode);
 console.log("PASS normalizer precision: events, sealed decks, BinderPOS SKU priority, and PSA slabs");
 
 // 7. Link: rel=\"next\" continuation tokens, repeated-page detection, conditional 304, 429 Retry-After, and shared selective enrichment.

@@ -1455,7 +1455,7 @@ export async function findCardOfferCandidates(
        COALESCE(l.series, ti.series) AS series,
        COALESCE(l.edition, ti.edition) AS edition,
        COALESCE(l.rarity, ti.rarity) AS rarity,
-       COALESCE(l.artwork_variant, ti.artwork_variant) AS artwork_variant,
+       l.artwork_variant AS artwork_variant,
        l.cert_number,
        l.barcode,
        l.available_quantity,
