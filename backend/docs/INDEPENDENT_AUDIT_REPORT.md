@@ -310,3 +310,63 @@ The "after" counts were captured before the 75-row guard repair, which restores 
 **API under load** (live database, daemon running): sequential p95 latency was 5.5 ms for detail, 7.6 ms for offers, 7.2 ms for history, 22.6 ms for name search, 220 ms for the filtered price-sorted search and 260 ms for deep page 100. A mixed workload at concurrency 8 (400 requests) returned 400/400 200s at 90.6 requests per second, p50 17.5 ms and p95 425 ms.
 
 **Remaining risks:** a passing 72-hour soak; The List alias-code splits (6); retailers that were never refreshed or that time out (webway, centerfield); artwork label synonyms; laptop-hosted supervision (lid close or power loss suspends the soak); and deployment egress and proxy validation.
+
+## 15. Reliability and release preparation (2026-12-18, commits db566b0, 6b85d52, 3ee8b98)
+
+**Freshness root cause (measured, not inferred).** The 2.8× headroom estimate assumed 250 products per request and useful pages. Measured from the start of supervision (21:33Z) to 22:04Z, the daemon refreshed 48,514 unique US/USD listings, about 94k per hour. Keeping 2.64M listings inside 24 hours needs about 110k per hour, so freshness was bound to fall. Three defects combined:
+1. *Per-run page sizes persisted as retailer limits.* The rollout's `--page-size 20` and sitemap URL budgets (5) were written to `retailers.preferred_page_size`: 36 US retailers at 20 and 5 at 5. The scheduler honoured them, giving 12.5× fewer products per request. Only the adapter's step-down after a server rejection (100) is now persisted or honoured.
+2. *Sub-feed order.* Never-synced collection feeds ran smallest-first and included merchandise (toys, plush, puzzles, scents, Springbok, LEGO). With a 15-request budget, gamers-grove refreshed 14 listings from 15 jobs, and dragon-egg's 38,814-product root feed sat on page 11 at size 20. Feeds now run largest-first, and merchandise feeds are skipped when an eligible collection exists.
+3. *Fixed cadence against a backlog.* Each cycle selected 5 of 70 due retailers, then slept 300 s. The daemon now waits 60 s while due retailers remain unselected (`dueRetailers`/`selectedRetailers` are logged). Per-host load is unchanged: at most 15 requests per visit, and 5 minutes before a partially refreshed retailer is due again.
+
+After the single justified restart (22:04:40Z): 241,408 unique listings were refreshed in 19.5 minutes (about 740k per hour, 7.9× higher), with 0 failed requests and 0 rate limits. Freshness rose from 85.19% to 88.09%. gamers-grove went from 14 to 13,625 listings per 15 jobs and dragon-egg from 1,021 to 18,293. Larger pages are also discovering legitimate active listings that were never seen before, so the US/USD denominator grew from 2.64M to 2.78M. Nothing was removed or re-timestamped. `http304` stayed 0 in every cycle: these Shopify endpoints do not answer conditional requests, so ETags give no saving. **95% is not yet reached.**
+
+**Webway and Centerfield.** Both timed out once at 21:25Z (10 s limit), before the daemon started. Timed probes now show DNS at 5 ms, TLS at 72–80 ms, first byte in 0.6–1.4 s and full 250-product pages (0.6–1.5 MB) in under 1.6 s. Their due retry jobs were starved by the 5-retailer cut-off, and both succeeded on the first reclaim after the pacing fix (webway 98.5%, centerfield 85.4% fresh). The existing bounded retry (attempt cap and backoff) was sufficient, so no new recovery mechanism was added. No block was bypassed and no proxy was used.
+
+**LIST/PLIST consolidation (rehearsed only; production needs approval).** The scope is larger than the 6 pairs: 311 items carry code `LIST`/`PLIST` with set name "The List", holding 3,977 active MATCH and 70 PENDING listings. The normalizer has mapped these to `PLST` only since d2caf21 (21:12Z today), and unchanged pages are not re-normalized, so existing rows keep the old code. The current normalizer returns `PLST` for a freshly fetched alias product, so the code path that created the aliases is closed. "The List Reprints" (405 PENDING) is a different label and is deliberately not mapped. Rehearsal on `pricelens_plist_rehearsal`, a full copy restored from `backups/pricelens_pre_plist_rehearsal_20261218T221143Z.dump`:
+- simulate: 3,977 re-matched, 0 ambiguous, 70 kept PENDING (unknown condition);
+- execute: 3,977 journaled, 0 concurrent changes, and 0 alias items left with active listings (all 6 pairs merged onto PLST);
+- 296 new PLST items, with alias items retained rather than deleted;
+- price-history fingerprint identical, and 0 dangling variants;
+- rollback: 3,977/3,977 restored to their exact prior variant and status.
+
+Alias items left without offers are invisible to search, whose default market `US` requires an active offer. Production command, after approval: `recoverPendingOffers --execute --backup <journal> --ledger backups/plist-alias-ledger-20261218.jsonl --ledger-action PLIST_ALIAS --only-recoverable --include-matched`. The ledger IDs come from the copy, so regenerate them from live data first.
+
+**Security controls.**
+- *Application controls, verified by tests:*
+  - DNS-pinned HTTPS with private and reserved IP rejection, redirect revalidation and cycle detection, non-standard port rejection and response size limits (`test:tcg`);
+  - 15 s API statement timeout and a 100 kb JSON limit with 413 responses;
+  - exact-origin CORS, `nosniff` and no `x-powered-by`;
+  - zod input validation with bounded `limit` and offset (out-of-range requests return 400, verified live);
+  - `/health` (no database) and `/ready` (503 without the database);
+  - SIGTERM drain.
+- *Confirmed gap, now fixed:* there was no API rate limiting. A per-client fixed-window limiter now covers `/api/*`, and its tests pass.
+- *Secrets:* no credentials are tracked. `.env`, backups, logs, `.metrics/` and `CODEX_REPORT.md` are ignored, and `backend/data/` (runtime rollout state) is now ignored too.
+- *Infrastructure controls (not provided by the application):*
+  - TLS termination;
+  - edge rate limiting and `trust proxy` configuration;
+  - outbound egress policy;
+  - database credentials and network isolation;
+  - host sleep and power.
+
+**Supervision.** launchd runs one refresh daemon and two samplers, all with PPID 1, so they are independent of the terminal and of this session. A second bootstrap of the same label is refused. Idle-sleep prevention comes from the samplers' `caffeinate -i`; closing the lid or losing power suspends everything until wake.
+
+**Soak.** The initial run (`.metrics/soak/freshness-20261218T213236Z.jsonl`) is preserved and still sampling, and it cannot pass because it started at 86.43%. A clean run (`com.pricelens.freshness-soak-clean`, output `.metrics/soak/clean-20261218T221758Z.jsonl`) is armed. It starts its 72-hour window only after three consecutive samples at 95% or above, under the unchanged pass rules. It had not armed when this was written.
+
+**Regression.** All exit 0: typecheck, build, test, test:db, six repository suites, test:persistence, demo:db, test:api:products, test:api:cards, test:scheduler, test:tcg:comparison, test:tcg:db, test:tcg, test:shipping, test:soak and test:metrics. CI already applied 001–014 in order and now also runs test:tcg, test:shipping, test:soak and test:metrics.
+
+**API under the new ingestion load (regression, recorded honestly).** At concurrency 8 with 400 requests, all returned 200 in both runs:
+
+| Run | Requests per second | p95 latency |
+|---|---|---|
+| Previous | 90.6 | 425 ms |
+| Today, run 1 | 35.8 | 1,330 ms |
+| Today, run 2 | 47.9 | 834 ms |
+
+One further attempt aborted when a benchmark `EXPLAIN ANALYZE` hit the 15 s statement timeout. Sequential latencies are unchanged except the filtered `inStockOnly + USD + price_asc` search, which went from 200 to 310 ms warm. Twenty sequential calls of that search took about 330 ms warm and 1.4 s cold. Its plan touches about 970k buffers with `shared_buffers` at 160 MB on a 5.3 GB database, and the higher write rate evicts its working set. The options are raising `shared_buffers`, which is infrastructure and needs a Postgres restart, or serving that sort from `tcg_item_market_rollups`. Both are deferred.
+
+**Remaining:**
+- sustained ≥95% and a passing clean soak;
+- approval to run the PLIST consolidation in production;
+- latency of the price-sorted search under ingestion load;
+- artwork-label synonyms;
+- laptop-hosted supervision.

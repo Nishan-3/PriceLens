@@ -17,6 +17,10 @@ Standard JSON envelopes:
 - `GET /api/products` — Legacy electronics catalog search (`search`, `brand`, `page`, `limit`).
 - `GET /api/products/:id` — Legacy electronics product lookup.
 
+### Rate limiting
+
+Every `/api/*` route is limited per client address to `API_RATE_LIMIT_PER_MINUTE` requests per fixed 60-second window (default 600; `0` disables it). `/health` and `/ready` are never limited. Limited responses carry `RateLimit-Limit` and `RateLimit-Remaining`. Requests over the limit receive `429 { "success": false, "message": "Too many requests" }` with `Retry-After` in seconds; the frontend should back off for that long rather than retry immediately. Counts are kept in memory per API process, and the client key is the socket address. Behind a reverse proxy, configure Express `trust proxy` for that proxy and keep edge rate limiting in place: this limiter protects the database pool, and it is not a substitute for infrastructure controls.
+
 ---
 
 ## Universal Card Search API
@@ -271,3 +275,7 @@ Pass `--daemon-log logs/refresh-daemon.out,logs/refresh-daemon.err` to add daemo
 It appends one snapshot per interval to `.metrics/soak/` (private, git-ignored) with US/USD 24-hour freshness, overdue retailers, expired leases and heartbeat age (time since the last finished scrape job). The run passes when the samples span at least 72 hours, every sample has at least 95% fresh coverage, no two consecutive samples show expired leases and the heartbeat age never exceeds `--heartbeat-limit-seconds` (default 3600).
 
 A run passes only when every sample in it meets the thresholds. A soak that starts below 95% while freshness is still recovering therefore fails by design. In that case, start a fresh 72-hour run once freshness holds at 95% or above. Never summarize a hand-picked sub-window.
+
+**Arming gate.** `--arm-at-pct 95 --arm-consecutive 3 --arm-max-hours 48` starts the official run automatically. The sampler first writes samples to `<out>.prearm.jsonl` until three consecutive samples are at or above 95%. The sample that completes the streak becomes the first sample of `<out>`, and the 72-hour window starts at its timestamp. The gate only decides when the run starts: every sample in `<out>` is still judged by the unchanged pass rules. If the sampler restarts while `<out>` already holds samples, it resumes that run with the original deadline and does not re-arm. If arming has not happened within `--arm-max-hours`, the sampler exits. The template `ops/launchd/com.pricelens.freshness-soak-clean.plist` runs this mode under launchd and logs to `logs/freshness-soak-clean.{out,err}`.
+
+**Refresh pacing.** The daemon waits `--interval-seconds` (300) between cycles only when no due retailer was left unselected. While the queue holds more due retailers than `--max-retailers`, it waits `--backlog-interval-seconds` (default 60) instead. Each `refresh_cycle` line records `dueRetailers` and `selectedRetailers`. The load on any single retailer is unchanged: each visit is capped at `--max-requests` pages, and a partially refreshed retailer is not due again for 5 minutes.

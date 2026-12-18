@@ -146,3 +146,17 @@ Customers can now reliably:
 | Open | 6 The List alias-code splits (`LIST`/`PLIST` vs `PLST`); artwork label synonyms (comparison-safe); 72-hour soak running, started at 86.43% freshness |
 
 Details and evidence are in [INDEPENDENT_AUDIT_REPORT.md §14](INDEPENDENT_AUDIT_REPORT.md).
+
+## H. Release-preparation integrity check (2026-12-18)
+
+| Check | Result |
+|---|---|
+| Scheduling fix (db566b0) | No timestamps, listings or denominators were altered. The US/USD denominator grew from 2.64M to 2.78M through newly discovered active listings |
+| Freshness | 85.19% → 88.09% in 20 minutes after the fix. Target of 95% not yet reached |
+| LIST/PLIST alias items | 311 items with 3,977 MATCH and 70 PENDING listings. Rehearsed on a full disposable copy: 3,977 re-matched, 0 ambiguous, history fingerprint identical, rollback 3,977/3,977 exact. **Not applied in production, awaiting approval** |
+| "The List Reprints" (405 PENDING) | Different label, deliberately not mapped |
+| Condition-unknown singles | Still PENDING. None were forced to match |
+| Active zero-price listings / expired leases | 0 / 0 |
+| Price history | 3,119,749 rows. Append-only; no rows mutated by this work |
+
+Details are in [INDEPENDENT_AUDIT_REPORT.md §15](INDEPENDENT_AUDIT_REPORT.md).
