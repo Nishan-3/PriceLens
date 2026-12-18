@@ -168,3 +168,10 @@ jobs:
           npm run test:scheduler
           npm run test:tcg:comparison
           npm run test:tcg:db
+
+      - name: Verify ingestion, shipping, soak and metrics suites
+        run: |
+          npm run test:tcg
+          npm run test:shipping
+          npm run test:soak
+          npm run test:metrics

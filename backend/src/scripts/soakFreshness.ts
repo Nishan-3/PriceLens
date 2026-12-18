@@ -146,6 +146,21 @@ export interface SoakSummary {
 }
 
 /** Pure evaluation of the alert rules documented in docs/API.md. */
+export interface ArmingState {
+  armed: boolean;
+  consecutive: number;
+}
+
+/**
+ * Arming gate for a clean soak: the official run starts only after `required` consecutive samples
+ * meet the coverage target. It only decides *when* the run starts; pass/fail stays summarizeSoak's.
+ */
+export function advanceArming(state: ArmingState, freshPct: number, targetPct: number, required: number): ArmingState {
+  if (state.armed) return state;
+  const consecutive = freshPct >= targetPct ? state.consecutive + 1 : 0;
+  return { armed: consecutive >= Math.max(1, required), consecutive };
+}
+
 export function summarizeSoak(samples: SoakSample[], heartbeatLimitSeconds: number, requiredHours: number): SoakSummary {
   let belowTarget = 0;
   let belowStart: number | null = null;
@@ -327,13 +342,45 @@ async function main(): Promise<void> {
   const tails = logIdx !== -1 && args[logIdx + 1]
     ? args[logIdx + 1]!.split(",").filter(Boolean).map(file => new LogTail(file))
     : [];
-  const deadline = Date.now() + hours * 3_600_000;
-  console.error(JSON.stringify({ event: "soak_started", out, hours, intervalMinutes: intervalMs / 60_000 }));
+  // Optional arming gate: sample without starting the official run until coverage has held at the
+  // target for N consecutive samples. Pre-arm samples go to a separate evidence file.
+  const armAtPct = args.includes("--arm-at-pct") ? numberFlag("--arm-at-pct", FRESH_COVERAGE_TARGET_PCT) : null;
+  const armConsecutive = numberFlag("--arm-consecutive", 3);
+  const armDeadline = Date.now() + numberFlag("--arm-max-hours", 48) * 3_600_000;
+  const preArmOut = out.replace(/\.jsonl$/, "") + ".prearm.jsonl";
+  let arming: ArmingState = { armed: armAtPct === null, consecutive: 0 };
+  let deadline = arming.armed ? Date.now() + hours * 3_600_000 : Number.POSITIVE_INFINITY;
+  // After a crash/restart, continue an official run already in progress instead of re-arming;
+  // the window stays anchored to that run's first sample.
+  const existing = fs.existsSync(out) ? readSamples(out) : [];
+  if (existing.length > 0) {
+    arming = { armed: true, consecutive: 0 };
+    deadline = Date.parse(existing[0]!.sampledAt) + hours * 3_600_000;
+    console.error(JSON.stringify({ event: "soak_resumed", out, firstSampleAt: existing[0]!.sampledAt, samples: existing.length }));
+  }
+  console.error(JSON.stringify({
+    event: arming.armed ? "soak_started" : "soak_arming", out, hours, intervalMinutes: intervalMs / 60_000,
+    ...(armAtPct !== null ? { armAtPct, armConsecutive, preArmOut } : {}),
+  }));
   try {
     while (!controller.signal.aborted && Date.now() <= deadline) {
+      if (!arming.armed && Date.now() > armDeadline) {
+        console.error(JSON.stringify({ event: "soak_arming_expired", at: new Date().toISOString() }));
+        break;
+      }
       try {
         const sample = await sampleOnce(pool, tails);
-        fs.appendFileSync(out, JSON.stringify(sample) + "\n", { mode: 0o600 });
+        if (!arming.armed) {
+          arming = advanceArming(arming, sample.fresh24hPct, armAtPct!, armConsecutive);
+          if (!arming.armed) {
+            fs.appendFileSync(preArmOut, JSON.stringify(sample) + "\n", { mode: 0o600 });
+          } else {
+            // The arming sample is the official run's first sample; the 72 h window starts here.
+            deadline = Date.parse(sample.sampledAt) + hours * 3_600_000;
+            console.error(JSON.stringify({ event: "soak_started", out, at: sample.sampledAt, hours }));
+          }
+        }
+        if (arming.armed) fs.appendFileSync(out, JSON.stringify(sample) + "\n", { mode: 0o600 });
       } catch (error) {
         // A failed sample is itself evidence; record it and keep sampling.
         console.error(JSON.stringify({ event: "soak_sample_error", at: new Date().toISOString(), message: error instanceof Error ? error.message : String(error) }));

@@ -27,3 +27,6 @@ credentials.json
 
 # Supervised daemon and soak runtime logs
 /logs/
+
+# Script-written runtime state (rollout checkpoints, registry snapshots, validation outputs)
+/data/

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { accumulateDaemonLog, emptyDaemonTotals, summarizeDiagnostics, summarizeSoak, type SoakSample } from "./soakFreshness.js";
+import { accumulateDaemonLog, advanceArming, emptyDaemonTotals, summarizeDiagnostics, summarizeSoak, type SoakSample } from "./soakFreshness.js";
 
 const start = Date.parse("2026-12-18T00:00:00Z");
 function sample(minutes: number, fresh: number, expired = 0, heartbeat: number | null = 300): SoakSample {
@@ -64,3 +64,14 @@ assert.equal(diag.workerRestarts, 4, "every start observed after the sampler beg
 assert.equal(diag.daemon.requestsSent, 80);
 assert.equal(summarizeSoak(withDaemon, 3600, 0).passed, true, "diagnostics never change the pass decision");
 console.log("PASS soak summary enforces 72h coverage, 95% freshness, lease recovery and heartbeat rules");
+
+// Arming gate: needs N consecutive samples at/above target; any dip resets; arming is sticky.
+{
+  let st = { armed: false, consecutive: 0 };
+  for (const pct of [94.9, 95, 95.2, 94.99, 95, 95.1]) st = advanceArming(st, pct, 95, 3);
+  assert.deepEqual(st, { armed: false, consecutive: 2 });
+  st = advanceArming(st, 96, 95, 3);
+  assert.deepEqual(st, { armed: true, consecutive: 3 });
+  assert.deepEqual(advanceArming(st, 10, 95, 3), st, "armed stays armed; later dips are judged by summarizeSoak");
+  console.log("PASS soak arming gate requires consecutive coverage and never alters pass rules");
+}
