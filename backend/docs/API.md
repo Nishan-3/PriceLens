@@ -53,7 +53,7 @@ Searches canonical collectible items (`tcg_items`) across `TCG`, `SPORTS`, and `
 - `isPromo`: `true | false`
 - `page`: Positive integer (default `1`, bounded offset `<= 1,000,000`)
 - `limit`: Positive integer `1..100` (default `20`)
-- `sort`: `relevance | name_asc | name_desc | price_asc | price_desc | offers_desc | newest | id_asc | id_desc` (defaults to `relevance` when `q` is supplied, else `name_asc`; all sorts include deterministic `product_id` tie-breakers)
+- `sort`: `relevance | available_first | name_asc | name_desc | price_asc | price_desc | offers_desc | newest | id_asc | id_desc`. The default is `relevance` when `q` is supplied, else `available_first` (items with a fresh in-stock US offer first, then by name). `price_asc`/`price_desc` rank by the lowest fresh (≤24 h), in-stock, positive item price; items without one sort last. All sorts end with deterministic `product_id` tie-breakers.
 
 ---
 
