@@ -84,6 +84,7 @@ try {
         duplicateJobsPrevented: summary.duplicateJobsPrevented,
         processedJobs: summary.processedJobs,
         succeededJobs: summary.succeededJobs,
+        partialJobs: summary.partialJobs,
         rateLimitedJobs: summary.rateLimitedJobs,
         pausedRetailers: summary.pausedRetailers,
         retriedJobs: summary.retriedJobs,
