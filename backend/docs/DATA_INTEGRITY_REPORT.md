@@ -129,3 +129,20 @@ Customers can now reliably:
 2. **Compare legitimate compatible offers:** Competing retailer offers are strictly grouped by canonical item + variant (`language`, `finish`), `condition`/`grading`, `edition`, `artworkVariant`, `isPromo`, `packCount`/`cardsPerPack`, excluding accessories, zero-price, inactive, and stale observations.
 3. **Inspect price history:** `2,923,047` immutable observations with duplicate-snapshot write suppression and `/api/cards/:id/price-history` p95 at `9.06 ms`.
 4. **Distinguish exact vs policy-estimated delivered prices:** Unknown shipping and local-pickup-only retailers (`deliveredPriceCents = null`) are never conflated with `$0` free shipping, while `19,015` comparable products carry verified `CONDITIONAL_FREE` / `ESTIMATED` policy estimates (`estimatedShippingCents`, `estimatedDeliveredPriceCents`, `shippingPolicySourceUrl`, `shippingPolicyVerifiedAt`).
+
+## G. 2026-12-18 Stabilization Addendum
+
+| Check | Result |
+|---|---|
+| Backup | `pricelens_pre_014_20261218T211706Z.dump`, SHA-256 verified, restored into a disposable database with identical fingerprints (listings, match state, history, constraints, indexes, triggers, functions) |
+| Migration 014 | Applied live after a full-size rehearsal (0.34 s); CI chain 001–014 and the down/up round trip pass |
+| The List reprints on original items | 255 → 0 (journaled; rehearsed rollback reproduces the pre-state exactly) |
+| Guard-demoted matched listings | 75 found → 75 restored to their original products; regression fixed in `f1596f3` |
+| Corrected singles without condition | 5,525 kept PENDING (no source condition) |
+| Active zero-price listings | 0 |
+| Rollup discrepancies (full recompute) | 0 |
+| Pre-existing price history (2,923,096 rows) | Row-hash identical; 0 deleted or mutated; +2,108 new observations |
+| SQL/engine parity (100-product sample) | 0 mismatches |
+| Open | 6 The List alias-code splits (`LIST`/`PLIST` vs `PLST`); artwork label synonyms (comparison-safe); 72-hour soak running, started at 86.43% freshness |
+
+Details and evidence are in [INDEPENDENT_AUDIT_REPORT.md §14](INDEPENDENT_AUDIT_REPORT.md).

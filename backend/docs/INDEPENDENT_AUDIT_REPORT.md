@@ -263,3 +263,50 @@ All offline and disposable-schema DB test suites passed (`exit code 0`):
 **Tests run on this pass (all exit 0):** typecheck, build, `test`, `test:tcg`, `test:tcg:db`, `test:tcg:comparison`, `test:scheduler`, `test:soak`, `test:api:cards`, `test:api:products`, `test:shipping`, `test:metrics`, `metrics:validate`.
 
 **Remaining blockers:** approval for the backup, migration 014 and scoped refresh; a live supervised daemon plus the 72-hour soak; and validation of the production egress policy and proxy limits at deployment.
+
+## 14. Operational stabilization (2026-12-18, approved scope)
+
+**Verdict — REMEDIATED; SOAK RUNNING, NOT YET PASSED.** The backup, migration 014, both reversible remediations, bounded refresh canaries, daemon validation and supervised start are complete and evidenced. Production readiness still depends on a passing 72-hour soak.
+
+**Database before → after** (read-only `state.sql`; *after* includes about 20 minutes of live refreshes)
+
+| Metric | Before | After |
+|---|---|---|
+| Migration 013 / 014 | applied / **not applied** | applied / **applied** |
+| Listings (total / active) | 2,849,341 / 2,689,950 | 2,849,751 / 2,690,219 |
+| Active TCG MATCH / PENDING | 1,930,750 / 759,200 | 1,930,697 / 759,522 |
+| Active zero-price (all / matched) | 0 / 0 | 0 / 0 |
+| Rollup discrepancies (full recompute) | 0 | 0 |
+| Expired leases / RUNNING jobs | 0 / 0 | 0 / 0 |
+| The List listings on original items | 255 | **0** |
+| price_history rows | 2,923,096 | 2,925,204 (+2,108 new observations) |
+
+The "after" counts were captured before the 75-row guard repair, which restores matched listings to MATCH. Listing growth of 410 rows comes from listings newly discovered by refreshes: 250 active PENDING, 138 inactive PENDING and 22 MATCH. MATCH −53 = −75 guard demotions + 22 new. PENDING +322 = 250 new + 75 demoted − 3 deactivated. These counts are from a per-listing diff against the restored backup.
+
+**History preservation.** `sum(hashtextextended(row(price_history.*)))` over the 2,923,096 pre-existing rows (`id ≤ 2,923,106`) is identical before and after, at −70472343867286919512, with zero rows removed. Every price_history row that existed before this work is unchanged, and all growth is new observations.
+
+**Backup and recovery.** `backups/pricelens_pre_014_20261218T211706Z.dump` (pg_dump -Fc, 190,927,905 bytes; SHA-256 `6047ea75f14d4155190be2168b55c5a76ef23e4c136f14f80ee476caa328d97a`, verified with `shasum -c`). The backup is mode 600, the directory is 700, and the older dumps were tightened from 644 to 600. 748 GiB was free. The dump restored with `--exit-on-error` into the disposable `pricelens_restore_verify` database in 2 m 0 s. Restored and live fingerprints were identical for listing IDs, per-listing match state, price_history, tcg_items, 345 constraints, 71 indexes, 4 triggers and 37 functions. Recovery: `createdb <new> && pg_restore -d <new> --no-owner --exit-on-error -j 4 <dump>`, verify with `.metrics/ops/verify.sql`, then repoint `DATABASE_URL`. The restore database is retained for comparison.
+
+**Remediation (each step: exact IDs → preview → simulation → fsynced journal → execute → verify)**
+1. *Migration 014.* Rehearsed on the restored copy in 0.34 s, then applied live. The canonical index uses `tcg_canonical_set_identity`. The CI chain of 19 files (001–014 plus schema tests) applies cleanly to a fresh database, and down→up round-trips.
+2. *The List.* 255 IDs across 5 US retailers (`backups/the-list-rematch-ledger-20261218.jsonl`). The rehearsal (execute, verify, rollback) reproduced the live listing-state fingerprint exactly. Live: 255 changed variant, 0 ambiguous, 49 new PLST canonical items, 0 items merging different original printings, and 0 duplicate listings per item, retailer, condition and finish. Only `variant_id` and `set_code` (original code → `PLST`, from the normalizer) changed, and both are journaled in `backups/the-list-rematch-journal-*.jsonl`. A live refresh then re-ingested 10 of them and they stayed on List items. Through the API, every offer title on these items says "The List".
+3. *Guard regression (introduced in d2caf21 and fixed in f1596f3).* Live refreshes demoted 75 correctly matched listings to PENDING. Cause: set-name aliases under the same code, and coded/uncoded duplicate canonical rows. After the fix, a journaled recovery (`backups/guard-demotion-journal-*.jsonl`) returned all 75 to exactly the products they had in the backup (75/75). One listing with no set, finish or condition stays PENDING.
+4. *Unchanged by design.* The 5,525 corrected singles stay PENDING because the retailers publish no condition for them. Active zero-price listings were already at 0. 0 listings have a listing/item category mismatch. Artwork labels differ on 129 rows where both sides are set, 6,334 where only the listing is set and 3,181 where only the item is set. These are synonyms such as "Enchanted" and "Alternate Art" for the same Lorcana printing, or One Piece alternate arts that share a collector number. Comparison groups by listing artwork, so the effect is only lower recall. No reliable evidence supports rewriting them.
+5. *Open identity hygiene.* There are 6 The List alias collisions (`LIST`/`PLIST` items versus `PLST`). Three of them come from the 49 new items. These are split rather than wrong, and merging canonical items needs a separate approved design.
+
+**Refresh and daemon validation (live, bounded)**
+- Canary on the 5 List retailers (15 requests per retailer, `--force`): 57 HTTP requests, 0 failures, 0 rate limits, 22,248 offers, 1,547 history writes and 20,700 unchanged snapshots skipped. 3 retailers stopped at the request budget, as designed.
+- Two simultaneous workers: 3 retailer jobs, at most 1 per retailer. SIGTERM drained both in 2 s with exit 0 and 0 RUNNING jobs.
+- `kill -9` mid-cycle: 2 RUNNING leases expired after about 120 s, and the restart recovered both (`recoveredExpiredJobs: 2`).
+- launchd: a `kill -9` was restarted automatically (`runs` 1→2), and `kickstart -k` drained and restarted the daemon with exit 0.
+- Temporary database failure, statement timeouts, fairness, budgets and checkpoint continuation are covered by `test:scheduler` and `test:tcg:db`, which pass.
+
+**Freshness and throughput.** Live US/USD freshness was 95.47% earlier on 2026-12-18 and 86.43% at the start of supervision, because the last bulk refresh is ageing out of the 24-hour window. In-stock freshness was 83.55% and 32 retailers were below 95%. The largest stale retailers are dragon-egg (228,504 listings, 101 pages), anubis, go-sports and burbank. A full pass is at least 2,229 catalog pages. The defaults are 5 retailers × 5 pages per cycle, about 350 s per cycle, giving about 6,250 pages a day, roughly 2.8× headroom if partially refreshed retailers keep priority. One paused retailer (constellation-collective, 121,474 listings, paused until 12-19 11:29 after an access denial) is fully fresh now and may dip briefly when its pause ends. Sustained ≥95% is not yet demonstrated.
+
+**Soak.** `com.pricelens.refresh-daemon` and `com.pricelens.freshness-soak` run under launchd. Output: `.metrics/soak/freshness-20261218T213236Z.jsonl`. The run started at 86.43%, so under the unchanged rule (every sample ≥95%) **this run will fail**. It records the recovery curve. A passing result requires a new 72-hour run started once freshness holds at 95% or above.
+
+**Regression (all exit 0):** typecheck, build, `test`, `test:tcg`, `test:tcg:db`, `test:scheduler`, `test:tcg:comparison`, `test:shipping`, `test:api:cards`, `test:api:products`, `test:soak`, `test:metrics`, `metrics:validate`, the CI migration chain and 014 down/up. SQL/engine parity: 100 sampled, 18–19 positives, 0 mismatches, both before and after the fix. Production dependencies: `npm audit` found 0 vulnerabilities.
+
+**API under load** (live database, daemon running): sequential p95 latency was 5.5 ms for detail, 7.6 ms for offers, 7.2 ms for history, 22.6 ms for name search, 220 ms for the filtered price-sorted search and 260 ms for deep page 100. A mixed workload at concurrency 8 (400 requests) returned 400/400 200s at 90.6 requests per second, p50 17.5 ms and p95 425 ms.
+
+**Remaining risks:** a passing 72-hour soak; The List alias-code splits (6); retailers that were never refreshed or that time out (webway, centerfield); artwork label synonyms; laptop-hosted supervision (lid close or power loss suspends the soak); and deployment egress and proxy validation.

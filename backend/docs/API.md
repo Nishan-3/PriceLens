@@ -242,6 +242,21 @@ Collect one JSON `refresh_cycle` record per completed cycle. Track the last samp
 
 In `--daemon` mode a failing cycle (for example, a database restart) is logged as one JSON `refresh_cycle_error` line on stderr (`cycle`, `consecutiveFailures`, `backoffMs`, `message`) and retried after a linear backoff of max(interval, 1 s) × failures, capped at 15 minutes. After `--max-consecutive-failures` (default 3) the process exits nonzero so the supervisor restarts it; on start, expired leases from the old process are returned to PENDING. Each statement is bounded by `REFRESH_STATEMENT_TIMEOUT_MS` (default 300000) so a lock wait surfaces as a failed cycle rather than a silent stall. Idle-connection errors are logged as `refresh_pool_error`. Per-cycle HTTP volume stays bounded by `--max-retailers × --max-requests` (75 by default).
 
+### macOS supervision with launchd
+
+Templates live in `ops/launchd/`. Replace `__BACKEND_DIR__`, `__NODE__` and `__SOAK_OUT__`, copy the files to `~/Library/LaunchAgents/`, then run:
+
+```sh
+npm run build                                   # the agents run dist/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pricelens.refresh-daemon.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pricelens.freshness-soak.plist
+launchctl print gui/$(id -u)/com.pricelens.refresh-daemon | grep -E 'state|pid|runs|last exit'
+launchctl kickstart -k gui/$(id -u)/com.pricelens.refresh-daemon   # drain (SIGTERM) and restart, e.g. after a rebuild
+launchctl bootout gui/$(id -u)/com.pricelens.refresh-daemon        # stop; in-flight work drains within ExitTimeOut (120 s)
+```
+
+launchd restarts the daemon after a crash or a nonzero exit, with at most one restart every 60 s. A drained SIGTERM exits 0 and the daemon stays stopped. Logs are written to `logs/refresh-daemon.{out,err}` and `logs/freshness-soak.{out,err}`, which are git-ignored. Each `refresh_cycle` line records `requestsSent`, `failedRequests`, `http304`, `priceHistoryWritten`, `unchangedSnapshotsSkipped`, `jobErrorCodes` (`FORBIDDEN`/`ANTI_BOT_BLOCKED` ≈ 403, `RATE_LIMITED` = 429), `rssMb` and the freshness snapshot. The soak agent runs under `caffeinate -i`, which prevents idle sleep. Closing the lid or a power loss still suspends both processes.
+
 ### 72-hour freshness soak
 
 The soak sampler is read-only and runs as its own process beside the daemon:
@@ -251,4 +266,8 @@ nohup npm run soak:freshness -- --hours 72 --interval-minutes 15 > soak.log 2>&1
 npm run soak:freshness -- --summarize .metrics/soak/freshness-<start>.jsonl
 ```
 
+Pass `--daemon-log logs/refresh-daemon.out,logs/refresh-daemon.err` to add daemon activity since the previous sample. Each sample's `extended` field also records in-stock freshness, fresh matched in-stock listings, SQL-approximated comparable products and groups (at least two distinct retailers), the 25 stalest retailers, price-history growth and host load and memory. These diagnostics never affect the pass decision. Start the sampler after the daemon. Every daemon start it then observes counts as a restart.
+
 It appends one snapshot per interval to `.metrics/soak/` (private, git-ignored) with US/USD 24-hour freshness, overdue retailers, expired leases and heartbeat age (time since the last finished scrape job). The run passes when the samples span at least 72 hours, every sample has at least 95% fresh coverage, no two consecutive samples show expired leases and the heartbeat age never exceeds `--heartbeat-limit-seconds` (default 3600).
+
+A run passes only when every sample in it meets the thresholds. A soak that starts below 95% while freshness is still recovering therefore fails by design. In that case, start a fresh 72-hour run once freshness holds at 95% or above. Never summarize a hand-picked sub-window.
