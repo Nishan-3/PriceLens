@@ -8,12 +8,18 @@ import type {
   CardVariantsQuery,
 } from "../schemas/cardQuerySchema.js";
 import type { CollectibleDomain, ProductCategory } from "../types/tcgListing.js";
+import type { RetailerShippingPolicy } from "../services/shippingPolicyService.js";
 import type { DatabaseExecutor, QueryExecutor } from "./productRepository.js";
 
 const MAX_PG_BIGINT = 9223372036854775807n;
 const POSITIVE_BIGINT_PATTERN = /^[1-9]\d{0,18}$/;
 
 export const FRESHNESS_POLICY_HOURS = 24;
+
+async function hasOptionalRelation(name: string, db: QueryExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ ok: boolean }>(`SELECT to_regclass($1) IS NOT NULL AS ok`, [name]);
+  return Boolean(rows[0]?.ok);
+}
 
 function marketRetailerSqlPredicate(market: CardMarket, retailerAlias = "r"): string {
   return market === "US" ? `${retailerAlias}.country_code = 'US'` : "TRUE";
@@ -37,8 +43,20 @@ function marketHistorySqlPredicate(
   return `${retailerAlias}.country_code = 'US' AND ${historyAlias}.currency = 'USD'`;
 }
 
-function marketProductExistsSql(market: CardMarket, itemAlias = "ti"): string {
+function marketProductExistsSql(
+  market: CardMarket,
+  itemAlias = "ti",
+  useMarketRollups = false,
+): string {
   if (market !== "US") return "TRUE";
+  if (useMarketRollups) {
+    return `EXISTS (
+      SELECT 1
+      FROM tcg_item_market_rollups mr
+      WHERE mr.product_id = ${itemAlias}.product_id
+        AND mr.us_active_offer_count > 0
+    )`;
+  }
   return `EXISTS (
     SELECT 1
     FROM tcg_item_variants tv_mkt
@@ -203,6 +221,7 @@ export interface CardOfferCandidateRow {
   observedAt: string;
   ageSeconds: number;
   isFresh24h: boolean;
+  shippingPolicy?: RetailerShippingPolicy | null;
 }
 
 export interface CardPriceObservationRecord {
@@ -473,6 +492,8 @@ export async function searchCards(
   cards: CardSummaryRecord[];
   pagination: { page: number; limit: number; total: number; totalPages: number };
 }> {
+  const db: QueryExecutor = client;
+  const useMarketRollups = await hasOptionalRelation("tcg_item_market_rollups", db);
   const offset = (query.page - 1) * query.limit;
   const pb = createParamBuilder();
   const conditions: string[] = [];
@@ -490,10 +511,10 @@ export async function searchCards(
       const pToken = pb.add(token);
       const pNumToken = pb.add(token.replace(/^#/, ""));
       conditions.push(`(
-        strpos(lower(ti.normalized_name), ${pToken}) > 0
-        OR (ti.normalized_set_name IS NOT NULL AND strpos(lower(ti.normalized_set_name), ${pToken}) > 0)
-        OR (ti.normalized_set_code IS NOT NULL AND strpos(lower(ti.normalized_set_code), ${pToken}) > 0)
-        OR (ti.normalized_collector_number IS NOT NULL AND strpos(lower(ti.normalized_collector_number), ${pNumToken}) > 0)
+        strpos(ti.normalized_name, ${pToken}) > 0
+        OR (ti.normalized_set_name IS NOT NULL AND strpos(ti.normalized_set_name, ${pToken}) > 0)
+        OR (ti.normalized_set_code IS NOT NULL AND strpos(ti.normalized_set_code, ${pToken}) > 0)
+        OR (ti.normalized_collector_number IS NOT NULL AND strpos(ti.normalized_collector_number, ${pNumToken}) > 0)
         OR (ti.player_name IS NOT NULL AND strpos(lower(ti.player_name), ${pToken}) > 0)
       )`);
     }
@@ -563,18 +584,39 @@ export async function searchCards(
   const hasVariantFilter = query.language !== undefined || query.finish !== undefined;
   const inStockOnly = query.inStockOnly ?? query.inStock;
   const retailerFilter = query.retailerId ?? query.retailer;
-  const hasListingFilter =
+  const hasOtherListingFilter =
     query.condition !== undefined ||
     query.isGraded !== undefined ||
     query.gradingCompany !== undefined ||
     query.grade !== undefined ||
     retailerFilter !== undefined ||
-    inStockOnly !== undefined ||
     query.minPriceCents !== undefined ||
     query.maxPriceCents !== undefined ||
-    query.currency !== undefined;
+    (query.currency !== undefined && !(market === "US" && query.currency === "USD"));
+  const canSatisfyInStockWithRollups =
+    market === "US" &&
+    useMarketRollups &&
+    inStockOnly === true &&
+    !hasOtherListingFilter &&
+    !hasVariantFilter;
+  const hasListingFilter =
+    hasOtherListingFilter ||
+    inStockOnly !== undefined ||
+    (query.currency !== undefined && !canSatisfyInStockWithRollups);
 
-  if (hasListingFilter) {
+  let usedRollupOnlyInStockCondition = false;
+  let usedRollupOnlyMarketCondition = false;
+
+  if (canSatisfyInStockWithRollups) {
+    usedRollupOnlyInStockCondition = conditions.length === 0;
+    conditions.push(`EXISTS (
+      SELECT 1 FROM tcg_item_market_rollups mr_f
+      WHERE mr_f.product_id = ti.product_id
+        AND mr_f.us_active_offer_count > 0
+        AND mr_f.us_latest_in_stock_checked_at IS NOT NULL
+        AND mr_f.us_latest_in_stock_checked_at BETWEEN now() - interval '24 hours' AND now()
+    )`);
+  } else if (hasListingFilter) {
     const sub: string[] = [
       `tv.product_id = ti.product_id`,
       `l.listing_domain = 'TCG'`,
@@ -629,6 +671,19 @@ export async function searchCards(
       JOIN retailers r ON r.id = l.retailer_id
       WHERE ${sub.join(" AND ")}
     )`);
+    if (market === "US" && useMarketRollups) {
+      conditions.push(
+        inStockOnly === true
+          ? `EXISTS (
+               SELECT 1 FROM tcg_item_market_rollups mr_f
+               WHERE mr_f.product_id = ti.product_id
+                 AND mr_f.us_active_offer_count > 0
+                 AND mr_f.us_latest_in_stock_checked_at IS NOT NULL
+                 AND mr_f.us_latest_in_stock_checked_at BETWEEN now() - interval '24 hours' AND now()
+             )`
+          : marketProductExistsSql(market, "ti", useMarketRollups),
+      );
+    }
   } else if (hasVariantFilter) {
     const sub: string[] = [`tv.product_id = ti.product_id`];
     if (query.language !== undefined) {
@@ -652,10 +707,28 @@ export async function searchCards(
     }
     conditions.push(`EXISTS (SELECT 1 FROM tcg_item_variants tv WHERE ${sub.join(" AND ")})`);
   } else if (market === "US") {
-    conditions.push(marketProductExistsSql(market, "ti"));
+    usedRollupOnlyMarketCondition = useMarketRollups && conditions.length === 0;
+    conditions.push(marketProductExistsSql(market, "ti", useMarketRollups));
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const totalsCte = usedRollupOnlyInStockCondition
+    ? `totals AS (
+        SELECT count(*)::text AS total
+        FROM tcg_item_market_rollups mr
+        WHERE mr.us_active_offer_count > 0
+          AND mr.us_latest_in_stock_checked_at IS NOT NULL
+          AND mr.us_latest_in_stock_checked_at BETWEEN now() - interval '24 hours' AND now()
+      )`
+    : usedRollupOnlyMarketCondition
+      ? `totals AS (
+          SELECT count(*)::text AS total
+          FROM tcg_item_market_rollups mr
+          WHERE mr.us_active_offer_count > 0
+        )`
+      : `totals AS (
+          SELECT count(*)::text AS total FROM filtered
+        )`;
   const effectiveSort = query.sort ?? (searchNorm !== null ? "relevance" : "available_first");
   const currencyParam = query.currency !== undefined ? pb.add(query.currency) : null;
   const rollupLateral = buildCurrencyRollupSubquery(currencyParam, market);
@@ -684,20 +757,20 @@ export async function searchCards(
           : `COALESCE(sm.sort_offer_count, 0) DESC, lower(ti.name) ASC, ti.name ASC, ti.raw_product_id ASC`;
 
     sql = `
-      WITH filtered AS NOT MATERIALIZED (
-        SELECT ${itemSelectColumns}
+      WITH filtered_keys AS MATERIALIZED (
+        SELECT ti.product_id AS raw_product_id, ti.name
         FROM tcg_items ti
         ${whereClause}
       ),
       totals AS (
-        SELECT count(*)::text AS total FROM filtered
+        SELECT count(*)::text AS total FROM filtered_keys
       ),
       sort_metrics AS (
         SELECT
           tv.product_id AS raw_product_id,
           min(l.latest_price_cents)::bigint AS sort_price_cents,
           count(l.id)::int AS sort_offer_count
-        FROM filtered f
+        FROM filtered_keys f
         JOIN tcg_item_variants tv ON tv.product_id = f.raw_product_id
         JOIN listings l
           ON l.variant_id = tv.variant_id
@@ -715,14 +788,22 @@ export async function searchCards(
         JOIN retailers r ON r.id = l.retailer_id AND r.is_active = TRUE AND ${marketListingSqlPredicate(market, "r", "l")}
         GROUP BY tv.product_id
       ),
-      paged AS (
+      paged_keys AS (
         SELECT
-          ti.*,
-          row_number() OVER (ORDER BY ${sortExpr}) AS sort_order
-        FROM filtered ti
-        LEFT JOIN sort_metrics sm ON sm.raw_product_id = ti.raw_product_id
-        ORDER BY ${sortExpr}
-        LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+          pk_inner.raw_product_id,
+          row_number() OVER () AS sort_order
+        FROM (
+          SELECT ti.raw_product_id
+          FROM filtered_keys ti
+          LEFT JOIN sort_metrics sm ON sm.raw_product_id = ti.raw_product_id
+          ORDER BY ${sortExpr}
+          LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+        ) pk_inner
+      ),
+      paged AS (
+        SELECT ${itemSelectColumns}, pk.sort_order
+        FROM paged_keys pk
+        JOIN tcg_items ti ON ti.product_id = pk.raw_product_id
       )
       SELECT
         ti.*,
@@ -763,41 +844,82 @@ export async function searchCards(
         ti.raw_product_id ASC`;
     }
 
+    const availableProductsCte =
+      market === "US" && useMarketRollups
+        ? `available_products AS NOT MATERIALIZED (
+             SELECT mr.product_id AS raw_product_id
+             FROM tcg_item_market_rollups mr
+             WHERE mr.us_latest_in_stock_checked_at IS NOT NULL
+               AND mr.us_latest_in_stock_checked_at BETWEEN now() - interval '24 hours' AND now()
+               ${currencyParam ? `AND ${currencyParam} = 'USD'` : ""}
+           )`
+        : `available_products AS (
+             SELECT DISTINCT tv.product_id AS raw_product_id
+             FROM ${searchNorm !== null ? "filtered f JOIN tcg_item_variants tv ON tv.product_id = f.raw_product_id JOIN listings l ON l.variant_id = tv.variant_id" : "listings l JOIN tcg_item_variants tv ON tv.variant_id = l.variant_id"}
+             JOIN retailers r ON r.id = l.retailer_id AND r.is_active = TRUE AND ${marketRetailerSqlPredicate(market, "r")}
+             WHERE l.listing_domain = 'TCG'
+               AND l.is_active = TRUE
+               AND l.match_status = 'MATCH'
+               AND l.latest_in_stock = TRUE
+               AND l.latest_price_cents > 0
+               AND COALESCE(l.available_quantity, 1) > 0
+               AND l.latest_currency IS NOT NULL
+               AND l.latest_currency <> 'UNKNOWN'
+               AND l.last_checked_at IS NOT NULL
+               AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
+               AND ${marketListingSqlPredicate(market, "r", "l")}
+               ${availCurrencyPredicate}
+           )`;
+
+    const useTwoBucketNameSlice =
+      effectiveSort === "available_first" && offset < 1000;
+    const pagedCte = useTwoBucketNameSlice
+      ? (() => {
+          const pWindow = pb.add(query.limit + offset);
+          return `paged AS (
+            SELECT
+              combined.*,
+              row_number() OVER (ORDER BY combined._avail_bucket ASC, lower(combined.name) ASC, combined.name ASC, combined.raw_product_id ASC) AS sort_order
+            FROM (
+              (
+                SELECT ti.*, 0 AS _avail_bucket
+                FROM filtered ti
+                WHERE EXISTS (SELECT 1 FROM available_products ap WHERE ap.raw_product_id = ti.raw_product_id)
+                ORDER BY lower(ti.name) ASC, ti.name ASC, ti.raw_product_id ASC
+                LIMIT ${pWindow}::int
+              )
+              UNION ALL
+              (
+                SELECT ti.*, 1 AS _avail_bucket
+                FROM filtered ti
+                WHERE NOT EXISTS (SELECT 1 FROM available_products ap WHERE ap.raw_product_id = ti.raw_product_id)
+                ORDER BY lower(ti.name) ASC, ti.name ASC, ti.raw_product_id ASC
+                LIMIT ${pWindow}::int
+              )
+            ) combined
+            ORDER BY combined._avail_bucket ASC, lower(combined.name) ASC, combined.name ASC, combined.raw_product_id ASC
+            LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+          )`;
+        })()
+      : `paged AS (
+          SELECT
+            ti.*,
+            row_number() OVER (ORDER BY ${orderExpr}) AS sort_order
+          FROM filtered ti
+          LEFT JOIN available_products ap ON ap.raw_product_id = ti.raw_product_id
+          ORDER BY ${orderExpr}
+          LIMIT ${pLimit}::int OFFSET ${pOffset}::int
+        )`;
+
     sql = `
       WITH filtered AS NOT MATERIALIZED (
         SELECT ${itemSelectColumns}
         FROM tcg_items ti
         ${whereClause}
       ),
-      totals AS (
-        SELECT count(*)::text AS total FROM filtered
-      ),
-      available_products AS (
-        SELECT DISTINCT tv.product_id AS raw_product_id
-        FROM ${searchNorm !== null ? "filtered f JOIN tcg_item_variants tv ON tv.product_id = f.raw_product_id JOIN listings l ON l.variant_id = tv.variant_id" : "listings l JOIN tcg_item_variants tv ON tv.variant_id = l.variant_id"}
-        JOIN retailers r ON r.id = l.retailer_id AND r.is_active = TRUE AND ${marketRetailerSqlPredicate(market, "r")}
-        WHERE l.listing_domain = 'TCG'
-          AND l.is_active = TRUE
-          AND l.match_status = 'MATCH'
-          AND l.latest_in_stock = TRUE
-          AND l.latest_price_cents > 0
-          AND COALESCE(l.available_quantity, 1) > 0
-          AND l.latest_currency IS NOT NULL
-          AND l.latest_currency <> 'UNKNOWN'
-          AND l.last_checked_at IS NOT NULL
-          AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
-          AND ${marketListingSqlPredicate(market, "r", "l")}
-          ${availCurrencyPredicate}
-      ),
-      paged AS (
-        SELECT
-          ti.*,
-          row_number() OVER (ORDER BY ${orderExpr}) AS sort_order
-        FROM filtered ti
-        LEFT JOIN available_products ap ON ap.raw_product_id = ti.raw_product_id
-        ORDER BY ${orderExpr}
-        LIMIT ${pLimit}::int OFFSET ${pOffset}::int
-      )
+      ${totalsCte},
+      ${availableProductsCte},
+      ${pagedCte}
       SELECT
         ti.*,
         agg.image_url,
@@ -831,9 +953,7 @@ export async function searchCards(
         FROM tcg_items ti
         ${whereClause}
       ),
-      totals AS (
-        SELECT count(*)::text AS total FROM filtered
-      ),
+      ${totalsCte},
       paged AS (
         SELECT
           ti.*,
@@ -859,7 +979,6 @@ export async function searchCards(
       ORDER BY ti.sort_order ASC NULLS LAST`;
   }
 
-  const db: QueryExecutor = client;
   const { rows } = await db.query<RawCardRow & { sort_order?: string }>(sql, pb.params);
   const total = Number(rows[0]?.total ?? 0);
   if (!Number.isSafeInteger(total)) {
@@ -884,8 +1003,9 @@ export async function findCardSummaryById(
   market: CardMarket = "US",
 ): Promise<CardSummaryRecord | null> {
   const db: QueryExecutor = client;
+  const useMarketRollups = await hasOptionalRelation("tcg_item_market_rollups", db);
   const rollupLateral = buildCurrencyRollupSubquery(null, market);
-  const marketWhere = market === "US" ? `AND ${marketProductExistsSql(market, "ti")}` : "";
+  const marketWhere = market === "US" ? `AND ${marketProductExistsSql(market, "ti", useMarketRollups)}` : "";
   const { rows } = await db.query<RawCardRow>(
     `SELECT
        ti.product_id::text AS product_id, ti.collectible_domain, ti.game, ti.product_category,
@@ -970,11 +1090,12 @@ async function findCardVariantsInternal(
   const market: CardMarket = query.market ?? "US";
   const db: QueryExecutor = client;
   if (!skipExistsCheck) {
+    const useMarketRollups = await hasOptionalRelation("tcg_item_market_rollups", db);
     const exists = await db.query<{ exists: boolean }>(
       `SELECT EXISTS (
          SELECT 1 FROM tcg_items ti
          WHERE ti.product_id = $1::bigint
-           AND ${marketProductExistsSql(market, "ti")}
+           AND ${marketProductExistsSql(market, "ti", useMarketRollups)}
        ) AS exists`,
       [cardId],
     );
@@ -1268,7 +1389,47 @@ export async function findCardOfferCandidates(
   }
 
   const db: QueryExecutor = client;
-  const { rows } = await db.query<RawOfferCandidateDbRow>(
+  const hasShippingPolicies = await hasOptionalRelation("retailer_shipping_policies", db);
+  const shippingPolicySelect = hasShippingPolicies
+    ? `, rsp.country_code AS sp_country_code,
+       rsp.currency AS sp_currency,
+       rsp.policy_status AS sp_policy_status,
+       rsp.flat_rate_cents::text AS sp_flat_rate_cents,
+       rsp.free_shipping_threshold_cents::text AS sp_free_shipping_threshold_cents,
+       rsp.minimum_order_cents::text AS sp_minimum_order_cents,
+       rsp.shipping_method AS sp_shipping_method,
+       rsp.exceptions_note AS sp_exceptions_note,
+       rsp.source_url AS sp_source_url,
+       rsp.verified_at AS sp_verified_at`
+    : `, NULL::text AS sp_country_code,
+       NULL::text AS sp_currency,
+       NULL::text AS sp_policy_status,
+       NULL::text AS sp_flat_rate_cents,
+       NULL::text AS sp_free_shipping_threshold_cents,
+       NULL::text AS sp_minimum_order_cents,
+       NULL::text AS sp_shipping_method,
+       NULL::text AS sp_exceptions_note,
+       NULL::text AS sp_source_url,
+       NULL::timestamptz AS sp_verified_at`;
+  const shippingPolicyJoin = hasShippingPolicies
+    ? `LEFT JOIN retailer_shipping_policies rsp
+         ON rsp.retailer_id = r.id
+        AND rsp.country_code = ${market === "US" ? "'US'" : "r.country_code"}
+        AND rsp.currency = l.latest_currency`
+    : "";
+
+  const { rows } = await db.query<RawOfferCandidateDbRow & {
+    sp_country_code: string | null;
+    sp_currency: string | null;
+    sp_policy_status: RetailerShippingPolicy["policyStatus"] | null;
+    sp_flat_rate_cents: string | null;
+    sp_free_shipping_threshold_cents: string | null;
+    sp_minimum_order_cents: string | null;
+    sp_shipping_method: string | null;
+    sp_exceptions_note: string | null;
+    sp_source_url: string | null;
+    sp_verified_at: Date | string | null;
+  }>(
     `SELECT
        l.id::text AS listing_id,
        tv.variant_id::text AS variant_id,
@@ -1326,11 +1487,13 @@ export async function findCardOfferCandidates(
          l.last_checked_at IS NOT NULL
          AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
        ) AS is_fresh_24h
+       ${shippingPolicySelect}
      FROM tcg_item_variants tv
      JOIN tcg_items ti ON ti.product_id = tv.product_id
      JOIN product_variants pv ON pv.id = tv.variant_id
      JOIN listings l ON l.variant_id = tv.variant_id
      JOIN retailers r ON r.id = l.retailer_id
+     ${shippingPolicyJoin}
      WHERE ${filters.join(" AND ")}
      ORDER BY l.latest_price_cents ASC NULLS LAST, r.name ASC, l.id ASC`,
     pb.params,
@@ -1390,6 +1553,22 @@ export async function findCardOfferCandidates(
     observedAt: toIsoString(row.observed_at),
     ageSeconds: Math.round(Number(row.age_seconds ?? 0)),
     isFresh24h: Boolean(row.is_fresh_24h),
+    shippingPolicy:
+      row.sp_policy_status && row.sp_country_code && row.sp_currency
+        ? {
+            retailerId: row.retailer_id,
+            countryCode: row.sp_country_code,
+            currency: row.sp_currency,
+            policyStatus: row.sp_policy_status,
+            flatRateCents: toSafeCents(row.sp_flat_rate_cents),
+            freeShippingThresholdCents: toSafeCents(row.sp_free_shipping_threshold_cents),
+            minimumOrderCents: toSafeCents(row.sp_minimum_order_cents),
+            shippingMethod: row.sp_shipping_method,
+            exceptionsNote: row.sp_exceptions_note,
+            sourceUrl: row.sp_source_url,
+            verifiedAt: row.sp_verified_at ? toIsoString(row.sp_verified_at) : null,
+          }
+        : null,
   }));
 
   return { card, candidates };
@@ -1692,9 +1871,88 @@ export async function getCardCatalogStats(
   market: CardMarket = "US",
 ): Promise<CardCatalogStats> {
   const db: QueryExecutor = client;
-  const itemMarketFilter = marketProductExistsSql(market, "ti");
+  const useMarketRollups = await hasOptionalRelation("tcg_item_market_rollups", db);
+  const itemMarketFilter = marketProductExistsSql(market, "ti", useMarketRollups);
   const retailerMarketFilter = marketRetailerSqlPredicate(market, "r");
   const listingMarketFilter = marketListingSqlPredicate(market, "r", "l");
+
+  if (market === "US" && useMarketRollups) {
+    const [rollupCountsRes, listingCountsRes, breakdownsRes, retailersRes] = await Promise.all([
+      db.query<{
+        total_items: number;
+        total_variants: number;
+        registered_retailers: number;
+        active_listings: number;
+      }>(`
+        SELECT
+          (SELECT count(*)::int FROM tcg_item_market_rollups WHERE us_active_offer_count > 0) AS total_items,
+          (SELECT COALESCE(sum(us_variant_count), 0)::int FROM tcg_item_market_rollups WHERE us_active_offer_count > 0) AS total_variants,
+          (SELECT count(*)::int FROM retailers r WHERE ${retailerMarketFilter}) AS registered_retailers,
+          (SELECT COALESCE(sum(us_active_offer_count), 0)::int FROM tcg_item_market_rollups WHERE us_active_offer_count > 0) AS active_listings
+      `),
+      db.query<{ in_stock_listings: number }>(`
+        SELECT count(*)::int AS in_stock_listings
+        FROM listings l
+        JOIN retailers r ON r.id = l.retailer_id
+        WHERE r.is_active = TRUE
+          AND r.country_code = 'US'
+          AND l.listing_domain = 'TCG'
+          AND l.is_active = TRUE
+          AND l.match_status = 'MATCH'
+          AND l.latest_currency = 'USD'
+          AND l.latest_in_stock = TRUE
+          AND l.latest_price_cents > 0
+          AND COALESCE(l.available_quantity, 1) > 0
+          AND l.last_checked_at IS NOT NULL
+          AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
+      `),
+      db.query<{ domain: CollectibleDomain; game: string | null; item_count: number }>(`
+        SELECT ti.collectible_domain AS domain, ti.game, count(*)::int AS item_count
+        FROM tcg_item_market_rollups mr
+        JOIN tcg_items ti ON ti.product_id = mr.product_id
+        WHERE mr.us_active_offer_count > 0
+        GROUP BY GROUPING SETS ((ti.collectible_domain), (ti.collectible_domain, ti.game))
+      `),
+      db.query<{ id: string; name: string; slug: string }>(`
+        SELECT r.id::text AS id, r.name, r.slug
+        FROM retailers r
+        WHERE r.is_active = TRUE
+          AND r.country_code = 'US'
+          AND EXISTS (
+            SELECT 1 FROM listings l
+            WHERE l.retailer_id = r.id
+              AND l.listing_domain = 'TCG'
+              AND l.is_active = TRUE
+              AND l.match_status = 'MATCH'
+              AND l.latest_currency = 'USD'
+          )
+        ORDER BY r.name ASC, r.id ASC
+      `),
+    ]);
+
+    const domains = breakdownsRes.rows
+      .filter(r => r.game === null)
+      .map(r => ({ domain: r.domain, itemCount: r.item_count }))
+      .sort((a, b) => b.itemCount - a.itemCount || a.domain.localeCompare(b.domain));
+    const games = breakdownsRes.rows
+      .filter((r): r is { domain: CollectibleDomain; game: string; item_count: number } => r.game !== null)
+      .map(r => ({ domain: r.domain, game: r.game, itemCount: r.item_count }))
+      .sort((a, b) => b.itemCount - a.itemCount || a.game.localeCompare(b.game));
+
+    const rc = rollupCountsRes.rows[0]!;
+    return {
+      totalItems: rc.total_items,
+      totalVariants: rc.total_variants,
+      registeredRetailers: rc.registered_retailers,
+      stockedRetailers: retailersRes.rows.length,
+      activeListings: rc.active_listings,
+      inStockListings: listingCountsRes.rows[0]?.in_stock_listings ?? 0,
+      domains,
+      games,
+      retailers: retailersRes.rows,
+    };
+  }
+
   const variantMarketFilter =
     market === "US"
       ? `EXISTS (
@@ -1861,10 +2119,12 @@ export async function getCardSearchSuggestions(
     }
   }
 
+  const db: QueryExecutor = client;
+  const useMarketRollups = await hasOptionalRelation("tcg_item_market_rollups", db);
   const pb = createParamBuilder();
   const baseFilters: string[] = [];
   if (market === "US") {
-    baseFilters.push(marketProductExistsSql(market, "ti"));
+    baseFilters.push(marketProductExistsSql(market, "ti", useMarketRollups));
   }
   if (query.domain !== undefined) {
     baseFilters.push(`ti.collectible_domain = ${pb.add(query.domain)}`);
@@ -1906,20 +2166,29 @@ export async function getCardSearchSuggestions(
   }
 
   const sql = `
-    WITH prefix_matches AS (
+    WITH prefix_raw AS MATERIALIZED (
       SELECT
+        ti.product_id,
+        ti.name,
         ti.normalized_name,
-        min(ti.name) AS display_name,
-        min(ti.product_id)::text AS sample_product_id,
-        min(ti.collectible_domain) AS collectible_domain,
-        min(ti.game) AS game,
-        count(*)::int AS item_count,
-        CASE WHEN ti.normalized_name = ${pNorm} THEN 0 ELSE 1 END AS match_tier,
-        1.0::float8 AS sim_score
+        ti.collectible_domain,
+        ti.game
       FROM tcg_items ti
       WHERE ${baseWherePrefix}ti.normalized_name LIKE ${pPrefix} ESCAPE '\\'
-      GROUP BY ti.normalized_name
-      ORDER BY match_tier ASC, length(ti.normalized_name) ASC, count(*) DESC, ti.normalized_name ASC
+    ),
+    prefix_matches AS (
+      SELECT
+        normalized_name,
+        min(name) AS display_name,
+        min(product_id)::text AS sample_product_id,
+        min(collectible_domain) AS collectible_domain,
+        min(game) AS game,
+        count(*)::int AS item_count,
+        CASE WHEN normalized_name = ${pNorm} THEN 0 ELSE 1 END AS match_tier,
+        1.0::float8 AS sim_score
+      FROM prefix_raw
+      GROUP BY normalized_name
+      ORDER BY match_tier ASC, length(normalized_name) ASC, count(*) DESC, normalized_name ASC
       LIMIT 12
     ),
     contains_matches AS (
@@ -1991,7 +2260,6 @@ export async function getCardSearchSuggestions(
     LIMIT ${pLimit}::int
   `;
 
-  const db: QueryExecutor = client;
   const res = await db.query<{
     normalized_name: string;
     display_name: string;
