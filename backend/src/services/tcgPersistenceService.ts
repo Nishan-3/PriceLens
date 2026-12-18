@@ -80,18 +80,58 @@ export interface PersistBatchInput {
 
 export interface UpdateCheckpointInput {
   retailerId: string;
+  catalogUrl?: string;
   scanStatus: CatalogScanStatus;
   nextPage: number;
   nextCursor: string | null;
   pagesFetchedDelta: number;
   rawProductsDelta: number;
   uniqueOffersDelta: number;
-  pageEtags: Record<string, PageEtagEntry>;
+  pageEtags?: Record<string, PageEtagEntry>;
+  updatedPage?: {
+    pageKey: string;
+    etag: string | null;
+    lastModified: string | null;
+    isLastPage: boolean;
+    nextCursor: string | null;
+    offerKeys: string[];
+    notModified?: boolean;
+  };
   boundaryProductIds: readonly string[];
   lastError: string | null;
   resumedMidScan?: boolean;
   resumeStartPage?: number | null;
   completed?: boolean;
+}
+
+export type SubfeedScanStatus =
+  | "PENDING"
+  | "IN_PROGRESS"
+  | "EXHAUSTED"
+  | "CAPPED"
+  | "INTERRUPTED"
+  | "BLOCKED"
+  | "EMPTY";
+
+export interface CatalogSubfeedCheckpoint {
+  id: string;
+  retailerId: string;
+  endpointUrl: string;
+  collectionHandle: string | null;
+  collectionTitle: string | null;
+  reportedProductsCount: number | null;
+  fitsUnder25kLimit: boolean;
+  scanGeneration: number;
+  scanStatus: SubfeedScanStatus;
+  nextPage: number;
+  pageSize: number;
+  nextCursor: string | null;
+  pagesFetched: number;
+  rawProductsSeen: number;
+  uniqueOffersSeen: number;
+  boundaryProductIds: string[];
+  lastError: string | null;
+  lastSyncedAt: Date | null;
 }
 
 export interface CachedRetailerDiscovery {
@@ -500,6 +540,112 @@ export async function loadRetailerDiscoveryCache(
   return new Map(rows.map(row => [row.slug, row]));
 }
 
+async function hasOptionalTable(tableName: string, db: QueryExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ exists: boolean }>(
+    `SELECT to_regclass($1) IS NOT NULL AS exists`,
+    [tableName],
+  );
+  return Boolean(rows[0]?.exists);
+}
+
+export async function loadCheckpointPageEtags(
+  retailerId: string,
+  catalogUrl: string,
+  db: QueryExecutor,
+  legacyJsonb?: Record<string, PageEtagEntry>,
+): Promise<Record<string, PageEtagEntry>> {
+  const hasPagesTable = await hasOptionalTable("catalog_checkpoint_pages", db);
+  if (!hasPagesTable) {
+    return legacyJsonb ?? {};
+  }
+  const { rows } = await db.query<{
+    pageKey: string;
+    etag: string | null;
+    lastModified: string | null;
+    isLastPage: boolean;
+    nextCursor: string | null;
+    offerKeys: string[];
+  }>(
+    `SELECT page_key AS "pageKey",
+            etag,
+            last_modified AS "lastModified",
+            is_last_page AS "isLastPage",
+            next_cursor AS "nextCursor",
+            offer_keys AS "offerKeys"
+     FROM catalog_checkpoint_pages
+     WHERE retailer_id = $1::bigint
+       AND catalog_url = $2`,
+    [retailerId, catalogUrl],
+  );
+  if (rows.length === 0 && legacyJsonb && Object.keys(legacyJsonb).length > 0) {
+    return legacyJsonb;
+  }
+  const out: Record<string, PageEtagEntry> = {};
+  for (const row of rows) {
+    out[row.pageKey] = {
+      etag: row.etag,
+      lastModified: row.lastModified,
+      isLastPage: row.isLastPage,
+      nextCursor: row.nextCursor,
+      offerKeys: row.offerKeys ?? [],
+    };
+  }
+  return out;
+}
+
+export async function upsertCheckpointPageInTransaction(
+  input: {
+    retailerId: string;
+    catalogUrl: string;
+    pageKey: string;
+    etag: string | null;
+    lastModified: string | null;
+    isLastPage: boolean;
+    nextCursor: string | null;
+    offerKeys: readonly string[];
+    notModified?: boolean;
+  },
+  db: QueryExecutor,
+): Promise<void> {
+  if (!(await hasOptionalTable("catalog_checkpoint_pages", db))) return;
+  if (input.notModified) {
+    await db.query(
+      `UPDATE catalog_checkpoint_pages
+       SET is_last_page = $4,
+           next_cursor = COALESCE($5, next_cursor),
+           updated_at = clock_timestamp()
+       WHERE retailer_id = $1::bigint
+         AND catalog_url = $2
+         AND page_key = $3
+         AND (is_last_page IS DISTINCT FROM $4 OR next_cursor IS DISTINCT FROM COALESCE($5, next_cursor))`,
+      [input.retailerId, input.catalogUrl, input.pageKey, input.isLastPage, input.nextCursor],
+    );
+    return;
+  }
+  await db.query(
+    `INSERT INTO catalog_checkpoint_pages (
+       retailer_id, catalog_url, page_key, etag, last_modified, is_last_page, next_cursor, offer_keys, updated_at
+     ) VALUES ($1::bigint, $2, $3, $4, $5, $6, $7, $8::text[], clock_timestamp())
+     ON CONFLICT (retailer_id, catalog_url, page_key) DO UPDATE SET
+       etag = EXCLUDED.etag,
+       last_modified = EXCLUDED.last_modified,
+       is_last_page = EXCLUDED.is_last_page,
+       next_cursor = EXCLUDED.next_cursor,
+       offer_keys = EXCLUDED.offer_keys,
+       updated_at = clock_timestamp()`,
+    [
+      input.retailerId,
+      input.catalogUrl,
+      input.pageKey,
+      input.etag,
+      input.lastModified,
+      input.isLastPage,
+      input.nextCursor,
+      [...input.offerKeys],
+    ],
+  );
+}
+
 export async function loadAllCatalogCheckpoints(
   db: QueryExecutor,
 ): Promise<Map<string, CatalogScanCheckpoint>> {
@@ -522,6 +668,9 @@ export async function loadAllCatalogCheckpoints(
             last_error AS "lastError"
      FROM catalog_scan_checkpoints`,
   );
+  for (const row of rows) {
+    row.pageEtags = await loadCheckpointPageEtags(row.retailerId, row.catalogUrl, db, row.pageEtags);
+  }
   return new Map(rows.map(row => [row.retailerId, row]));
 }
 
@@ -589,6 +738,12 @@ export async function initOrValidateCatalogCheckpoint(
     existing.pageSize !== input.pageSize;
 
   if (invalidated) {
+    if (await hasOptionalTable("catalog_checkpoint_pages", db)) {
+      await db.query(
+        `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+        [input.retailerId, existing.catalogUrl],
+      );
+    }
     const { rows: reset } = await db.query<CatalogScanCheckpoint>(
       `UPDATE catalog_scan_checkpoints
        SET catalog_url = $2,
@@ -664,7 +819,9 @@ export async function initOrValidateCatalogCheckpoint(
                  last_error AS "lastError"`,
       [input.retailerId, resumeMid, resumeStartPage],
     );
-    return { ...resumed[0]!, invalidated: false };
+    const cp = resumed[0]!;
+    cp.pageEtags = await loadCheckpointPageEtags(input.retailerId, cp.catalogUrl, db, cp.pageEtags);
+    return { ...cp, invalidated: false };
   }
 
   // Starting a routine refresh pass after EXHAUSTED / EMPTY:
@@ -678,6 +835,12 @@ export async function initOrValidateCatalogCheckpoint(
     [input.retailerId, input.catalogUrl],
   );
   const hasPersistedListings = Number(persistedScopeRows[0]?.count ?? "0") > 0;
+  if (!hasPersistedListings && (await hasOptionalTable("catalog_checkpoint_pages", db))) {
+    await db.query(
+      `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+      [input.retailerId, input.catalogUrl],
+    );
+  }
   const { rows: refreshed } = await db.query<CatalogScanCheckpoint>(
     `UPDATE catalog_scan_checkpoints
      SET scan_generation = scan_generation + 1,
@@ -714,13 +877,36 @@ export async function initOrValidateCatalogCheckpoint(
                last_error AS "lastError"`,
     [input.retailerId, hasPersistedListings],
   );
-  return { ...refreshed[0]!, invalidated: false };
+  const refreshedCp = refreshed[0]!;
+  refreshedCp.pageEtags = hasPersistedListings
+    ? await loadCheckpointPageEtags(input.retailerId, refreshedCp.catalogUrl, db, refreshedCp.pageEtags)
+    : {};
+  return { ...refreshedCp, invalidated: false };
 }
 
 export async function updateCatalogCheckpointInTransaction(
   input: UpdateCheckpointInput,
   db: QueryExecutor,
 ): Promise<void> {
+  const hasPagesTable = await hasOptionalTable("catalog_checkpoint_pages", db);
+  if (hasPagesTable && input.updatedPage && input.catalogUrl) {
+    await upsertCheckpointPageInTransaction(
+      {
+        retailerId: input.retailerId,
+        catalogUrl: input.catalogUrl,
+        ...input.updatedPage,
+      },
+      db,
+    );
+  }
+
+  const pageEtagsJson =
+    hasPagesTable
+      ? null
+      : input.pageEtags !== undefined
+        ? JSON.stringify(input.pageEtags)
+        : null;
+
   await db.query(
     `UPDATE catalog_scan_checkpoints
      SET scan_status = $2,
@@ -729,7 +915,7 @@ export async function updateCatalogCheckpointInTransaction(
          pages_fetched = pages_fetched + $5::int,
          raw_products_seen = raw_products_seen + $6::int,
          unique_offers_seen = unique_offers_seen + $7::int,
-         page_etags = $8::jsonb,
+         page_etags = COALESCE($8::jsonb, page_etags),
          boundary_product_ids = $9::jsonb,
          last_error = $10,
          resumed_mid_scan = COALESCE($11, resumed_mid_scan),
@@ -745,11 +931,198 @@ export async function updateCatalogCheckpointInTransaction(
       input.pagesFetchedDelta,
       input.rawProductsDelta,
       input.uniqueOffersDelta,
-      JSON.stringify(input.pageEtags),
+      pageEtagsJson,
       JSON.stringify(input.boundaryProductIds),
       input.lastError,
       input.resumedMidScan ?? null,
       input.resumeStartPage ?? null,
+      Boolean(input.completed),
+    ],
+  );
+}
+
+const EXCLUDED_COLLECTION_HANDLE_PATTERN =
+  /^(all|frontpage|new-arrivals|sale|featured-products|on-special|events|gift-cards?|jewelry)$|\b(shirt|shirts|hoodie|hoodies|apparel|clothing|paint|paints|glue|basing|miniatures|warhammer|board-?games?|role-?playing|rpg|dice|sleeves?|deck-?box|playmats?|binders?|folios?|supplies|accessories|toploader)\b/i;
+
+export function isEligibleTcgCollectionFeed(handle: string, title: string): boolean {
+  const combined = `${handle} ${title}`;
+  return !EXCLUDED_COLLECTION_HANDLE_PATTERN.test(handle) && !EXCLUDED_COLLECTION_HANDLE_PATTERN.test(combined);
+}
+
+export async function upsertCatalogSubfeeds(
+  retailerId: string,
+  feeds: readonly {
+    handle: string;
+    title: string;
+    endpointUrl: string;
+    productsCount: number | null;
+    fitsUnder25kLimit: boolean;
+  }[],
+  db: QueryExecutor,
+): Promise<CatalogSubfeedCheckpoint[]> {
+  if (!(await hasOptionalTable("catalog_subfeed_checkpoints", db)) || feeds.length === 0) {
+    return [];
+  }
+  const payload = JSON.stringify(
+    feeds.map(f => ({
+      endpointUrl: f.endpointUrl,
+      collectionHandle: f.handle,
+      collectionTitle: f.title,
+      reportedProductsCount: f.productsCount,
+      fitsUnder25kLimit: f.fitsUnder25kLimit,
+    })),
+  );
+  const { rows } = await db.query<CatalogSubfeedCheckpoint>(
+    `INSERT INTO catalog_subfeed_checkpoints (
+       retailer_id, endpoint_url, collection_handle, collection_title,
+       reported_products_count, fits_under_25k_limit
+     )
+     SELECT $1::bigint, x."endpointUrl", x."collectionHandle", x."collectionTitle",
+            x."reportedProductsCount", x."fitsUnder25kLimit"
+     FROM jsonb_to_recordset($2::jsonb) AS x(
+       "endpointUrl" text, "collectionHandle" text, "collectionTitle" text,
+       "reportedProductsCount" int, "fitsUnder25kLimit" boolean
+     )
+     ON CONFLICT ON CONSTRAINT uq_catalog_subfeed_retailer_endpoint DO UPDATE SET
+       collection_handle = COALESCE(EXCLUDED.collection_handle, catalog_subfeed_checkpoints.collection_handle),
+       collection_title = COALESCE(EXCLUDED.collection_title, catalog_subfeed_checkpoints.collection_title),
+       reported_products_count = COALESCE(EXCLUDED.reported_products_count, catalog_subfeed_checkpoints.reported_products_count),
+       fits_under_25k_limit = EXCLUDED.fits_under_25k_limit,
+       updated_at = clock_timestamp()
+     RETURNING id::text AS id,
+               retailer_id::text AS "retailerId",
+               endpoint_url AS "endpointUrl",
+               collection_handle AS "collectionHandle",
+               collection_title AS "collectionTitle",
+               reported_products_count AS "reportedProductsCount",
+               fits_under_25k_limit AS "fitsUnder25kLimit",
+               scan_generation::int AS "scanGeneration",
+               scan_status AS "scanStatus",
+               next_page::int AS "nextPage",
+               page_size AS "pageSize",
+               next_cursor AS "nextCursor",
+               pages_fetched::int AS "pagesFetched",
+               raw_products_seen::int AS "rawProductsSeen",
+               unique_offers_seen::int AS "uniqueOffersSeen",
+               boundary_product_ids AS "boundaryProductIds",
+               last_error AS "lastError",
+               last_synced_at AS "lastSyncedAt"`,
+    [retailerId, payload],
+  );
+  return rows;
+}
+
+export async function loadCatalogSubfeeds(
+  retailerId: string,
+  db: QueryExecutor,
+): Promise<CatalogSubfeedCheckpoint[]> {
+  if (!(await hasOptionalTable("catalog_subfeed_checkpoints", db))) {
+    return [];
+  }
+  const { rows } = await db.query<CatalogSubfeedCheckpoint>(
+    `SELECT id::text AS id,
+            retailer_id::text AS "retailerId",
+            endpoint_url AS "endpointUrl",
+            collection_handle AS "collectionHandle",
+            collection_title AS "collectionTitle",
+            reported_products_count AS "reportedProductsCount",
+            fits_under_25k_limit AS "fitsUnder25kLimit",
+            scan_generation::int AS "scanGeneration",
+            scan_status AS "scanStatus",
+            next_page::int AS "nextPage",
+            page_size AS "pageSize",
+            next_cursor AS "nextCursor",
+            pages_fetched::int AS "pagesFetched",
+            raw_products_seen::int AS "rawProductsSeen",
+            unique_offers_seen::int AS "uniqueOffersSeen",
+            boundary_product_ids AS "boundaryProductIds",
+            last_error AS "lastError",
+            last_synced_at AS "lastSyncedAt"
+     FROM catalog_subfeed_checkpoints
+     WHERE retailer_id = $1::bigint
+     ORDER BY CASE
+                WHEN collection_handle = '__root_head__' AND scan_status <> 'EXHAUSTED' THEN 0
+                WHEN collection_handle = '__root_head__' THEN 1
+                ELSE 2
+              END ASC,
+              fits_under_25k_limit DESC,
+              CASE scan_status
+                WHEN 'IN_PROGRESS' THEN 0
+                WHEN 'CAPPED' THEN 1
+                WHEN 'PENDING' THEN 2
+                WHEN 'INTERRUPTED' THEN 3
+                ELSE 4
+              END ASC,
+              last_synced_at ASC NULLS FIRST,
+              reported_products_count ASC NULLS LAST,
+              id ASC`,
+    [retailerId],
+  );
+  return rows;
+}
+
+export async function updateCatalogSubfeedCheckpointInTransaction(
+  input: {
+    subfeedId: string;
+    retailerId: string;
+    endpointUrl: string;
+    scanStatus: SubfeedScanStatus;
+    nextPage: number;
+    pageSize: number;
+    nextCursor: string | null;
+    pagesFetchedDelta: number;
+    rawProductsDelta: number;
+    uniqueOffersDelta: number;
+    boundaryProductIds: readonly string[];
+    lastError: string | null;
+    completed?: boolean;
+    updatedPage?: {
+      pageKey: string;
+      etag: string | null;
+      lastModified: string | null;
+      isLastPage: boolean;
+      nextCursor: string | null;
+      offerKeys: string[];
+      notModified?: boolean;
+    };
+  },
+  db: QueryExecutor,
+): Promise<void> {
+  if (input.updatedPage) {
+    await upsertCheckpointPageInTransaction(
+      {
+        retailerId: input.retailerId,
+        catalogUrl: input.endpointUrl,
+        ...input.updatedPage,
+      },
+      db,
+    );
+  }
+  await db.query(
+    `UPDATE catalog_subfeed_checkpoints
+     SET scan_status = $2,
+         next_page = $3::int,
+         page_size = $4::int,
+         next_cursor = $5,
+         pages_fetched = pages_fetched + $6::int,
+         raw_products_seen = raw_products_seen + $7::int,
+         unique_offers_seen = unique_offers_seen + $8::int,
+         boundary_product_ids = $9::jsonb,
+         last_error = $10,
+         last_synced_at = CASE WHEN $11 THEN clock_timestamp() ELSE last_synced_at END,
+         updated_at = clock_timestamp()
+     WHERE id = $1::bigint`,
+    [
+      input.subfeedId,
+      input.scanStatus,
+      input.nextPage,
+      input.pageSize,
+      input.nextCursor,
+      input.pagesFetchedDelta,
+      input.rawProductsDelta,
+      input.uniqueOffersDelta,
+      JSON.stringify(input.boundaryProductIds),
+      input.lastError,
       Boolean(input.completed),
     ],
   );
@@ -1120,15 +1493,19 @@ export async function persistTcgOfferBatchInTransaction(
       `UPDATE listings
        SET last_checked_at = $3::timestamptz,
            last_seen_at = GREATEST(last_seen_at, $3::timestamptz),
-           last_scan_id = $4::bigint,
+           last_scan_id = CASE
+             WHEN catalog_scope IS NOT DISTINCT FROM $5::text
+               THEN GREATEST(COALESCE(last_scan_id, 0), $4::bigint)
+             ELSE $4::bigint
+           END,
+           catalog_scope = $5::text,
            updated_at = clock_timestamp()
        WHERE retailer_id = $1::bigint
          AND listing_domain = 'TCG'
          AND offer_key = ANY($2::text[])
          AND GREATEST(last_seen_at, last_checked_at) < $3::timestamptz
-         AND (last_scan_id IS NULL OR last_scan_id <= $4::bigint)
        RETURNING id::text AS id`,
-      [input.retailerId, [...input.notModifiedOfferKeys], input.checkedAt, input.scanGeneration],
+      [input.retailerId, [...input.notModifiedOfferKeys], input.checkedAt, input.scanGeneration, input.catalogScope],
     );
     summary.dbStatements++;
     summary.freshnessRefreshedOnly += res.rows.length;
@@ -1322,7 +1699,11 @@ export async function persistTcgOfferBatchInTransaction(
        last_seen_at = GREATEST(listings.last_seen_at, EXCLUDED.last_seen_at),
        last_checked_at = GREATEST(COALESCE(listings.last_checked_at, EXCLUDED.last_checked_at), EXCLUDED.last_checked_at),
        catalog_scope = EXCLUDED.catalog_scope,
-       last_scan_id = EXCLUDED.last_scan_id,
+       last_scan_id = CASE
+         WHEN listings.catalog_scope IS NOT DISTINCT FROM EXCLUDED.catalog_scope
+           THEN GREATEST(COALESCE(listings.last_scan_id, 0), EXCLUDED.last_scan_id)
+         ELSE EXCLUDED.last_scan_id
+       END,
        latest_price_cents = EXCLUDED.latest_price_cents,
        latest_shipping_cents = EXCLUDED.latest_shipping_cents,
        latest_currency = EXCLUDED.latest_currency,
@@ -1330,7 +1711,6 @@ export async function persistTcgOfferBatchInTransaction(
        updated_at = clock_timestamp()
      WHERE listings.listing_domain = 'TCG'
        AND GREATEST(listings.last_seen_at, listings.last_checked_at) < EXCLUDED.last_seen_at
-       AND (listings.last_scan_id IS NULL OR listings.last_scan_id <= EXCLUDED.last_scan_id)
      RETURNING id::text AS "listingId", offer_key AS "offerKey"`,
     [
       input.retailerId,
