@@ -703,17 +703,29 @@ export async function runShopifyCollectionSubfeedsIngestion(
   for (const sf of dueSubfeeds) {
     if (options.signal?.aborted) break;
 
+    // Fence both page commits and the final cursor update when a worker takes over.
+    const claimed = await options.pool.query<{ generation: number }>(
+      `UPDATE catalog_subfeed_checkpoints
+       SET scan_generation = scan_generation + 1
+       WHERE id = $1 AND scan_generation = $2 AND next_page = $3
+         AND next_cursor IS NOT DISTINCT FROM $4 AND scan_status = $5
+       RETURNING scan_generation::int AS generation`,
+      [sf.id, sf.scanGeneration, sf.nextPage, sf.nextCursor, sf.scanStatus],
+    );
+    const generation = claimed.rows[0]?.generation;
+    if (generation === undefined) continue;
     const isRootHead = sf.collectionHandle === "__root_head__";
     const effectiveSubPageSize = Math.min(250, Math.max(1, options.pageSize));
     const rootPageCap = Math.max(1, Math.floor(25_000 / effectiveSubPageSize));
-    const restartCompleted = sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY";
+    const pageSizeChanged =
+      (sf.scanStatus === "IN_PROGRESS" || sf.scanStatus === "CAPPED" || sf.scanStatus === "INTERRUPTED") &&
+      sf.pageSize !== effectiveSubPageSize;
+    const restartCompleted = pageSizeChanged || sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY";
     const startPage = restartCompleted ? 1 : sf.nextPage;
     const startCursor = restartCompleted ? null : sf.nextCursor;
-    const existingPageEtags = await loadCheckpointPageEtags(
-      options.retailerId,
-      sf.endpointUrl,
-      options.pool,
-    );
+    const existingPageEtags = pageSizeChanged
+      ? {}
+      : await loadCheckpointPageEtags(options.retailerId, sf.endpointUrl, options.pool);
     const seedProductIds = restartCompleted ? [] : sf.boundaryProductIds;
     let latestBoundaryIds = [...seedProductIds];
 
@@ -759,7 +771,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
               retailerId: options.retailerId,
               scrapeJobId: claim.id,
               catalogScope: sf.endpointUrl,
-              scanGeneration: sf.scanGeneration,
+              scanGeneration: generation,
               checkedAt,
               offers: batch.offers,
               ...(batch.notModified ? { notModifiedOfferKeys: batch.cachedOfferKeys } : {}),
@@ -774,6 +786,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
           await updateCatalogSubfeedCheckpointInTransaction(
             {
               subfeedId: sf.id,
+              scanGeneration: generation,
               retailerId: options.retailerId,
               endpointUrl: sf.endpointUrl,
               scanStatus: pageStatus,
@@ -830,6 +843,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
     await updateCatalogSubfeedCheckpointInTransaction(
       {
         subfeedId: sf.id,
+        scanGeneration: generation,
         retailerId: options.retailerId,
         endpointUrl: sf.endpointUrl,
         scanStatus: finalSubStatus,
@@ -879,7 +893,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
     processedSubfeeds,
     exhaustedSubfeeds,
     remainingPendingSubfeeds,
-    allSubfeedsExhausted: latestSubfeeds.length > 0 && remainingPendingSubfeeds === 0,
+    allSubfeedsExhausted: latestSubfeeds.length > 0 && exhaustedSubfeeds === latestSubfeeds.length,
     pagesFetched,
     notModifiedPages,
     offersProcessedCount,

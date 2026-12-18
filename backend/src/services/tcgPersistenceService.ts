@@ -373,7 +373,7 @@ export async function persistTcgOfferInTransaction(
 
   const directUrl = offer.variantUrl ?? offer.productUrl;
   const cardCondition = resolveCardConditionForDb(offer);
-  const isActive = !isAccessoryOrUnknown;
+  const isActive = !isAccessoryOrUnknown && offer.priceCents > 0;
   const matchStatus = canMatch ? "MATCH" : "PENDING";
 
   const { rows: listingRows } = await db.query<{ id: string }>(
@@ -1064,6 +1064,7 @@ export async function loadCatalogSubfeeds(
 export async function updateCatalogSubfeedCheckpointInTransaction(
   input: {
     subfeedId: string;
+    scanGeneration: number;
     retailerId: string;
     endpointUrl: string;
     scanStatus: SubfeedScanStatus;
@@ -1088,17 +1089,7 @@ export async function updateCatalogSubfeedCheckpointInTransaction(
   },
   db: QueryExecutor,
 ): Promise<void> {
-  if (input.updatedPage) {
-    await upsertCheckpointPageInTransaction(
-      {
-        retailerId: input.retailerId,
-        catalogUrl: input.endpointUrl,
-        ...input.updatedPage,
-      },
-      db,
-    );
-  }
-  await db.query(
+  const updated = await db.query(
     `UPDATE catalog_subfeed_checkpoints
      SET scan_status = $2,
          next_page = $3::int,
@@ -1111,7 +1102,8 @@ export async function updateCatalogSubfeedCheckpointInTransaction(
          last_error = $10,
          last_synced_at = CASE WHEN $11 THEN clock_timestamp() ELSE last_synced_at END,
          updated_at = clock_timestamp()
-     WHERE id = $1::bigint`,
+     WHERE id = $1::bigint AND scan_generation = $12::bigint
+     RETURNING id`,
     [
       input.subfeedId,
       input.scanStatus,
@@ -1124,8 +1116,20 @@ export async function updateCatalogSubfeedCheckpointInTransaction(
       JSON.stringify(input.boundaryProductIds),
       input.lastError,
       Boolean(input.completed),
+      input.scanGeneration,
     ],
   );
+  if (!updated.rows.length) throw new Error("Subfeed scan superseded");
+  if (input.updatedPage) {
+    await upsertCheckpointPageInTransaction(
+      {
+        retailerId: input.retailerId,
+        catalogUrl: input.endpointUrl,
+        ...input.updatedPage,
+      },
+      db,
+    );
+  }
 }
 
 /**
@@ -1533,28 +1537,6 @@ export async function persistTcgOfferBatchInTransaction(
   const { itemIds, variantIds, statements } = await batchResolveTcgItemsAndVariants(matchableOffers, db);
   summary.dbStatements += statements;
 
-  // Read prior latest snapshots for offer_keys in 1 batch query so we avoid duplicate price_history rows.
-  const offerKeys = uniqueOffers.map(o => o.offerKey);
-  const { rows: priorRows } = await db.query<{
-    offerKey: string;
-    latestPriceCents: string | null;
-    latestShippingCents: string | null;
-    latestCurrency: string | null;
-    latestInStock: boolean | null;
-  }>(
-    `SELECT offer_key AS "offerKey",
-            latest_price_cents::text AS "latestPriceCents",
-            latest_shipping_cents::text AS "latestShippingCents",
-            latest_currency AS "latestCurrency",
-            latest_in_stock AS "latestInStock"
-     FROM listings
-     WHERE retailer_id = $1::bigint
-       AND offer_key = ANY($2::text[])`,
-    [input.retailerId, offerKeys],
-  );
-  summary.dbStatements++;
-  const priorByKey = new Map(priorRows.map(r => [r.offerKey, r]));
-
   const listingRowsInput = classified.map(({ offer, isExcluded, unresolvedReasons, canMatch }) => {
     const productId = canMatch ? itemIds.get(getCanonicalItemKey(offer)) : undefined;
     const variantId =
@@ -1611,7 +1593,7 @@ export async function persistTcgOfferBatchInTransaction(
       url: offer.variantUrl ?? offer.productUrl,
       imageUrl: offer.imageUrl,
       matchStatus: canMatch && variantId ? "MATCH" : "PENDING",
-      isActive: !isExcluded,
+      isActive: !isExcluded && offer.priceCents > 0,
       extractedAt: offer.extractedAt,
       priceCents: offer.priceCents,
       shippingCents: offer.shippingCents,
@@ -1620,7 +1602,7 @@ export async function persistTcgOfferBatchInTransaction(
     };
   });
 
-  const { rows: upserted } = await db.query<{ listingId: string; offerKey: string }>(
+  const { rows: upserted } = await db.query<{ listingId: string; offerKey: string; changed: boolean }>(
     `INSERT INTO listings (
        retailer_id, variant_id, listing_domain, collectible_domain, game, product_category,
        offer_key, external_offer_id, title,
@@ -1711,7 +1693,11 @@ export async function persistTcgOfferBatchInTransaction(
        updated_at = clock_timestamp()
      WHERE listings.listing_domain = 'TCG'
        AND GREATEST(listings.last_seen_at, listings.last_checked_at) < EXCLUDED.last_seen_at
-     RETURNING id::text AS "listingId", offer_key AS "offerKey"`,
+     RETURNING new.id::text AS "listingId", new.offer_key AS "offerKey",
+       (old.id IS NULL OR
+        (old.latest_price_cents, old.latest_shipping_cents, old.latest_currency, old.latest_in_stock)
+        IS DISTINCT FROM
+        (new.latest_price_cents, new.latest_shipping_cents, new.latest_currency, new.latest_in_stock)) AS changed`,
     [
       input.retailerId,
       input.catalogScope,
@@ -1723,7 +1709,7 @@ export async function persistTcgOfferBatchInTransaction(
   summary.dbStatements++;
   summary.listingsUpserted += upserted.length;
 
-  const listingIdByKey = new Map(upserted.map(r => [r.offerKey, r.listingId]));
+  const writtenByKey = new Map(upserted.map(row => [row.offerKey, row]));
   const changedHistoryRows: Array<{
     listingId: string;
     priceCents: number;
@@ -1734,24 +1720,15 @@ export async function persistTcgOfferBatchInTransaction(
   }> = [];
 
   for (const offer of uniqueOffers) {
-    const listingId = listingIdByKey.get(offer.offerKey);
-    if (!listingId) continue;
-    const prior = priorByKey.get(offer.offerKey);
-    const unchanged =
-      prior !== undefined &&
-      prior.latestCurrency !== null &&
-      prior.latestPriceCents === String(offer.priceCents) &&
-      prior.latestShippingCents === (offer.shippingCents === null ? null : String(offer.shippingCents)) &&
-      prior.latestCurrency === offer.currency &&
-      prior.latestInStock === offer.inStock;
-
-    if (unchanged) {
+    const written = writtenByKey.get(offer.offerKey);
+    if (!written) continue;
+    if (!written.changed) {
       summary.unchangedSnapshotsSkipped++;
       continue;
     }
 
     changedHistoryRows.push({
-      listingId,
+      listingId: written.listingId,
       priceCents: offer.priceCents,
       shippingCents: offer.shippingCents,
       currency: offer.currency,

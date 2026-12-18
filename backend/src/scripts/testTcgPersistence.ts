@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { importRetailerDirectoryToDb, loadRetailerDirectory } from "../ingestion/retailerDirectory.js";
 import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
-import { runRetailerCatalogIngestion } from "../ingestion/tcgCatalogRunner.js";
+import { runRetailerCatalogIngestion, runShopifyCollectionSubfeedsIngestion } from "../ingestion/tcgCatalogRunner.js";
 import { PoliteHttpClient } from "../ingestion/tcgHttpClient.js";
 import { normalizeShopifyProduct, type ShopifyProductInput } from "../normalizers/tcgNormalizer.js";
 import { findLatestPricesByListingIds, findPriceHistoryByListingId } from "../repositories/priceHistoryRepository.js";
@@ -19,6 +19,7 @@ import {
   finalizeScrapeJob,
   initOrValidateCatalogCheckpoint,
   loadAllCatalogCheckpoints,
+  updateCatalogSubfeedCheckpointInTransaction,
   persistTcgOfferInTransaction,
   persistTcgOfferBatchInTransaction,
 } from "../services/tcgPersistenceService.js";
@@ -49,7 +50,7 @@ function applySqlFile(psql: string, base: URL, schema: string, relPath: string):
     encoding: "utf8",
     env: {
       ...process.env,
-      PGHOST: base.hostname || "localhost",
+      PGHOST: base.searchParams.get("host") || base.hostname || "localhost",
       PGPORT: base.port || "5432",
       PGUSER: decodeURIComponent(base.username),
       PGPASSWORD: decodeURIComponent(base.password),
@@ -125,6 +126,12 @@ try {
   applySqlFile(psql, baseUrl, schema, "tests/database/test_multi_tcg_schema.sql");
   applySqlFile(psql, baseUrl, schema, "tests/database/test_ingestion_optimization.sql");
   applySqlFile(psql, baseUrl, schema, "tests/database/test_universal_catalog.sql");
+
+  applySqlFile(psql, baseUrl, schema, "migrations/010_retailer_country_market.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/011_shipping_policies.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/012_checkpoint_pages_subfeeds_and_safeguards.sql");
+
+  applySqlFile(psql, baseUrl, schema, "migrations/013_serialize_market_rollup_refresh.sql");
 
   const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
     `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
@@ -552,10 +559,44 @@ try {
     assert.equal(crossScopeRes.listingsUpserted, 1);
     assert.equal(crossScopeRes.priceHistoryWritten, 0);
     assert.equal(crossScopeRes.unchangedSnapshotsSkipped, 1);
+    const zeroAt = "2026-12-16T11:06:00Z";
+    await persistTcgOfferBatchInTransaction({
+      ...base, checkedAt: zeroAt, offers: [{ ...latest, extractedAt: zeroAt, priceCents: 0 }],
+    }, guard);
+    assert.equal((await guard.query("SELECT is_active FROM listings WHERE id=$1", [listingA.id])).rows[0].is_active, false);
   } finally {
     try { await guard.query("ROLLBACK"); } finally { guard.release(true); }
   }
   console.log("PASS stale and tied batches, stale 304 responses, cross-scope subfeed updates, and unresolved identity reset");
+
+  const sub = await pool.query(
+    "INSERT INTO catalog_subfeed_checkpoints (retailer_id,endpoint_url) VALUES ($1,$2) RETURNING id",
+    [baxterRetailer.id, endpointUrl],
+  );
+  const checkpointUpdate = {
+    subfeedId: sub.rows[0].id, retailerId: baxterRetailer.id, endpointUrl,
+    scanStatus: "CAPPED" as const, nextPage: 2, pageSize: 1, nextCursor: null,
+    pagesFetchedDelta: 1, rawProductsDelta: 1, uniqueOffersDelta: 1,
+    boundaryProductIds: [], lastError: null,
+  };
+  const winner = await pool.connect();
+  const late = await pool.connect();
+  try {
+    await winner.query("BEGIN");
+    await winner.query("UPDATE catalog_subfeed_checkpoints SET scan_generation=2 WHERE id=$1", [checkpointUpdate.subfeedId]);
+    await updateCatalogSubfeedCheckpointInTransaction({ ...checkpointUpdate, scanGeneration: 2 }, winner);
+    const rejected = assert.rejects(updateCatalogSubfeedCheckpointInTransaction({
+      ...checkpointUpdate, scanGeneration: 1, nextPage: 1,
+    }, late), /superseded/);
+    await winner.query("COMMIT");
+    await rejected;
+    const cursor = await late.query("SELECT next_page, pages_fetched FROM catalog_subfeed_checkpoints WHERE id=$1", [checkpointUpdate.subfeedId]);
+    assert.deepEqual(cursor.rows[0], { next_page: 2, pages_fetched: 1 });
+  } finally {
+    winner.release(true);
+    late.release(true);
+  }
+  console.log("PASS concurrent subfeed takeover fences late checkpoint updates");
 
   scenario = "PHASE1_CAP";
   const forwardOnlyOptions = {
@@ -589,6 +630,85 @@ try {
   assert.deepEqual(await findPriceHistoryByListingId(retained.id, pool), retainedHistory);
   console.log("PASS continuation completes from the saved page and preserves earlier inventory and price history");
 
+  const concurrentJobs = await Promise.all([1, 2].map(n => createScrapeJob({
+    retailerId: baxterRetailer.id, targetUrl: endpointUrl, scheduledAt: new Date(1700000000000 + n),
+  }, pool)));
+  const firstWriter = await pool.connect();
+  const secondWriter = await pool.connect();
+  try {
+    const write = (index: 0 | 1, at: string) => persistTcgOfferBatchInTransaction({
+      retailerId: baxterRetailer.id, scrapeJobId: concurrentJobs[index]!.id,
+      catalogScope: endpointUrl + (index === 0 ? "/root" : "/collection"), scanGeneration: 5-index,
+      checkedAt: at, offers: [{ ...latest, extractedAt: at, priceCents: 4321 }],
+    }, index === 0 ? firstWriter : secondWriter);
+    await firstWriter.query("BEGIN");
+    await secondWriter.query("BEGIN");
+    assert.equal((await write(0, "2026-12-16T12:00:00Z")).priceHistoryWritten, 1);
+    const pid = (await secondWriter.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    const competingWrite = write(1, "2026-12-16T12:01:00Z");
+    try {
+      const deadline = Date.now() + 5000;
+      while (!(await pool.query("SELECT cardinality(pg_blocking_pids($1)) AS n", [pid])).rows[0].n) {
+        assert.ok(Date.now() < deadline, "overlapping catalog scopes must contend for the listing");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await firstWriter.query("COMMIT");
+    } finally {
+      await firstWriter.query("ROLLBACK");
+    }
+    const refreshed = await competingWrite;
+    assert.equal(refreshed.listingsUpserted, 1);
+    assert.equal(refreshed.priceHistoryWritten, 0);
+    const older = await write(1, "2026-12-16T11:59:00Z");
+    assert.equal(older.listingsUpserted, 0);
+    await secondWriter.query("COMMIT");
+  } finally {
+    firstWriter.release(true);
+    secondWriter.release(true);
+  }
+  console.log("PASS overlapping root and collection observations write one price change and reject an older response");
+
+  // Two independent listing updates can target the same product rollup.
+  await pool.query("UPDATE retailers SET country_code='US' WHERE id=$1", [baxterRetailer.id]);
+  const clone = await pool.query(
+    `INSERT INTO listings OVERRIDING USER VALUE SELECT (jsonb_populate_record(NULL::listings, to_jsonb(l)
+        || jsonb_build_object('offer_key','audit-second-copy','url',l.url || '&copy=2'))).*
+     FROM listings l WHERE id=$1 RETURNING id`, [listingA.id],
+  );
+  const updater = await pool.connect();
+  const other = await pool.connect();
+  try {
+    await updater.query("BEGIN");
+    await updater.query("UPDATE listings SET is_active=false WHERE id=$1", [listingA.id]);
+    const otherPid = (await other.query("SELECT pg_backend_pid() pid")).rows[0].pid;
+    const secondWrite = other.query("UPDATE listings SET is_active=false WHERE id=$1", [clone.rows[0].id]);
+    try {
+      const deadline = Date.now() + 5000;
+      while (!(await pool.query("SELECT cardinality(pg_blocking_pids($1)) AS n", [otherPid])).rows[0].n) {
+        assert.ok(Date.now() < deadline, "second writer must overlap the first transaction");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await updater.query("COMMIT");
+    } finally {
+      await updater.query("ROLLBACK");
+      await secondWrite;
+    }
+    const rollup = await pool.query(
+      `SELECT coalesce(m.us_active_offer_count,0) AS actual,
+              (SELECT count(*)::int FROM listings l JOIN retailers r ON r.id=l.retailer_id
+               JOIN tcg_item_variants v ON v.variant_id=l.variant_id WHERE v.product_id=t.product_id
+               AND r.country_code='US' AND r.is_active AND l.is_active AND l.match_status='MATCH'
+               AND l.latest_currency='USD' AND l.listing_domain='TCG') AS expected
+       FROM listings src JOIN tcg_item_variants t ON t.variant_id=src.variant_id
+       LEFT JOIN tcg_item_market_rollups m ON m.product_id=t.product_id WHERE src.id=$1`, [listingA.id],
+    );
+    assert.equal(rollup.rows[0].actual, rollup.rows[0].expected);
+  } finally {
+    updater.release(true);
+    other.release(true);
+  }
+  console.log("PASS two overlapping listing transactions preserve the product rollup");
+
   // 5. Conditional ETags must clear when the target scope has 0 listings in DB.
   const allCheckpoints = await loadAllCatalogCheckpoints(pool);
   assert.ok(allCheckpoints.has(baxterRetailer.id));
@@ -599,6 +719,53 @@ try {
     pool,
   );
   assert.deepEqual(revalidated.pageEtags, {});
+
+  // 6. Collection subfeed page-size changes invalidate partial page cursor safely & interleaved validators remain scoped.
+  await pool.query(
+    `INSERT INTO catalog_subfeed_checkpoints (retailer_id, endpoint_url, scan_status, next_page, page_size, scan_generation)
+     VALUES ($1::bigint, $2, 'CAPPED', 4, 20, 1)
+     ON CONFLICT (retailer_id, endpoint_url) DO UPDATE SET scan_status='CAPPED', next_page=4, page_size=20`,
+    [baxterRetailer.id, `${endpointUrl}/subfeed-resize`],
+  );
+  await pool.query(
+    `INSERT INTO catalog_checkpoint_pages (retailer_id, catalog_url, page_key, etag)
+     VALUES ($1::bigint, $2, 'page=1', '"old-subfeed-etag"'),
+            ($1::bigint, $3, 'page=1', '"primary-root-etag"')
+     ON CONFLICT (retailer_id, catalog_url, page_key) DO UPDATE SET etag = EXCLUDED.etag`,
+    [baxterRetailer.id, `${endpointUrl}/subfeed-resize`, endpointUrl],
+  );
+  const fetchedUrls: string[] = [];
+  const resizeHttp = new PoliteHttpClient({
+    minHostDelayMs: 0,
+    fetcher: async input => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (u.includes("robots.txt")) return new Response("User-agent: *\nAllow: /", { status: 200 });
+      fetchedUrls.push(u);
+      return Response.json({ products: [] });
+    },
+  });
+  await runShopifyCollectionSubfeedsIngestion(
+    baxterEntry,
+    resizeHttp,
+    new ShopifyAdapter(resizeHttp),
+    {
+      retailerId: baxterRetailer.id,
+      originUrl: `https://${baxterEntry.normalizedDomain}`,
+      currency: "USD",
+      pool,
+      workerId: "test-subfeed-resize",
+      pageSize: 50,
+      maxPagesPerSubfeed: 1,
+      refreshIntervalHours: 24,
+    },
+  );
+  assert.ok(fetchedUrls.some(u => u.includes("/subfeed-resize") && u.includes("page=1")));
+  assert.equal(fetchedUrls.some(u => u.includes("/subfeed-resize") && u.includes("page=4")), false);
+  const primaryValidatorRow = await pool.query<{ etag: string }>(
+    `SELECT etag FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2 AND page_key = 'page=1'`,
+    [baxterRetailer.id, endpointUrl],
+  );
+  assert.equal(primaryValidatorRow.rows[0]?.etag, '"primary-root-etag"');
   console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, and safe delisting");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
