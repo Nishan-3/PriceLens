@@ -4,9 +4,14 @@ import {
   delistMissingScopeOffersInTransaction,
   finalizeScrapeJob,
   initOrValidateCatalogCheckpoint,
+  isEligibleTcgCollectionFeed,
+  loadCatalogSubfeeds,
+  loadCheckpointPageEtags,
   persistTcgOfferBatchInTransaction,
   updateCatalogCheckpointInTransaction,
+  updateCatalogSubfeedCheckpointInTransaction,
   updateRetailerDiscoveryMetadata,
+  upsertCatalogSubfeeds,
   type BatchPersistenceSummary,
   type CachedRetailerDiscovery,
 } from "../services/tcgPersistenceService.js";
@@ -19,6 +24,7 @@ import {
 } from "./platformDetector.js";
 import type { RetailerDirectoryEntry } from "./retailerDirectory.js";
 import {
+  discoverShopifyCollectionFeeds,
   ShopifyAdapter,
   type PageEtagEntry,
   type PaginationStatus,
@@ -43,6 +49,8 @@ export interface CatalogRunOptions {
   workerId?: string;
   signal?: AbortSignal;
   dryRun?: boolean;
+  /** Continue from the checkpoint without retiring offers absent from this scan. */
+  preserveExistingInventory?: boolean;
 }
 
 export interface CatalogRunOutcome {
@@ -173,6 +181,7 @@ async function persistPageAtomically(
       await updateCatalogCheckpointInTransaction(
         {
           retailerId: params.retailerId,
+          catalogUrl: params.endpointUrl,
           scanStatus: status,
           nextPage: batch.hasMorePages ? batch.pageNumber + 1 : batch.pageNumber,
           nextCursor: batch.nextCursor,
@@ -180,6 +189,15 @@ async function persistPageAtomically(
           rawProductsDelta: batch.rawProductsCount,
           uniqueOffersDelta: batch.offers.length,
           pageEtags: params.pageEtags,
+          updatedPage: {
+            pageKey: batch.pageKey,
+            etag: batch.etag,
+            lastModified: batch.lastModified,
+            isLastPage: !batch.hasMorePages,
+            nextCursor: batch.nextCursor,
+            offerKeys: batch.notModified ? batch.cachedOfferKeys : batch.offers.map(o => o.offerKey),
+            notModified: batch.notModified,
+          },
           boundaryProductIds: params.boundaryProductIds,
           lastError: params.lastError ?? null,
           completed: status === "EXHAUSTED" || status === "EMPTY",
@@ -358,11 +376,12 @@ export async function runRetailerCatalogIngestion(
         categoryCounts[o.category] = (categoryCounts[o.category] ?? 0) + 1;
         gameCounts[o.game] = (gameCounts[o.game] ?? 0) + 1;
       }
-      const nextIsLast = !batch.hasMorePages && !batch.notModified ? true : runningEtags[batch.pageKey]?.isLastPage;
+      const nextIsLast = !batch.hasMorePages;
       runningEtags[batch.pageKey] = {
         etag: batch.etag,
         lastModified: batch.lastModified,
-        ...(nextIsLast !== undefined ? { isLastPage: nextIsLast } : {}),
+        isLastPage: nextIsLast,
+        nextCursor: batch.nextCursor,
         offerKeys: batch.notModified ? batch.cachedOfferKeys : batch.offers.map(o => o.offerKey),
       };
       if (batch.productIds.length > 0 && !batch.repeatedPageDetected) {
@@ -396,11 +415,14 @@ export async function runRetailerCatalogIngestion(
     persistence.dbStatements++;
   }
 
-  // Reconcile earlier pages on mutable numbered-page feeds before delisting
-  // whenever an interrupted/capped scan resumed mid-catalog without cursor tokens.
+  // Recheck earlier pages after a numbered-page resume so earlier pages never remain stale,
+  // while still skipping missing-offer delisting when preserveExistingInventory is set.
   let reconciliationRan = false;
   let reconciledPages = 0;
   let reconciliationSucceeded = true;
+  let reconcileResumePage: number | null = null;
+  let reconcileErrorCode: TcgHttpErrorCode | null = null;
+  let reconcileErrorMessage: string | null = null;
 
   if (
     !options.signal?.aborted &&
@@ -433,14 +455,20 @@ export async function runRetailerCatalogIngestion(
             batch,
             pageEtags: feed.pageEtags,
             boundaryProductIds: latestBoundaryIds,
-            forceScanStatus: "EXHAUSTED",
+            forceScanStatus: "IN_PROGRESS",
           });
           mergePersistenceSummary(persistence, recSummary);
         }
       },
     });
-    if (recFeed.paginationStatus === "INTERRUPTED") {
+    if (
+      recFeed.paginationStatus === "INTERRUPTED" ||
+      (recFeed.paginationStatus === "CAPPED" && reconciledPages < pagesToReconcile)
+    ) {
       reconciliationSucceeded = false;
+      reconcileResumePage = recFeed.nextPage;
+      reconcileErrorCode = recFeed.errorCode ?? null;
+      reconcileErrorMessage = recFeed.errorMessage;
     }
     if (options.collectOffers !== false && recFeed.offers.length > 0) {
       const merged = new Map(feed.offers.map(o => [o.offerKey, o]));
@@ -463,10 +491,18 @@ export async function runRetailerCatalogIngestion(
         feed.blockedByAccessRestriction
           ? "BLOCKED"
           : feed.paginationStatus === "EXHAUSTED" && !reconciliationSucceeded
-            ? "INTERRUPTED"
+            ? (reconcileErrorCode === "BUDGET_EXCEEDED" || reconcileErrorCode === null ? "CAPPED" : "INTERRUPTED")
             : feed.paginationStatus;
+      const finalNextPage =
+        finalStatus !== "EXHAUSTED" && reconcileResumePage !== null
+          ? reconcileResumePage
+          : feed.nextPage;
+      const finalErrorMessage =
+        !reconciliationSucceeded && reconcileErrorMessage
+          ? reconcileErrorMessage
+          : feed.errorMessage;
 
-      if (finalStatus === "EXHAUSTED" && reconciliationSucceeded) {
+      if (finalStatus === "EXHAUSTED" && reconciliationSucceeded && !options.preserveExistingInventory) {
         persistence.delistedCount += await delistMissingScopeOffersInTransaction(
           options.retailerId,
           endpointUrl,
@@ -479,15 +515,16 @@ export async function runRetailerCatalogIngestion(
       await updateCatalogCheckpointInTransaction(
         {
           retailerId: options.retailerId,
+          catalogUrl: endpointUrl,
           scanStatus: finalStatus,
-          nextPage: feed.nextPage,
+          nextPage: finalNextPage,
           nextCursor: feed.nextCursor,
           pagesFetchedDelta: 0,
           rawProductsDelta: 0,
           uniqueOffersDelta: 0,
           pageEtags: feed.pageEtags,
           boundaryProductIds: latestBoundaryIds,
-          lastError: feed.errorMessage,
+          lastError: finalErrorMessage,
           resumedMidScan: finalStatus === "EXHAUSTED" ? false : resumedMidScan,
           resumeStartPage: finalStatus === "EXHAUSTED" ? null : resumeStartPage,
           completed: finalStatus === "EXHAUSTED" || finalStatus === "EMPTY",
@@ -520,9 +557,28 @@ export async function runRetailerCatalogIngestion(
     }
   }
 
+  const returnPaginationStatus =
+    feed.blockedByAccessRestriction
+      ? "BLOCKED"
+      : feed.paginationStatus === "EXHAUSTED" && !reconciliationSucceeded
+        ? (reconcileErrorCode === "BUDGET_EXCEEDED" || reconcileErrorCode === null ? "CAPPED" : "INTERRUPTED")
+        : feed.paginationStatus;
+  const returnNextPage =
+    returnPaginationStatus !== "EXHAUSTED" && reconcileResumePage !== null
+      ? reconcileResumePage
+      : feed.nextPage;
+  const returnErrorMessage =
+    !reconciliationSucceeded && reconcileErrorMessage
+      ? reconcileErrorMessage
+      : feed.errorMessage;
+  const returnErrorCode =
+    !reconciliationSucceeded && reconcileErrorCode
+      ? reconcileErrorCode
+      : feed.errorCode ?? null;
+
   return {
     verification,
-    paginationStatus: feed.paginationStatus,
+    paginationStatus: returnPaginationStatus as PaginationStatus,
     effectivePageSize: feed.effectivePageSize,
     pagesFetched: feed.pagesFetched,
     notModifiedPages: feed.notModifiedPages,
@@ -534,18 +590,303 @@ export async function runRetailerCatalogIngestion(
     reconciledPages,
     checkpointInvalidated,
     resumedFromPage: resumedMidScan ? resumeStartPage : null,
-    nextPage: feed.nextPage,
+    nextPage: returnNextPage,
     nextCursor: feed.nextCursor,
     pageEtags: feed.pageEtags,
     boundaryProductIds: feed.boundaryProductIds,
-    errorMessage: feed.errorMessage,
-    errorCode: feed.errorCode ?? null,
+    errorMessage: returnErrorMessage,
+    errorCode: returnErrorCode,
     retryAfterMs: feed.retryAfterMs ?? null,
     blockedByAccessRestriction: feed.blockedByAccessRestriction,
     offers: feed.offers,
     offersProcessedCount: options.collectOffers === false ? offersProcessedCount : feed.offers.length,
     categoryCounts,
     gameCounts,
+    persistence,
+  };
+}
+
+export interface SubfeedBatchRunResult {
+  discoveredSubfeeds: number;
+  eligibleSubfeeds: number;
+  processedSubfeeds: number;
+  exhaustedSubfeeds: number;
+  remainingPendingSubfeeds: number;
+  allSubfeedsExhausted: boolean;
+  pagesFetched: number;
+  notModifiedPages: number;
+  offersProcessedCount: number;
+  errorCode: TcgHttpErrorCode | null;
+  errorMessage: string | null;
+  blockedByAccessRestriction: boolean;
+  retryAfterMs: number | null;
+  persistence: BatchPersistenceSummary;
+}
+
+/**
+ * Discovers Shopify collection sub-feeds and ingests them incrementally using
+ * independent per-subfeed checkpoints without delisting unseen inventory.
+ */
+export async function runShopifyCollectionSubfeedsIngestion(
+  entry: RetailerDirectoryEntry,
+  http: PoliteHttpClient,
+  shopify: ShopifyAdapter,
+  options: {
+    retailerId: string;
+    originUrl: string;
+    primaryEndpointUrl?: string;
+    currency: string | null;
+    pool: pg.Pool;
+    workerId: string;
+    pageSize: number;
+    maxPagesPerSubfeed: number;
+    refreshIntervalHours: number;
+    extractedAt?: string;
+    rediscover?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<SubfeedBatchRunResult> {
+  const checkedAt = options.extractedAt ?? new Date().toISOString();
+  const persistence = emptyPersistenceSummary();
+  let subfeeds = await loadCatalogSubfeeds(options.retailerId, options.pool);
+  let discoveredSubfeeds = 0;
+
+  if (subfeeds.length === 0 || options.rediscover) {
+    const rawFeeds = await discoverShopifyCollectionFeeds(http, options.originUrl, {
+      maxPages: 5,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    discoveredSubfeeds = rawFeeds.length;
+    const filtered = rawFeeds.filter(f => isEligibleTcgCollectionFeed(f.handle, f.title));
+    const chosen = filtered.length > 0 ? filtered : rawFeeds;
+    subfeeds = await upsertCatalogSubfeeds(options.retailerId, chosen, options.pool);
+  }
+
+  if (options.primaryEndpointUrl && !subfeeds.some(sf => sf.collectionHandle === "__root_head__")) {
+    await upsertCatalogSubfeeds(
+      options.retailerId,
+      [
+        {
+          endpointUrl: options.primaryEndpointUrl,
+          handle: "__root_head__",
+          title: "Primary catalog head pages",
+          productsCount: null,
+          fitsUnder25kLimit: true,
+        },
+      ],
+      options.pool,
+    );
+    subfeeds = await loadCatalogSubfeeds(options.retailerId, options.pool);
+  }
+
+  const refreshCutoffMs = Date.now() - options.refreshIntervalHours * 3_600_000;
+  const dueSubfeeds = subfeeds.filter(sf => {
+    if (sf.scanStatus === "BLOCKED") return false;
+    if (sf.scanStatus === "INTERRUPTED" && sf.lastError?.includes("HTTP 400") && !sf.fitsUnder25kLimit) {
+      return false;
+    }
+    if (sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY") {
+      return !sf.lastSyncedAt || sf.lastSyncedAt.getTime() < refreshCutoffMs;
+    }
+    return true;
+  });
+
+  let processedSubfeeds = 0;
+  let pagesFetched = 0;
+  let notModifiedPages = 0;
+  let offersProcessedCount = 0;
+  let lastErrorCode: TcgHttpErrorCode | null = null;
+  let lastErrorMessage: string | null = null;
+  let blockedByAccessRestriction = false;
+  let retryAfterMs: number | null = null;
+
+  for (const sf of dueSubfeeds) {
+    if (options.signal?.aborted) break;
+
+    const isRootHead = sf.collectionHandle === "__root_head__";
+    const effectiveSubPageSize = Math.min(250, Math.max(1, options.pageSize));
+    const rootPageCap = Math.max(1, Math.floor(25_000 / effectiveSubPageSize));
+    const restartCompleted = sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY";
+    const startPage = restartCompleted ? 1 : sf.nextPage;
+    const startCursor = restartCompleted ? null : sf.nextCursor;
+    const existingPageEtags = await loadCheckpointPageEtags(
+      options.retailerId,
+      sf.endpointUrl,
+      options.pool,
+    );
+    const seedProductIds = restartCompleted ? [] : sf.boundaryProductIds;
+    let latestBoundaryIds = [...seedProductIds];
+
+    const subfeedMaxPages = isRootHead
+      ? Math.min(Math.max(1, rootPageCap - startPage + 1), options.maxPagesPerSubfeed)
+      : options.maxPagesPerSubfeed;
+
+    const feedRes = await shopify.ingestFeed(entry, {
+      endpointUrl: sf.endpointUrl,
+      currency: options.currency,
+      maxPages: subfeedMaxPages,
+      pageSize: Math.min(250, Math.max(1, options.pageSize)),
+      startPage,
+      startCursor,
+      existingPageEtags,
+      seedProductIds,
+      collectionHint: sf.collectionTitle ?? sf.collectionHandle,
+      collectOffers: false,
+      extractedAt: checkedAt,
+      ...(options.signal ? { signal: options.signal } : {}),
+      onPage: async batch => {
+        offersProcessedCount += batch.offers.length;
+        if (batch.productIds.length > 0 && !batch.repeatedPageDetected) {
+          latestBoundaryIds = batch.productIds.slice(-10);
+        }
+        const client = await options.pool.connect();
+        let discard = false;
+        try {
+          await client.query("BEGIN");
+          const scheduledAt = new Date(Date.now() - 10 - batch.pageNumber);
+          const job = await createScrapeJob(
+            { retailerId: options.retailerId, targetUrl: batch.requestUrl, scheduledAt },
+            client,
+          );
+          const claim = await claimNextScrapeJob(
+            { workerId: options.workerId, retailerId: options.retailerId, jobId: job.id },
+            client,
+          );
+          if (!claim) throw new Error(`Failed to claim subfeed scrape job for ${batch.requestUrl}`);
+
+          const batchSummary = await persistTcgOfferBatchInTransaction(
+            {
+              retailerId: options.retailerId,
+              scrapeJobId: claim.id,
+              catalogScope: sf.endpointUrl,
+              scanGeneration: sf.scanGeneration,
+              checkedAt,
+              offers: batch.offers,
+              ...(batch.notModified ? { notModifiedOfferKeys: batch.cachedOfferKeys } : {}),
+            },
+            client,
+          );
+          const pageStatus = batch.hasMorePages
+            ? "IN_PROGRESS"
+            : batch.rawProductsCount === 0 && !batch.notModified
+              ? "EMPTY"
+              : "EXHAUSTED";
+          await updateCatalogSubfeedCheckpointInTransaction(
+            {
+              subfeedId: sf.id,
+              retailerId: options.retailerId,
+              endpointUrl: sf.endpointUrl,
+              scanStatus: pageStatus,
+              nextPage: batch.hasMorePages ? batch.pageNumber + 1 : batch.pageNumber,
+              pageSize: Math.min(250, Math.max(1, options.pageSize)),
+              nextCursor: batch.nextCursor,
+              pagesFetchedDelta: 1,
+              rawProductsDelta: batch.rawProductsCount,
+              uniqueOffersDelta: batch.offers.length,
+              boundaryProductIds: latestBoundaryIds,
+              lastError: null,
+              completed: pageStatus === "EXHAUSTED" || pageStatus === "EMPTY",
+              updatedPage: {
+                pageKey: batch.pageKey,
+                etag: batch.etag,
+                lastModified: batch.lastModified,
+                isLastPage: !batch.hasMorePages,
+                nextCursor: batch.nextCursor,
+                offerKeys: batch.notModified ? batch.cachedOfferKeys : batch.offers.map(o => o.offerKey),
+                notModified: batch.notModified,
+              },
+            },
+            client,
+          );
+          await finalizeScrapeJob(claim, client);
+          await client.query("COMMIT");
+          mergePersistenceSummary(persistence, batchSummary);
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => { discard = true; });
+          throw error;
+        } finally {
+          client.release(discard);
+        }
+      },
+    });
+
+    processedSubfeeds++;
+    pagesFetched += feedRes.pagesFetched;
+    notModifiedPages += feedRes.notModifiedPages;
+
+    const rootCompleted =
+      isRootHead &&
+      !feedRes.blockedByAccessRestriction &&
+      feedRes.errorCode !== "BUDGET_EXCEEDED" &&
+      (feedRes.paginationStatus === "EXHAUSTED" ||
+        (feedRes.paginationStatus === "CAPPED" && feedRes.nextPage > rootPageCap));
+    const finalSubStatus = feedRes.blockedByAccessRestriction
+      ? "BLOCKED"
+      : rootCompleted
+        ? "EXHAUSTED"
+        : feedRes.errorCode === "BUDGET_EXCEEDED"
+          ? "CAPPED"
+          : feedRes.paginationStatus;
+    await updateCatalogSubfeedCheckpointInTransaction(
+      {
+        subfeedId: sf.id,
+        retailerId: options.retailerId,
+        endpointUrl: sf.endpointUrl,
+        scanStatus: finalSubStatus,
+        nextPage: rootCompleted ? 1 : feedRes.nextPage,
+        pageSize: feedRes.effectivePageSize,
+        nextCursor: rootCompleted ? null : feedRes.nextCursor,
+        pagesFetchedDelta: 0,
+        rawProductsDelta: 0,
+        uniqueOffersDelta: 0,
+        boundaryProductIds: latestBoundaryIds,
+        lastError: feedRes.errorMessage,
+        completed: finalSubStatus === "EXHAUSTED" || finalSubStatus === "EMPTY",
+      },
+      options.pool,
+    );
+
+    if (feedRes.blockedByAccessRestriction) {
+      blockedByAccessRestriction = true;
+      lastErrorCode = feedRes.errorCode ?? "ANTI_BOT_BLOCKED";
+      lastErrorMessage = feedRes.errorMessage;
+      break;
+    }
+    if (feedRes.errorCode === "RATE_LIMITED" || (feedRes.retryAfterMs ?? 0) > 0) {
+      lastErrorCode = feedRes.errorCode ?? "RATE_LIMITED";
+      lastErrorMessage = feedRes.errorMessage;
+      retryAfterMs = feedRes.retryAfterMs ?? null;
+      break;
+    }
+    if (feedRes.errorCode === "BUDGET_EXCEEDED") {
+      lastErrorCode = "BUDGET_EXCEEDED";
+      lastErrorMessage = feedRes.errorMessage;
+      break;
+    }
+  }
+
+  const latestSubfeeds = await loadCatalogSubfeeds(options.retailerId, options.pool);
+  const remainingPendingSubfeeds = latestSubfeeds.filter(
+    sf => sf.scanStatus === "PENDING" || sf.scanStatus === "IN_PROGRESS" || sf.scanStatus === "CAPPED",
+  ).length;
+  const exhaustedSubfeeds = latestSubfeeds.filter(
+    sf => sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY",
+  ).length;
+
+  return {
+    discoveredSubfeeds,
+    eligibleSubfeeds: latestSubfeeds.length,
+    processedSubfeeds,
+    exhaustedSubfeeds,
+    remainingPendingSubfeeds,
+    allSubfeedsExhausted: latestSubfeeds.length > 0 && remainingPendingSubfeeds === 0,
+    pagesFetched,
+    notModifiedPages,
+    offersProcessedCount,
+    errorCode: lastErrorCode,
+    errorMessage: lastErrorMessage,
+    blockedByAccessRestriction,
+    retryAfterMs,
     persistence,
   };
 }

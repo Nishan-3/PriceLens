@@ -19,6 +19,7 @@ export interface PageEtagEntry {
   etag: string | null;
   lastModified: string | null;
   isLastPage?: boolean;
+  nextCursor?: string | null;
   offerKeys?: string[];
 }
 
@@ -156,6 +157,7 @@ export class ShopifyAdapter {
     const offersByKey = new Map<string, TcgOffer>();
     const seenProductIds = new Set<string>(options.seedProductIds ?? []);
     const pageEtags: Record<string, PageEtagEntry> = { ...(options.existingPageEtags ?? {}) };
+    const legacyCursorCache = Object.keys(pageEtags).some(key => key.startsWith("cursor:"));
     const productEnrichCache = new Map<string, TcgOffer[]>();
 
     let boundaryProductIds: string[] = [];
@@ -182,7 +184,8 @@ export class ShopifyAdapter {
       }
       const requestUrl = currentCursor ?? buildPagedUrl(options.endpointUrl, currentPage, pageSize);
       const pageKey = currentCursor ? `cursor:${currentCursor}` : `page:${currentPage}`;
-      const previousCache = pageEtags[pageKey];
+      const cached = pageEtags[pageKey];
+      const previousCache = legacyCursorCache && cached?.nextCursor === undefined ? undefined : cached;
 
       try {
         const result = await this.http.fetchJsonConditional<{ products?: ShopifyProductInput[] }>(requestUrl, {
@@ -193,7 +196,7 @@ export class ShopifyAdapter {
         });
 
         pagesFetched++;
-        const nextLink = parseNextLinkHeader(result.doc.linkHeader, requestUrl);
+        const nextLink = parseNextLinkHeader(result.doc.linkHeader, requestUrl) ?? (result.notModified ? previousCache?.nextCursor ?? null : null);
         if (nextLink) {
           usedContinuationToken = true;
         }
@@ -206,10 +209,11 @@ export class ShopifyAdapter {
             etag: result.doc.etag ?? previousCache?.etag ?? null,
             lastModified: result.doc.lastModified ?? previousCache?.lastModified ?? null,
             isLastPage,
+            nextCursor: nextLink,
             offerKeys: cachedOfferKeys,
           };
 
-          const hasMorePages = nextLink !== null || (!isLastPage && cachedOfferKeys.length > 0);
+          const hasMorePages = nextLink !== null || !isLastPage;
           if (options.onPage) {
             await options.onPage({
               pageNumber: currentPage,
@@ -270,24 +274,8 @@ export class ShopifyAdapter {
         const repeatedPageDetected = currentPage > 1 && newProductsOnPage.length === 0;
         if (repeatedPageDetected) {
           repeatedPagesDetected++;
-          paginationStatus = "EXHAUSTED";
-          if (options.onPage) {
-            await options.onPage({
-              pageNumber: currentPage,
-              pageKey,
-              requestUrl,
-              nextCursor: null,
-              notModified: false,
-              etag: result.doc.etag,
-              lastModified: result.doc.lastModified,
-              cachedOfferKeys: [],
-              rawProductsCount: 0,
-              productIds: pageProductIds,
-              repeatedPageDetected: true,
-              hasMorePages: false,
-              offers: [],
-            });
-          }
+          paginationStatus = "INTERRUPTED";
+          errorMessage = "Repeated catalog page without forward progress";
           break;
         }
 
@@ -346,6 +334,7 @@ export class ShopifyAdapter {
           etag: result.doc.etag,
           lastModified: result.doc.lastModified,
           isLastPage: reachedNaturalEnd,
+          nextCursor: nextLink,
           offerKeys: pageOffers.map(o => o.offerKey),
         };
 
@@ -386,18 +375,20 @@ export class ShopifyAdapter {
       } catch (error) {
         if (
           !stepDownTried &&
+          startPage === 1 && !currentCursor && Object.keys(pageEtags).length === 0 &&
           pageSize > 100 &&
           fetched === 0 &&
           error instanceof TcgHttpError &&
-          (error.code === "HTTP" || error.code === "SERVER" || error.code === "BODY_TOO_LARGE")
+          !error.retryAfter && (error.code === "HTTP" || error.code === "SERVER" || error.code === "BODY_TOO_LARGE")
         ) {
           stepDownTried = true;
           pageSize = 100;
+          fetched--;
           continue;
         }
         if (error instanceof TcgHttpError) {
           errorCode = error.code;
-          retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+          retryAfterMs = parseRetryAfterMs(error.retryAfter, Number.MAX_SAFE_INTEGER);
           if (isAccessRestrictionError(error.code)) {
             blockedByAccessRestriction = true;
           }
@@ -429,4 +420,64 @@ export class ShopifyAdapter {
       offers: [...offersByKey.values()],
     };
   }
+}
+
+export interface ShopifyCollectionFeed {
+  handle: string;
+  title: string;
+  endpointUrl: string;
+  productsCount: number | null;
+  fitsUnder25kLimit: boolean;
+}
+
+interface ShopifyCollectionsJsonResponse {
+  collections?: Array<{
+    handle?: string;
+    title?: string;
+    products_count?: number;
+  }>;
+}
+
+/**
+ * Discover collection-level `/collections/<handle>/products.json` sub-feeds
+ * for Shopify stores whose root `/products.json` exceeds the 25,000-product depth cap.
+ */
+export async function discoverShopifyCollectionFeeds(
+  http: PoliteHttpClient,
+  originUrl: string,
+  options: { maxPages?: number; signal?: AbortSignal } = {},
+): Promise<ShopifyCollectionFeed[]> {
+  const origin = new URL(originUrl).origin;
+  const maxPages = Math.max(1, Math.min(20, options.maxPages ?? 5));
+  const seenHandles = new Set<string>();
+  const feeds: ShopifyCollectionFeed[] = [];
+
+  for (let page = 1; page <= maxPages; page++) {
+    const url = `${origin}/collections.json?limit=250&page=${page}`;
+    const res = await http.fetchJsonConditional<ShopifyCollectionsJsonResponse>(url, {
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    const collections = res.data?.collections ?? [];
+    if (collections.length === 0) break;
+
+    for (const col of collections) {
+      const handle = col.handle?.trim();
+      if (!handle || handle === "all" || seenHandles.has(handle)) continue;
+      seenHandles.add(handle);
+      const count = typeof col.products_count === "number" && Number.isFinite(col.products_count)
+        ? col.products_count
+        : null;
+      if (count === 0) continue;
+      feeds.push({
+        handle,
+        title: col.title?.trim() || handle,
+        endpointUrl: `${origin}/collections/${encodeURIComponent(handle)}/products.json`,
+        productsCount: count,
+        fitsUnder25kLimit: count === null || count <= 25_000,
+      });
+    }
+    if (collections.length < 250) break;
+  }
+
+  return feeds;
 }

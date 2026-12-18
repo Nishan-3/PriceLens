@@ -117,7 +117,7 @@ export class WooCommerceAdapter {
             isLastPage,
             offerKeys: cachedOfferKeys,
           };
-          const hasMorePages = !isLastPage && cachedOfferKeys.length > 0;
+          const hasMorePages = !isLastPage;
           if (options.onPage) {
             await options.onPage({
               pageNumber: currentPage,
@@ -173,7 +173,8 @@ export class WooCommerceAdapter {
         const newIds = pageProductIds.filter(id => !seenProductIds.has(id));
         if (currentPage > 1 && newIds.length === 0) {
           repeatedPagesDetected++;
-          paginationStatus = "EXHAUSTED";
+          paginationStatus = "INTERRUPTED";
+          errorMessage = "Repeated catalog page without forward progress";
           break;
         }
 
@@ -263,7 +264,7 @@ export class WooCommerceAdapter {
       } catch (error) {
         if (error instanceof TcgHttpError) {
           errorCode = error.code;
-          retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+          retryAfterMs = parseRetryAfterMs(error.retryAfter, Number.MAX_SAFE_INTEGER);
           if (isAccessRestrictionError(error.code)) {
             blockedByAccessRestriction = true;
           }

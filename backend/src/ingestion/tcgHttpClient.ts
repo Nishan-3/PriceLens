@@ -114,6 +114,7 @@ export interface HttpClientMetrics {
   requestsSent: number;
   responses2xx: number;
   responses304: number;
+  failedRequests: number;
   retriesCount: number;
   rateLimitWaitMs: number;
   bytesDownloaded: number;
@@ -402,6 +403,7 @@ export class PoliteHttpClient {
     requestsSent: 0,
     responses2xx: 0,
     responses304: 0,
+    failedRequests: 0,
     retriesCount: 0,
     rateLimitWaitMs: 0,
     bytesDownloaded: 0,
@@ -453,6 +455,7 @@ export class PoliteHttpClient {
       requestsSent: 0,
       responses2xx: 0,
       responses304: 0,
+    failedRequests: 0,
       retriesCount: 0,
       rateLimitWaitMs: 0,
       bytesDownloaded: 0,
@@ -542,9 +545,8 @@ export class PoliteHttpClient {
         return parsed;
       }
     } catch (error) {
-      if (error instanceof TcgHttpError && isAccessRestrictionError(error.code)) {
-        throw error;
-      }
+      // A missing robots file permits normal crawling. A failed policy check does not.
+      if (!(error instanceof TcgHttpError) || (error.status !== 404 && error.status !== 410)) throw error;
     }
     this.robotsCache.set(origin, null);
     return null;
@@ -706,6 +708,7 @@ export class PoliteHttpClient {
             body,
           };
         } catch (cause) {
+          this.metrics.failedRequests++;
           if (cause instanceof TcgHttpError) throw cause;
           this.metrics.transientErrors++;
           const timedOut = controller.signal.aborted;
@@ -755,6 +758,9 @@ export class PoliteHttpClient {
         ) {
           throw error;
         }
+        const retryAfterMs = parseRetryAfterMs(error.retryAfter, Number.MAX_SAFE_INTEGER);
+        // Return long provider cooldowns to the scheduler instead of retrying early.
+        if (retryAfterMs !== null && retryAfterMs > maxWaitMs) throw error;
         attempt++;
         this.metrics.retriesCount++;
         const expMs = Math.min(maxWaitMs, baseDelayMs * 2 ** (attempt - 1));
@@ -762,7 +768,6 @@ export class PoliteHttpClient {
         const jitteredMs = Math.round(
           Math.min(maxWaitMs, Math.max(0, expMs - jitterSpan + randomFn() * 2 * jitterSpan)),
         );
-        const retryAfterMs = parseRetryAfterMs(error.retryAfter, maxWaitMs);
         const waitMs = Math.max(jitteredMs, retryAfterMs ?? 0);
         const host = normalizeHost(new URL(error.url).hostname);
         this.bumpHostCooldown(host, waitMs);
