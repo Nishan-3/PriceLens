@@ -857,6 +857,20 @@ try {
   assert.equal(pre014Batch.pendingReasons["ambiguous_set_identity_collision"], 1);
 
   applySqlFile(psql, baseUrl, schema, "migrations/014_prevent_tcg_set_collisions.sql");
+
+  // 015 only sets listings autovacuum storage parameters; down resets them; up re-applies.
+  const listingsOptions = async () => (await pool.query<{ opts: string[] | null }>(
+    `SELECT c.reloptions AS opts FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relname = 'listings' AND n.nspname = current_schema()`,
+  )).rows[0]?.opts ?? null;
+  applySqlFile(psql, baseUrl, schema, "migrations/015_listings_autovacuum.sql");
+  assert.ok((await listingsOptions())?.includes("autovacuum_vacuum_scale_factor=0.02"));
+  applySqlFile(psql, baseUrl, schema, "migrations/rollback/015_listings_autovacuum.down.sql");
+  assert.equal(await listingsOptions(), null);
+  applySqlFile(psql, baseUrl, schema, "migrations/015_listings_autovacuum.sql");
+  assert.ok((await listingsOptions())?.includes("autovacuum_vacuum_threshold=10000"));
+  console.log("PASS migration 015 sets, resets and re-applies listings autovacuum thresholds");
+
   const post014Batch = await persistTcgOfferBatchInTransaction(
     {
       retailerId: baxterRetailer.id,
