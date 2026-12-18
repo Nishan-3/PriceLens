@@ -19,6 +19,7 @@ const {
   collectSchedulerMonitoringSnapshot,
   computeJitteredBackoffSeconds,
   configureRetailerRefreshPolicy,
+  effectiveRefreshPageSize,
   loadRetailerRefreshCandidates,
   runAutomatedRefreshScheduler,
   runPriceRefreshCycle,
@@ -134,6 +135,14 @@ async function seedRetailer(name: string, slug: string, intervalHours = 24): Pro
 }
 
 async function runTests(): Promise<void> {
+  // Only the adapter's step-down size is a learned retailer limit; operator/sitemap values are ignored.
+  assert.equal(effectiveRefreshPageSize(null, 250), 250);
+  assert.equal(effectiveRefreshPageSize(100, 250), 100);
+  assert.equal(effectiveRefreshPageSize(20, 250), 250);
+  assert.equal(effectiveRefreshPageSize(5, 250), 250);
+  assert.equal(effectiveRefreshPageSize(100, 50), 50);
+  console.log("PASS refresh page size ignores stale operator/sitemap values and keeps adaptive step-down");
+
   await setupIsolatedSchema();
 
   // 1. Verify jittered exponential backoff math
@@ -555,6 +564,28 @@ async function runTests(): Promise<void> {
   assert.deepEqual(cycles, [1, 2]);
   assert.equal(daemon.aborted, true);
   assert.equal(daemon.cycles.length, 0);
+
+  // Backlog-aware pacing: with due retailers left unselected, the shorter backlog pause applies;
+  // with no backlog the configured interval is kept.
+  await seedRetailer("Backlog Shop A", "backlog-a", 24);
+  await seedRetailer("Backlog Shop B", "backlog-b", 24);
+  const pauses: number[] = [];
+  const dueSeen: { due: number; planned: number }[] = [];
+  await runAutomatedRefreshScheduler({
+    pool, httpClient, dryRun: true, cycles: 2, maxRetailers: 1, intervalSeconds: 300, backlogIntervalSeconds: 7,
+    retailerSlugs: ["backlog-a", "backlog-b"],
+    onCycleComplete: ({ summary }) => dueSeen.push({ due: summary.dueRetailersTotal, planned: summary.plannedCount }),
+    sleep: async ms => { pauses.push(ms); },
+  });
+  assert.ok(dueSeen[0]!.due > dueSeen[0]!.planned, `fixture must have a backlog: ${JSON.stringify(dueSeen)}`);
+  assert.deepEqual(pauses, [7000]);
+  const noBacklogPauses: number[] = [];
+  await runAutomatedRefreshScheduler({
+    pool, httpClient, dryRun: true, cycles: 2, retailerSlug: "small-overdue", intervalSeconds: 300, backlogIntervalSeconds: 7,
+    sleep: async ms => { noBacklogPauses.push(ms); },
+  });
+  assert.deepEqual(noBacklogPauses, [300000]);
+  console.log("PASS backlog-aware pacing shortens the pause only while due retailers remain queued");
 
   // Daemon failure tolerance: a transient DB failure is reported and retried; a persistent one
   // is rethrown at the cap so the supervisor restarts the process.

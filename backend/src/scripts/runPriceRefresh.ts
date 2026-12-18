@@ -23,6 +23,9 @@ const executeLive = args.includes("--execute");
 const daemonMode = args.includes("--daemon");
 const cyclesArg = args.includes("--cycles") ? intFlag("--cycles", 1) : daemonMode ? Number.POSITIVE_INFINITY : 1;
 const intervalSeconds = intFlag("--interval-seconds", 300, 0);
+// While due retailers are still queued, wait this long instead of the full interval. Each host is
+// still paced by its own 5-minute partial-refresh delay and per-retailer request budget.
+const backlogIntervalSeconds = Math.min(intervalSeconds, intFlag("--backlog-interval-seconds", 60, 0));
 const maxRuntimeSeconds = args.includes("--max-runtime-seconds") ? intFlag("--max-runtime-seconds", 3600) : undefined;
 const retailerSlug = stringFlag("--retailer");
 const retailerSlugsRaw = stringFlag("--retailers");
@@ -94,6 +97,7 @@ try {
         console.log(JSON.stringify({
           event: "refresh_cycle", at: new Date().toISOString(), cycle, durationMs, offersPerSecond, httpFailureRate,
           processedJobs: summary.processedJobs, partialJobs: summary.partialJobs,
+          dueRetailers: summary.dueRetailersTotal, selectedRetailers: summary.plannedCount,
           failedJobs: summary.failedJobs, rateLimitedJobs: summary.rateLimitedJobs, pausedRetailers: summary.pausedRetailers,
           requestsSent: sum(r => r.requestsSent), failedRequests: sum(r => r.failedRequests), http304: sum(r => r.http304Count),
           offersProcessed: sum(r => r.offersProcessed), priceHistoryWritten: sum(r => r.priceHistoryWritten),
@@ -109,6 +113,7 @@ try {
         }));
       } } : {}),
       intervalSeconds,
+      ...(daemonMode ? { backlogIntervalSeconds } : {}),
       ...(maxRuntimeSeconds !== undefined ? { maxRuntimeSeconds } : {}),
       ...(retailerSlug !== undefined ? { retailerSlug } : {}),
       ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),

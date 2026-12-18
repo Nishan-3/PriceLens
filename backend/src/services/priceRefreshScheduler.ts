@@ -5,7 +5,7 @@ import {
   type PlatformType,
 } from "../ingestion/platformDetector.js";
 import type { RetailerDirectoryEntry } from "../ingestion/retailerDirectory.js";
-import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
+import { SHOPIFY_STEP_DOWN_PAGE_SIZE, ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
 import {
   runRetailerCatalogIngestion,
   runShopifyCollectionSubfeedsIngestion,
@@ -104,6 +104,8 @@ export interface PriceRefreshCycleSummary {
   aborted: boolean;
   recoveredExpiredJobs: number;
   plannedCount: number;
+  /** Retailers due this cycle before the maxRetailers cut-off; above plannedCount means a backlog. */
+  dueRetailersTotal: number;
   enqueuedJobs: number;
   reclaimedPendingJobs: number;
   duplicateJobsPrevented: number;
@@ -149,6 +151,16 @@ export interface RetailerRefreshPolicyUpdate {
   refreshMaxRequests?: number | null;
   refreshMaxConcurrency?: number;
   clearPause?: boolean;
+}
+
+/**
+ * Page size for a scheduled refresh. Only the adapter's step-down size is a learned retailer limit;
+ * smaller stored values came from operator flags or sitemap URL budgets and would otherwise shrink
+ * every later scan (36 Shopify retailers were stuck at 20 products per request).
+ */
+export function effectiveRefreshPageSize(storedPageSize: number | null, defaultPageSize: number): number {
+  const learned = storedPageSize === SHOPIFY_STEP_DOWN_PAGE_SIZE ? storedPageSize : null;
+  return Math.min(learned ?? defaultPageSize, defaultPageSize);
 }
 
 export function computeJitteredBackoffSeconds(
@@ -633,9 +645,8 @@ export async function runPriceRefreshCycle(
   const enableShopifySubfeeds = options.enableShopifySubfeeds !== false;
   const now = nowFn();
   const fullPlan = candidates.map(c => evaluateCandidatePlan(c, now, force, enableShopifySubfeeds));
-  const dueEntries = fullPlan
-    .filter(p => p.action === "ENQUEUE" || p.action === "RECLAIM_PENDING")
-    .slice(0, maxRetailers);
+  const allDueEntries = fullPlan.filter(p => p.action === "ENQUEUE" || p.action === "RECLAIM_PENDING");
+  const dueEntries = allDueEntries.slice(0, maxRetailers);
   const candidateById = new Map(candidates.map(c => [c.retailerId, c]));
 
   const summary: PriceRefreshCycleSummary = {
@@ -643,6 +654,7 @@ export async function runPriceRefreshCycle(
     aborted: Boolean(options.signal?.aborted),
     recoveredExpiredJobs,
     plannedCount: dueEntries.length,
+    dueRetailersTotal: allDueEntries.length,
     enqueuedJobs: 0,
     reclaimedPendingJobs: 0,
     duplicateJobsPrevented: 0,
@@ -832,7 +844,7 @@ export async function runPriceRefreshCycle(
             currency: candidate.discoveryCurrency,
             pool,
             workerId: claim.workerId,
-            pageSize: Math.min(candidate.preferredPageSize ?? defaultPageSize, defaultPageSize),
+            pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize),
             maxPagesPerSubfeed: maxPagesPerRetailer,
             refreshIntervalHours: candidate.refreshIntervalHours,
             extractedAt: nowFn().toISOString(),
@@ -928,7 +940,7 @@ export async function runPriceRefreshCycle(
           cachedDiscovery: toCachedDiscovery(candidate),
           skipDiscoveryIfCached: true,
           maxPages: maxPagesPerRetailer,
-          pageSize: Math.min(candidate.preferredPageSize ?? defaultPageSize, defaultPageSize),
+          pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize),
           preserveExistingInventory: true,
           collectOffers: false,
           extractedAt: nowFn().toISOString(),
@@ -1210,6 +1222,12 @@ export interface SchedulerMonitoringSnapshot {
 export interface AutomatedRefreshOptions extends PriceRefreshSchedulerOptions {
   cycles?: number;
   intervalSeconds?: number;
+  /**
+   * Pause used instead of intervalSeconds while due retailers were left unselected by the last
+   * cycle. Per-host pacing is unaffected: a partially refreshed retailer is not due again for
+   * 5 minutes, and per-retailer request budgets still apply. Unset keeps a fixed interval.
+   */
+  backlogIntervalSeconds?: number;
   maxRuntimeSeconds?: number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onCycleComplete?: (entry: {
@@ -1401,11 +1419,15 @@ export async function runAutomatedRefreshScheduler(
       break;
     }
     if (cycle >= maxCycles) break;
-    if (maxRuntimeMs !== null && Date.now() - startMs + intervalMs >= maxRuntimeMs) {
+    const hasBacklog = summary.dueRetailersTotal > summary.plannedCount;
+    const pauseMs = hasBacklog && options.backlogIntervalSeconds !== undefined
+      ? Math.max(0, Math.floor(options.backlogIntervalSeconds * 1000))
+      : intervalMs;
+    if (maxRuntimeMs !== null && Date.now() - startMs + pauseMs >= maxRuntimeMs) {
       break;
     }
 
-    await sleep(intervalMs, options.signal);
+    await sleep(pauseMs, options.signal);
   }
 
   report.totalDurationMs = Date.now() - startMs;

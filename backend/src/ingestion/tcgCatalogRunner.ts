@@ -28,8 +28,7 @@ import {
   ShopifyAdapter,
   type PageEtagEntry,
   type PaginationStatus,
-  type ShopifyPageBatch,
-} from "./shopifyAdapter.js";
+  type ShopifyPageBatch, SHOPIFY_STEP_DOWN_PAGE_SIZE } from "./shopifyAdapter.js";
 import type { PoliteHttpClient, TcgHttpErrorCode } from "./tcgHttpClient.js";
 import { WooCommerceAdapter } from "./woocommerceAdapter.js";
 
@@ -409,7 +408,11 @@ export async function runRetailerCatalogIngestion(
       feed.blockedByAccessRestriction
         ? { ...verification, status: "BLOCKED", reason: feed.errorMessage ?? "Blocked during feed pagination" }
         : verification,
-      feed.effectivePageSize,
+      // Persist a page size only when the adapter stepped down after a server rejection. Operator
+      // flags (e.g. --page-size 20) and sitemap URL budgets are per-run choices, not retailer limits.
+      feed.effectivePageSize < options.pageSize && feed.effectivePageSize === SHOPIFY_STEP_DOWN_PAGE_SIZE
+        ? feed.effectivePageSize
+        : null,
       options.pool,
     );
     persistence.dbStatements++;
@@ -680,8 +683,14 @@ export async function runShopifyCollectionSubfeedsIngestion(
   }
 
   const refreshCutoffMs = Date.now() - options.refreshIntervalHours * 3_600_000;
+  // Collections stored before the merchandise exclusions grew (toys, puzzles, scents...) are skipped
+  // at schedule time too, unless the retailer has no eligible collection to fall back on.
+  const isEligibleSubfeed = (sf: (typeof subfeeds)[number]) =>
+    sf.collectionHandle === "__root_head__" || isEligibleTcgCollectionFeed(sf.collectionHandle ?? "", sf.collectionTitle ?? "");
+  const hasEligibleSubfeed = subfeeds.some(sf => sf.collectionHandle !== "__root_head__" && isEligibleSubfeed(sf));
   const dueSubfeeds = subfeeds.filter(sf => {
     if (sf.scanStatus === "BLOCKED") return false;
+    if (hasEligibleSubfeed && !isEligibleSubfeed(sf)) return false;
     if (sf.scanStatus === "INTERRUPTED" && sf.lastError?.includes("HTTP 400") && !sf.fitsUnder25kLimit) {
       return false;
     }

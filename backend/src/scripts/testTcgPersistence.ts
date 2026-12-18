@@ -22,7 +22,10 @@ import {
   updateCatalogSubfeedCheckpointInTransaction,
   persistTcgOfferInTransaction,
   isCandidateTcgItemCompatible,
+  isEligibleTcgCollectionFeed,
+  loadCatalogSubfeeds,
   persistTcgOfferBatchInTransaction,
+  upsertCatalogSubfeeds,
   selectCompatibleTcgItem,
 } from "../services/tcgPersistenceService.js";
 
@@ -929,6 +932,23 @@ try {
   assert.equal(duressItems.rows[0]?.cnt, 1, "set-name alias under the same code reuses one canonical item");
   await finalizeScrapeJob(aliasClaim, pool);
   console.log("PASS same-code set-name aliases match one canonical item; duplicates resolve by canonical key");
+
+  // Sub-feeds: merchandise collections are ineligible, and never-synced feeds run largest first.
+  for (const handle of ["toys", "plush-1", "puzzles", "fidget-toys", "lego", "scents", "springbok", "word-games"]) {
+    assert.equal(isEligibleTcgCollectionFeed(handle, handle), false, handle);
+  }
+  for (const handle of ["mtg-singles-instock", "pokemon-sealed", "one-piece-single", "yu-gi-oh", "lorcana-singles"]) {
+    assert.equal(isEligibleTcgCollectionFeed(handle, handle), true, handle);
+  }
+  await upsertCatalogSubfeeds(baxterRetailer.id, [5, 4000, null, 600].map((count, i) => ({
+    handle: `order-test-${i}`, title: `Order test ${i}`, endpointUrl: `${endpointUrl}/collections/order-test-${i}/products.json`,
+    productsCount: count, fitsUnder25kLimit: true,
+  })), pool);
+  const ordered = (await loadCatalogSubfeeds(baxterRetailer.id, pool))
+    .filter(sf => sf.collectionHandle?.startsWith("order-test-"))
+    .map(sf => sf.collectionHandle);
+  assert.deepEqual(ordered, ["order-test-1", "order-test-3", "order-test-0", "order-test-2"]);
+  console.log("PASS sub-feed eligibility excludes merchandise and never-synced feeds run largest first");
 
   // The 014 down migration refuses (atomically) while distinct List/original items would collide.
   assert.throws(() => applySqlFile(psql, baseUrl, schema, "migrations/rollback/014_prevent_tcg_set_collisions.down.sql"));

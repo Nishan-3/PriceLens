@@ -1013,7 +1013,7 @@ export async function updateCatalogCheckpointInTransaction(
 }
 
 const EXCLUDED_COLLECTION_HANDLE_PATTERN =
-  /^(all|frontpage|new-arrivals|sale|featured-products|on-special|events|gift-cards?|jewelry)$|\b(shirt|shirts|hoodie|hoodies|apparel|clothing|paint|paints|glue|basing|miniatures|warhammer|board-?games?|role-?playing|rpg|dice|sleeves?|deck-?box|playmats?|binders?|folios?|supplies|accessories|toploader)\b/i;
+  /^(all|frontpage|new-arrivals|sale|featured-products|on-special|events|gift-cards?|jewelry)$|\b(shirt|shirts|hoodie|hoodies|apparel|clothing|paint|paints|glue|basing|miniatures|warhammer|board-?games?|role-?playing|rpg|dice|sleeves?|deck-?box|playmats?|binders?|folios?|supplies|accessories|toploader|toys?|plush(?:ies)?|puzzles?|lego|fidget|scents?|candles?|springbok|ravensburger|word-?games?)\b/i;
 
 export function isEligibleTcgCollectionFeed(handle: string, title: string): boolean {
   const combined = `${handle} ${title}`;
@@ -1125,7 +1125,9 @@ export async function loadCatalogSubfeeds(
                 ELSE 4
               END ASC,
               last_synced_at ASC NULLS FIRST,
-              reported_products_count ASC NULLS LAST,
+              -- Largest collections first: one full 250-product page covers far more unique
+              -- inventory than page 1 of a small, overlapping collection.
+              reported_products_count DESC NULLS LAST,
               id ASC`,
     [retailerId],
   );

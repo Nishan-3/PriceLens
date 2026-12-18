@@ -13,6 +13,9 @@ import {
   type TcgHttpErrorCode,
 } from "./tcgHttpClient.js";
 
+/** Page size the adapter falls back to after a server rejects a full page; the only learned page size. */
+export const SHOPIFY_STEP_DOWN_PAGE_SIZE = 100;
+
 export type PaginationStatus = "EXHAUSTED" | "CAPPED" | "INTERRUPTED" | "EMPTY";
 
 export interface PageEtagEntry {
@@ -376,13 +379,13 @@ export class ShopifyAdapter {
         if (
           !stepDownTried &&
           startPage === 1 && !currentCursor && Object.keys(pageEtags).length === 0 &&
-          pageSize > 100 &&
+          pageSize > SHOPIFY_STEP_DOWN_PAGE_SIZE &&
           fetched === 0 &&
           error instanceof TcgHttpError &&
           !error.retryAfter && (error.code === "HTTP" || error.code === "SERVER" || error.code === "BODY_TOO_LARGE")
         ) {
           stepDownTried = true;
-          pageSize = 100;
+          pageSize = SHOPIFY_STEP_DOWN_PAGE_SIZE;
           fetched--;
           continue;
         }
