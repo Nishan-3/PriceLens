@@ -1652,3 +1652,13 @@ Backup: a 190,927,905-byte custom-format dump took 19.8 s, with SHA-256 verified
 ### 2026-12-18 freshness throughput fix (commits db566b0, 6b85d52, 3ee8b98)
 
 Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33Z to 22:04Z (about 94k per hour, page size 20 for 41 retailers and a fixed 300 s cadence). After the fix they were 241,408 from 22:04:40Z to 22:24:13Z (about 740k per hour, page size 250, backlog-aware 60 s cadence), with 0 failed requests and 0 rate limits. 24-hour freshness went from 85.19% to 88.09%. Per 15 jobs, gamers-grove went from 14 to 13,625 refreshed listings and dragon-egg from 1,021 to 18,293. The full-database dump took 22 s and the restore 111 s. The LIST/PLIST rehearsal re-matched 3,977 listings, with 0 ambiguous, an exact rollback of 3,977/3,977 and an unchanged history fingerprint. API at concurrency 8 (400 requests) under the heavier ingestion: 35.8 and 47.9 req/s, p95 1,330 ms and 834 ms, 400/400 OK. Previously this was 90.6 req/s and p95 425 ms with lighter ingestion. Sustained ≥95% freshness and the 72-hour soak remain unmeasured.
+
+### 2026-12-18 identity repair and API optimization (commits 50e3658, 5d836f7, a5a150b)
+
+- *Identity:* LIST/PLIST remediation re-matched 3,952 listings (identity-exact, 0 ambiguous; rehearsed rollback 3,952/3,952). Dump 24 s, restore 138 s.
+- *Vacuum:* `listings` VACUUM took 10 s and cut heap fetches from 63,279 to 0.
+- *Query timings:* in-stock price_asc search 717 ms (dead tuples) → 396 ms (vacuumed) → 141 ms (cheapest-first path). Deep page 100 285 → 168 ms.
+- *Mixed API at concurrency 8, 400 requests, live ingestion:* p95 834–1,330 ms → 330–374 ms, 35.8–47.9 → 100–114 req/s, 400/400 OK.
+- *Parity:* 377 comparisons, 0 differences.
+- *Freshness:* 672,944 unique listings refreshed in 46 minutes after the scheduling fix (about 867k per hour). Freshness was 91.76% at 22:53Z. Sustained ≥95% and the 72-hour soak remain unmeasured.
+- *Conditional requests:* 9 HTTP 304s in 1,290 requests.

@@ -160,3 +160,16 @@ Details and evidence are in [INDEPENDENT_AUDIT_REPORT.md §14](INDEPENDENT_AUDIT
 | Price history | 3,119,749 rows. Append-only; no rows mutated by this work |
 
 Details are in [INDEPENDENT_AUDIT_REPORT.md §15](INDEPENDENT_AUDIT_REPORT.md).
+
+## I. LIST/PLIST remediation (executed 2026-12-18)
+
+| Check | Result |
+|---|---|
+| Backup | `pricelens_pre_plist_remediation_20261218T223333Z.dump`, SHA-256 verified, restore-tested (identical fingerprints) |
+| Re-matched | 3,952 listings to PLST; identity-exact 3,952/3,952; 0 ambiguous; 0 concurrent changes |
+| Rollback | Rehearsed on the restored copy: 3,952/3,952 exact |
+| Preserved | 70 unknown-condition PENDING; 405 "The List Reprints"; all 311 alias items |
+| Price history | 3,194,179 pre-existing rows hash-identical; new rows are 213,440 first observations and 9,501 real changes, with 0 redundant |
+| References | 0 dangling variants; 0 alias items with active matches; 0 PLST duplicates |
+
+Details are in [INDEPENDENT_AUDIT_REPORT.md §16](INDEPENDENT_AUDIT_REPORT.md).

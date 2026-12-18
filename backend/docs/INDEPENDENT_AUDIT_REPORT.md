@@ -370,3 +370,71 @@ One further attempt aborted when a benchmark `EXPLAIN ANALYZE` hit the 15 s stat
 - latency of the price-sorted search under ingestion load;
 - artwork-label synonyms;
 - laptop-hosted supervision.
+
+## 16. Identity repair, API optimization and release preparation (2026-12-18, commits 50e3658, 5d836f7, a5a150b)
+
+**LIST/PLIST → PLST (authorized; executed live).**
+- *Backup:* `backups/pricelens_pre_plist_remediation_20261218T223333Z.dump` (208,057,850 bytes; SHA-256 `6831bdf2023efcaf2627629dc3947c9fc1934534cf95e96e575305eb211fedf2`, verified). It restored into `pricelens_restore_plist` in 138 s with identical constraints (345), indexes (71), triggers (4), functions (38) and price-history fingerprint (3,194,179 rows).
+- *Cohort:* recomputed from live data. 4,022 ledger rows (`backups/plist-alias-ledger-live-20261218.jsonl`); 10 listings had already been re-normalized by the daemon after the dump.
+- *Rehearsal on the restored copy:* 3,952 executed; every move preserved game, normalized name, collector number, finish and language, and landed on a PLST "The List" item. Rollback restored 3,952/3,952 exactly, and the history hash was unchanged.
+- *Live run:* the daemon was drained (SIGTERM, exit 0, 0 RUNNING jobs). Simulate, then execute with a journal (`backups/plist-alias-live-journal-*.jsonl`, SHA-256 `cd6da946…ac1c20`). The listing row guard (`FOR UPDATE` plus a row-version check) reported 0 concurrent changes.
+- *Live results:*
+
+| Check | Result |
+|---|---|
+| Listings journaled | 3,952 (3,912 changed variant; 40 were already on PLST and needed only a field update) |
+| Ambiguous | 0 |
+| Kept PENDING (unknown condition) | 70 |
+| "The List Reprints" | 405 untouched |
+| Identity-exact moves | 3,952 / 3,952 |
+| Alias items with active matches | 0 |
+| PLST identity duplicates | 0 |
+| Dangling variants | 0 |
+| Alias rollups with offers | 0 |
+| Pre-existing history (3,194,179 rows) | hash identical |
+
+  All 311 alias items are retained, so no canonical record was deleted. The daemon was restarted afterwards.
+
+**API performance under live ingestion.**
+- *Root causes (measured):*
+  1. `listings` held 369,812 dead tuples. The last autovacuum was 5 h old, because the default threshold is about 650k and the daemon now produces about 430k per hour with 0 HOT updates. The price search's index-only scan made 63,279 heap fetches. A manual `VACUUM (ANALYZE) listings` (10 s, non-blocking) took it from 717 to 396 ms.
+  2. The in-stock `price_asc` search aggregated all 234k fresh listings to rank about 94k items for 20 results.
+  3. Deep pages sorted every item's full row and spilled to disk.
+- *Locking:* wait-event sampling during the benchmark showed CPU and I/O only, with no lock waits.
+- *Fixes:*
+  - an exact, provable cheapest-first `price_asc` path with an automatic fallback to the full aggregate;
+  - narrow-key ranking for default and name sorts;
+  - migration 015 (listings autovacuum thresholds), **prepared and tested, not applied**: up/down/up on the full copy, and in the CI chain 001–015.
+- *Parity:* 165 live fast-vs-full comparisons in one REPEATABLE READ snapshot (forced fallbacks included), 152 old-vs-new code comparisons on the static copy across all sorts, markets and text search, and a 60-case fixture test. All identical.
+- *Results at concurrency 8 with 400 requests, all 200 OK:*
+
+| Run | p95 | Requests per second |
+|---|---|---|
+| Before | 834–1,330 ms | 35.8–47.9 |
+| After vacuum and price path | 465 ms / 294 ms | 86.3 / 123.0 |
+| After deep-page fix | 374 ms / 330 ms | 100.1 / 114.1 |
+
+  Sequential p95: price search 122–139 ms (was 360), deep page 100 about 164–168 ms (was 304–320), name search 26–30 ms, detail, offers and history under 10 ms. Ingestion was unaffected (the changes are read-only).
+
+**Correction to §15.** "`http304` stayed 0 … these Shopify endpoints do not answer conditional requests" was wrong. Probes show these stores return weak ETags and answer `If-None-Match` with 304. The daemon sends stored validators (3,958 stored page ETags) and has received 9 304s in 1,290 requests. The low rate is explained by validators recorded at page size 20 becoming invalid after the page-size fix, and by 250-product pages rarely being entirely unchanged. Write avoidance comes mainly from unchanged-snapshot skipping (298,082 offers).
+
+**Freshness.**
+- *Throughput:* 672,944 unique listings were refreshed in the 46 minutes after the fix (about 867k per hour; 461,495 in the last 30 minutes).
+- *Fairness:* 40 retailers were served. The due backlog fell from 70 to 46.
+- *Failures:* 4 of 911 jobs failed, 30 of 963 requests failed, with 0 rate limits and 0 access denials.
+- *Coverage:* the denominator rose to 3.05M through 0-duplicate new offers (anubis +156k, baxters +63k, gamers-grove +57k).
+- *History:* the 222,941 rows written in that window comprise 213,440 first observations and 9,501 real changes, with 0 identical to the previous observation.
+- *Freshness readings:* 86.23% → 88.99% → 91.00% in pre-arm samples, and 91.76% at 22:53Z. The clean soak has not armed.
+
+**Storage.**
+- The live database is 5.5 GB (listings 4.5 GB, of which 2.1 GB is indexes; price_history 687 MB at about 210 bytes per row).
+- Disposable databases total 11.6 GB: `pricelens_plist_rehearsal` 3.8 GB (superseded), `pricelens_restore_verify` 3.7 GB (pre-014, superseded) and `pricelens_restore_plist` 4.1 GB (current rollback copy).
+- `backups/` holds 1.0 GB in 8 dumps, and 734 GiB of disk is free.
+- *Recommendation (nothing deleted):*
+  - keep `pricelens_pre_plist_remediation_*`, `pricelens_pre_014_*`, `pricelens_restore_plist` and the live journals until the clean soak passes;
+  - after approval, drop the two superseded disposable databases and archive or remove the pre-2026-12-18 dumps and `pricelens_pre_plist_rehearsal_*`;
+  - no history retention change is needed: all new rows are first observations or real changes.
+
+**Daemon resources.** About 54–152 MB RSS and near-zero CPU between cycles. Samplers use about 10 MB. Host memory is tight (low free pages, cumulative swap-outs).
+
+**Git.** No tracked credentials beyond the CI throwaway container password and the `.env.example` placeholder. Backups, logs, `.metrics` and `data/` are untracked. `docs/independent-audit/remediation-ledger-20261218.jsonl` (20 MB of listing records) is tracked from an earlier commit; dropping it from history requires a rewrite and needs approval.
