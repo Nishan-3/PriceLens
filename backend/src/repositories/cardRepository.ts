@@ -1456,6 +1456,11 @@ export async function findCardOfferCandidates(
     `l.is_active = TRUE`,
     `r.is_active = TRUE`,
     marketListingSqlPredicate(market, "r", "l"),
+    // Persistence keeps placeholder-priced offers inactive; this also hides rows stored before 016.
+    `NOT EXISTS (
+       SELECT 1 FROM retailer_price_placeholders pp
+       WHERE pp.retailer_id = l.retailer_id AND pp.currency = l.latest_currency AND pp.price_cents = l.latest_price_cents
+     )`,
   ];
 
   if (query.variantId !== undefined) {
@@ -1736,6 +1741,13 @@ export async function findCardPriceHistory(
     `l.listing_domain = 'TCG'`,
     `r.is_active = TRUE`,
     marketHistorySqlPredicate(market, "r", "ph"),
+    // Raw observations are kept as evidence, but only valid prices are public history: zero prices
+    // and confirmed retailer placeholders (migration 016) are excluded before deltas are computed.
+    `ph.price_cents > 0`,
+    `NOT EXISTS (
+       SELECT 1 FROM retailer_price_placeholders pp
+       WHERE pp.retailer_id = ph.retailer_id AND pp.currency = ph.currency AND pp.price_cents = ph.price_cents
+     )`,
   ];
   if (query.variantId !== undefined) {
     innerFilters.push(`tv.variant_id = ${pb.add(query.variantId)}::bigint`);

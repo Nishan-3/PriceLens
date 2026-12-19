@@ -118,6 +118,10 @@ async function setupIsolatedSchema(): Promise<void> {
       PRIMARY KEY (id),
       CONSTRAINT uq_retailers_slug UNIQUE (slug)
     );
+    CREATE TABLE ${schema}.retailer_price_placeholders (
+      LIKE public.retailer_price_placeholders INCLUDING ALL,
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE RESTRICT
+    );
     CREATE TABLE ${schema}.listings (
       LIKE public.listings INCLUDING ALL EXCLUDING INDEXES,
       PRIMARY KEY (id),
@@ -1088,6 +1092,48 @@ async function runTests(): Promise<void> {
     assert.equal(histWindow.body.data?.observations.length, 1);
     assert.equal(histWindow.body.data?.observations[0]?.priceCents, 19000);
     console.log("PASS GET /api/cards/:id/price-history aggregation, deltas, and date filtering");
+
+    // Confirmed retailer placeholders and zero prices stay in price_history as raw evidence but are
+    // never public: not in history, deltas, min/max, latest price or offers.
+    await pool.query(
+      `INSERT INTO retailer_price_placeholders (retailer_id, currency, price_cents, reason, evidence)
+       VALUES ($1::bigint, 'USD', 999999900, 'test placeholder', 'test')`, [storeAlpha],
+    );
+    const tPlaceholder = new Date(t3.getTime() + 3_600_000);
+    const tZero = new Date(t3.getTime() + 7_200_000);
+    const jPlaceholder = await seedJob(storeAlpha, "https://alpha-cards.invalid/job-placeholder", tPlaceholder);
+    const jZero = await seedJob(storeAlpha, "https://alpha-cards.invalid/job-zero", tZero);
+    const placeholderRow = await seedHistory({
+      retailerId: storeAlpha, listingId: alphaCharListing, jobId: jPlaceholder, priceCents: 999_999_900,
+      shippingCents: 500, currency: "USD", inStock: true, observedAt: tPlaceholder,
+    });
+    const zeroRow = await seedHistory({
+      retailerId: storeAlpha, listingId: alphaCharListing, jobId: jZero, priceCents: 0,
+      shippingCents: 500, currency: "USD", inStock: true, observedAt: tZero,
+    });
+    const cleanHist = await requestJson<HistoryData>(
+      baseUrl, `/api/cards/${charizard.productId}/price-history?retailer=alpha-cards&currency=USD`,
+    );
+    assert.equal(cleanHist.status, 200);
+    assert.equal(cleanHist.body.data!.summary.totalObservations, 3);
+    assert.equal(cleanHist.body.data!.summary.historicalMaxPriceCents, 20000);
+    assert.equal(cleanHist.body.data!.summary.latestObservedPriceCents, 18000);
+    assert.equal(cleanHist.body.data!.summary.observedPriceChanges, 2);
+    assert.ok(cleanHist.body.data!.observations.every(o => o.priceCents > 0 && o.priceCents !== 999_999_900));
+    const listingBefore = (await pool.query(
+      `SELECT latest_price_cents FROM listings WHERE id=$1::bigint`, [alphaCharListing],
+    )).rows[0].latest_price_cents;
+    await pool.query(`UPDATE listings SET latest_price_cents=999999900 WHERE id=$1::bigint`, [alphaCharListing]);
+    const placeholderOffers = await requestJson<OffersData>(baseUrl, `/api/cards/${charizard.productId}/offers`);
+    assert.equal(placeholderOffers.status, 200);
+    const shownPrices = placeholderOffers.body.data!.groups.flatMap(g => g.offers.map(o => o.itemPriceCents));
+    assert.ok(!shownPrices.includes(999_999_900), "a placeholder-priced listing stored before 016 is never offered");
+    await pool.query(`UPDATE listings SET latest_price_cents=$2 WHERE id=$1::bigint`, [alphaCharListing, listingBefore]);
+    // Evidence is preserved in the raw table.
+    const raw = await pool.query(`SELECT count(*)::int AS n FROM price_history WHERE id = ANY($1::bigint[])`, [[placeholderRow, zeroRow]]);
+    assert.equal(raw.rows[0].n, 2);
+    await pool.query(`DELETE FROM price_history WHERE id = ANY($1::bigint[])`, [[placeholderRow, zeroRow]]);
+    console.log("PASS placeholder and zero prices are kept as raw evidence but never shown in history or offers");
 
     // 6. Test 400 invalid input & 404 not found
     for (const badPath of [

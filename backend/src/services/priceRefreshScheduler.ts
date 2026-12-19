@@ -5,7 +5,7 @@ import {
   type PlatformType,
 } from "../ingestion/platformDetector.js";
 import type { RetailerDirectoryEntry } from "../ingestion/retailerDirectory.js";
-import { SHOPIFY_STEP_DOWN_PAGE_SIZE, ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
+import { RESPONSE_SIZE_PAGE_LADDER, SHOPIFY_STEP_DOWN_PAGE_SIZE, ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
 import {
   runRetailerCatalogIngestion,
   runShopifyCollectionSubfeedsIngestion,
@@ -52,6 +52,8 @@ export interface RetailerRefreshCandidate {
   discoveryCurrency: string | null;
   discoveryReason: string | null;
   preferredPageSize: number | null;
+  /** Largest page size the catalog endpoint served within the response size limit (learned). */
+  maxResponsePageSize: number | null;
   retailerLifecycleStatus: string;
   refreshIntervalHours: number;
   lastRefreshedAt: Date | null;
@@ -158,9 +160,30 @@ export interface RetailerRefreshPolicyUpdate {
  * smaller stored values came from operator flags or sitemap URL budgets and would otherwise shrink
  * every later scan (36 Shopify retailers were stuck at 20 products per request).
  */
-export function effectiveRefreshPageSize(storedPageSize: number | null, defaultPageSize: number): number {
-  const learned = storedPageSize === SHOPIFY_STEP_DOWN_PAGE_SIZE ? storedPageSize : null;
-  return Math.min(learned ?? defaultPageSize, defaultPageSize);
+export function effectiveRefreshPageSize(
+  storedPageSize: number | null,
+  defaultPageSize: number,
+  maxResponsePageSize: number | null = null,
+): number {
+  const legacyStepDown = storedPageSize === SHOPIFY_STEP_DOWN_PAGE_SIZE ? storedPageSize : null;
+  // A checkpoint already shrunk by the response size ladder keeps its size so the scan resumes at
+  // the same product offset instead of restarting (and failing again) at the default size.
+  const ladderCheckpoint =
+    storedPageSize !== null && maxResponsePageSize !== null && storedPageSize <= maxResponsePageSize &&
+    RESPONSE_SIZE_PAGE_LADDER.includes(storedPageSize)
+      ? storedPageSize
+      : null;
+  return Math.max(1, Math.min(
+    defaultPageSize,
+    legacyStepDown ?? defaultPageSize,
+    maxResponsePageSize ?? defaultPageSize,
+    ladderCheckpoint ?? defaultPageSize,
+  ));
+}
+
+/** Pause after a feed is too large even at the minimum page size: 24 h, doubling, capped at 7 days. */
+export function responseTooLargePauseHours(consecutiveFailures: number): number {
+  return Math.min(168, 24 * 2 ** Math.min(3, Math.max(0, consecutiveFailures)));
 }
 
 export function computeJitteredBackoffSeconds(
@@ -262,6 +285,7 @@ export async function loadRetailerRefreshCandidates(
     discovery_currency: string | null;
     discovery_reason: string | null;
     preferred_page_size: number | null;
+    max_response_page_size: number | null;
     retailer_lifecycle_status: string;
     refresh_interval_hours: number;
     last_refreshed_at: Date | null;
@@ -316,6 +340,7 @@ export async function loadRetailerRefreshCandidates(
        r.discovery_currency,
        r.discovery_reason,
        coalesce(c.page_size, r.preferred_page_size) AS preferred_page_size,
+       r.max_response_page_size,
        coalesce(c.scan_status='INTERRUPTED' AND c.next_cursor IS NULL
          AND c.catalog_url LIKE '%products.json%' AND (c.next_page::bigint-1)*c.page_size >= 25000
          AND c.last_error LIKE 'HTTP 400%', false) AS pagination_limit_reached,
@@ -325,7 +350,8 @@ export async function loadRetailerRefreshCandidates(
              WHERE sf.retailer_id = r.id
                AND (sf.scan_status IN ('PENDING', 'IN_PROGRESS', 'CAPPED')
                  OR (sf.scan_status = 'INTERRUPTED' AND (sf.fits_under_25k_limit OR coalesce(sf.last_error, '') NOT LIKE '%HTTP 400%'))
-                 OR (sf.scan_status IN ('EXHAUSTED', 'EMPTY') AND (sf.last_synced_at IS NULL OR sf.last_synced_at < now() - (r.refresh_interval_hours * interval '1 hour'))))
+                 OR (sf.scan_status IN ('EXHAUSTED', 'EMPTY')
+                     AND coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') < now() - (r.refresh_interval_hours * interval '1 hour')))
            ) OR NOT EXISTS (SELECT 1 FROM catalog_subfeed_checkpoints sf WHERE sf.retailer_id = r.id)`
          : "FALSE"} AS has_due_subfeeds,
        r.retailer_lifecycle_status,
@@ -378,6 +404,7 @@ export async function loadRetailerRefreshCandidates(
     discoveryCurrency: row.discovery_currency,
     discoveryReason: row.discovery_reason,
     preferredPageSize: row.preferred_page_size,
+    maxResponsePageSize: row.max_response_page_size,
     retailerLifecycleStatus: row.retailer_lifecycle_status,
     refreshIntervalHours: row.refresh_interval_hours,
     lastRefreshedAt: row.last_refreshed_at,
@@ -844,7 +871,7 @@ export async function runPriceRefreshCycle(
             currency: candidate.discoveryCurrency,
             pool,
             workerId: claim.workerId,
-            pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize),
+            pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize, candidate.maxResponsePageSize),
             maxPagesPerSubfeed: maxPagesPerRetailer,
             refreshIntervalHours: candidate.refreshIntervalHours,
             extractedAt: nowFn().toISOString(),
@@ -910,17 +937,26 @@ export async function runPriceRefreshCycle(
 
           await completeScrapeJob(ownership, pool);
           const intervalHours = candidate.refreshIntervalHours ?? options.defaultRefreshIntervalHours ?? DEFAULT_REFRESH_INTERVAL_HOURS;
-          const isPartial = !subRes.allSubfeedsExhausted;
-          const completedAtIso = nowFn().toISOString();
+          // Partial while any schedulable sub-feed is still due. Otherwise the retailer is next due at
+          // the earliest sub-feed deadline, never at "this completion + interval": sub-feeds finish
+          // at different times and each keeps its own deadline.
+          const isPartial = subRes.hasDueWork;
+          const completedAt = nowFn();
+          const completedAtIso = completedAt.toISOString();
+          const nextDueIso = subRes.nextDueAt ? subRes.nextDueAt.toISOString() : null;
           await pool.query(
             `UPDATE retailers
              SET last_refreshed_at = CASE WHEN $4 THEN last_refreshed_at ELSE $3::timestamptz END,
-                 next_refresh_at = $3::timestamptz + CASE WHEN $4 THEN interval '5 minutes' ELSE $2::int * interval '1 hour' END,
+                 next_refresh_at = CASE
+                   WHEN $4 THEN $3::timestamptz + interval '5 minutes'
+                   WHEN $5::timestamptz IS NULL THEN $3::timestamptz + $2::int * interval '1 hour'
+                   ELSE GREATEST($3::timestamptz + interval '5 minutes', $5::timestamptz)
+                 END,
                  refresh_paused_until = NULL, consecutive_failures = 0, last_refresh_error = NULL,
                  retailer_lifecycle_status = CASE WHEN $4 THEN 'PARTIAL' ELSE 'COMPLETED' END,
                  updated_at = clock_timestamp()
              WHERE id = $1::bigint`,
-            [candidate.retailerId, intervalHours, completedAtIso, isPartial],
+            [candidate.retailerId, intervalHours, completedAtIso, isPartial, nextDueIso],
           );
           return {
             retailerId: candidate.retailerId, slug: candidate.slug, jobId: claim.id,
@@ -940,7 +976,7 @@ export async function runPriceRefreshCycle(
           cachedDiscovery: toCachedDiscovery(candidate),
           skipDiscoveryIfCached: true,
           maxPages: maxPagesPerRetailer,
-          pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize),
+          pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize, candidate.maxResponsePageSize),
           preserveExistingInventory: true,
           collectOffers: false,
           extractedAt: nowFn().toISOString(),
@@ -1050,6 +1086,34 @@ export async function runPriceRefreshCycle(
           };
         }
 
+        if (outcome.responseTooLargeAtMinimum) {
+          // Even the smallest page exceeds the response size limit. Do not retry every few minutes:
+          // end the job and pause the retailer with a growing backoff until an operator reviews it.
+          const pauseHours = responseTooLargePauseHours(candidate.consecutiveFailures);
+          const pausedUntilDate = new Date(nowFn().getTime() + pauseHours * 3_600_000);
+          await failScrapeJobTerminal(
+            { ...ownership, errorMessage: outcome.errorMessage ?? "Response exceeds size limit at minimum page size" },
+            pool,
+          );
+          await pool.query(
+            `UPDATE retailers
+             SET refresh_paused_until = $2::timestamptz, next_refresh_at = $2::timestamptz,
+                 consecutive_failures = consecutive_failures + 1, last_refresh_error = $3,
+                 retailer_lifecycle_status = 'UNSUPPORTED', updated_at = clock_timestamp()
+             WHERE id = $1::bigint`,
+            [candidate.retailerId, pausedUntilDate.toISOString(), outcome.errorMessage ?? "Response exceeds size limit at minimum page size"],
+          );
+          return {
+            retailerId: candidate.retailerId, slug: candidate.slug, jobId: claim.id, status: "FAILED",
+            pagesFetched: outcome.pagesFetched, notModifiedPages: outcome.notModifiedPages,
+            requestsSent, http304Count, failedRequests, offersProcessed: outcome.offersProcessedCount,
+            priceHistoryWritten: outcome.persistence.priceHistoryWritten,
+            unchangedSnapshotsSkipped: outcome.persistence.unchangedSnapshotsSkipped,
+            delistedCount: outcome.persistence.delistedCount, retryDelaySeconds: null,
+            pausedUntil: pausedUntilDate.toISOString(), errorCode, errorMessage: outcome.errorMessage,
+          };
+        }
+
         if (outcome.paginationStatus === "INTERRUPTED" && errorCode !== "BUDGET_EXCEEDED") {
           const abortedBySignal = Boolean(options.signal?.aborted);
           const delaySeconds = abortedBySignal
@@ -1110,13 +1174,26 @@ export async function runPriceRefreshCycle(
         const intervalHours = candidate.refreshIntervalHours ?? options.defaultRefreshIntervalHours ?? DEFAULT_REFRESH_INTERVAL_HOURS;
         const isPartial = outcome.paginationStatus === "CAPPED" || errorCode === "BUDGET_EXCEEDED";
         const completedAtIso = nowFn().toISOString();
+        // A completed pass is next due one interval after it *started* (its first pages were
+        // refreshed then), never earlier than 5 minutes from now.
         await pool.query(
           `UPDATE retailers
            SET last_refreshed_at = CASE WHEN $4 THEN last_refreshed_at ELSE $3::timestamptz END,
-               next_refresh_at = $3::timestamptz + CASE WHEN $4 THEN interval '5 minutes' ELSE $2::int * interval '1 hour' END,
+               next_refresh_at = CASE
+                 WHEN $4 THEN $3::timestamptz + interval '5 minutes'
+                 ELSE GREATEST(
+                   $3::timestamptz + interval '5 minutes',
+                   COALESCE(
+                     (SELECT c.started_at FROM catalog_scan_checkpoints c
+                      WHERE c.retailer_id = $1::bigint AND c.scan_status IN ('EXHAUSTED', 'EMPTY')
+                        AND c.started_at <= $3::timestamptz),
+                     $3::timestamptz
+                   ) + $2::int * interval '1 hour')
+               END,
                refresh_paused_until = NULL,
                consecutive_failures = 0,
                last_refresh_error = NULL,
+               response_size_unsupported_at = NULL,
                updated_at = clock_timestamp()
            WHERE id = $1::bigint`,
           [candidate.retailerId, intervalHours, completedAtIso, isPartial],

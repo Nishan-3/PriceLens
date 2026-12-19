@@ -40,7 +40,9 @@
     "stats:tcg": "node --import tsx src/scripts/reportDbStats.ts",
     "compare:tcg": "node --import tsx src/scripts/comparePersistedOffers.ts",
     "soak:freshness": "node --import tsx src/scripts/soakFreshness.ts",
-    "test:soak": "node --import tsx src/scripts/testSoakFreshness.ts"
+    "test:soak": "node --import tsx src/scripts/testSoakFreshness.ts",
+    "test:paging": "node --import tsx src/scripts/testAdaptivePaging.ts",
+    "remediate:placeholders": "node --import tsx src/scripts/remediatePlaceholderListings.ts"
   },
   "keywords": [],
   "author": "",

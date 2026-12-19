@@ -21,6 +21,7 @@ const {
   configureRetailerRefreshPolicy,
   effectiveRefreshPageSize,
   loadRetailerRefreshCandidates,
+  responseTooLargePauseHours,
   runAutomatedRefreshScheduler,
   runPriceRefreshCycle,
 } = await import("../services/priceRefreshScheduler.js");
@@ -633,8 +634,182 @@ async function runTests(): Promise<void> {
   void j2;
 }
 
+// ---- Independent sub-feed deadlines, response-size adaptation and unsupported backoff ----
+interface FetchLog { url: string }
+function cardProduct(id: number, pad = "") {
+  return {
+    id,
+    title: `Mock Card ${id} [SVI-${String(id).padStart(3, "0")}] - Near Mint`,
+    handle: `mock-card-${id}`,
+    product_type: "Pokemon Single",
+    tags: ["Pokemon", "Single"],
+    body_html: pad,
+    variants: [{ id: id * 10, title: "Near Mint", price: "2.00", available: true, sku: `MC-${id}` }],
+  };
+}
+function catalogFetch(log: FetchLog[], catalog: (url: URL) => Response | null): typeof fetch {
+  return async input => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nAllow: /\n", { status: 200, headers: { "content-type": "text/plain" } });
+    }
+    log.push({ url });
+    return catalog(new URL(url)) ?? jsonResponse({ products: [] });
+  };
+}
+const minutesFromNow = (d: Date | null) => (d ? (d.getTime() - Date.now()) / 60_000 : Number.NaN);
+
+async function runDeadlineTests(): Promise<void> {
+  // A. Stomping Grounds: root feed beyond Shopify's 25k depth limit, refreshed by sub-feeds.
+  const stompId = await seedRetailer("Stomp Store", "stomp", 24);
+  const stompLog: FetchLog[] = [];
+  const stompHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1,
+    fetcher: catalogFetch(stompLog, url =>
+      url.searchParams.get("page") === "1" || url.pathname.includes("/collections/")
+        ? jsonResponse({ products: [cardProduct(url.pathname.includes("/collections/") ? 7 : 5)] })
+        : null),
+  });
+  await runPriceRefreshCycle({ pool, httpClient: stompHttp, retailerSlug: "stomp", force: true });
+  await pool.query(
+    `UPDATE catalog_scan_checkpoints SET scan_status='INTERRUPTED', next_page=101, page_size=250, next_cursor=NULL,
+       last_error='HTTP 400: HTTP' WHERE retailer_id=$1`, [stompId],
+  );
+  const rootEndpoint = "https://stomp.invalid/products.json";
+  const collectionEndpoint = "https://stomp.invalid/collections/pokemon-singles/products.json";
+  await pool.query(
+    `INSERT INTO catalog_subfeed_checkpoints
+       (retailer_id, endpoint_url, collection_handle, collection_title, reported_products_count, scan_status, page_size,
+        scan_started_at, last_synced_at)
+     VALUES ($1, $2, '__root_head__', 'Primary catalog head pages', 25000, 'EXHAUSTED', 250,
+             now() - interval '25 hours', now() - interval '24 hours 30 minutes'),
+            ($1, $3, 'pokemon-singles', 'Pokemon Singles', 300, 'EXHAUSTED', 250,
+             now() - interval '20 hours', now() - interval '19 hours 55 minutes')`,
+    [stompId, rootEndpoint, collectionEndpoint],
+  );
+  // The bug: the retailer was parked until "last sub-feed completion + 24 h" while the root head was overdue.
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id=$1`, [stompId]);
+  stompLog.length = 0;
+  const due = await runPriceRefreshCycle({ pool, httpClient: stompHttp, retailerSlug: "stomp", enableShopifySubfeeds: true });
+  assert.equal(due.results[0]?.status, "SUCCEEDED");
+  assert.ok(stompLog.some(l => l.url.startsWith(rootEndpoint)), "the overdue root head is refreshed");
+  assert.ok(!stompLog.some(l => l.url.startsWith(collectionEndpoint)), "a completed sub-feed that is not due is not refetched");
+  const afterA = (await pool.query(
+    `SELECT r.next_refresh_at, r.retailer_lifecycle_status,
+            (SELECT scan_started_at FROM catalog_subfeed_checkpoints WHERE retailer_id=r.id AND collection_handle='__root_head__') AS head_started
+     FROM retailers r WHERE r.id=$1`, [stompId],
+  )).rows[0];
+  assert.ok(Math.abs(minutesFromNow(afterA.head_started)) < 2, "a new pass records its start");
+  // Next due when the collection is (started 20 h ago, 24 h interval), not 24 h after this completion.
+  assert.ok(Math.abs(minutesFromNow(afterA.next_refresh_at) - 240) < 3, `next_refresh_at in ~4 h, got ${minutesFromNow(afterA.next_refresh_at)} min`);
+  assert.equal(afterA.retailer_lifecycle_status, "COMPLETED");
+  const idle = await runPriceRefreshCycle({ pool, retailerSlug: "stomp", dryRun: true, enableShopifySubfeeds: true });
+  assert.equal(idle.plannedCount, 0, "nothing due: no empty job");
+
+  // Time passes: the collection becomes due while the freshly refreshed root head is not.
+  await pool.query(
+    `UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '24 hours 1 minute'
+     WHERE retailer_id=$1 AND collection_handle='pokemon-singles'`, [stompId],
+  );
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 second' WHERE id=$1`, [stompId]);
+  stompLog.length = 0;
+  const second = await runPriceRefreshCycle({ pool, httpClient: stompHttp, retailerSlug: "stomp", enableShopifySubfeeds: true });
+  assert.equal(second.results[0]?.status, "SUCCEEDED");
+  assert.ok(stompLog.some(l => l.url.startsWith(collectionEndpoint)), "the due collection is refreshed");
+  assert.ok(!stompLog.some(l => l.url.startsWith(rootEndpoint)), "the root head is not refetched before its deadline");
+  const afterB = (await pool.query(`SELECT next_refresh_at FROM retailers WHERE id=$1`, [stompId])).rows[0];
+  assert.ok(Math.abs(minutesFromNow(afterB.next_refresh_at) - 24 * 60) < 5, "next due with the root head's own deadline");
+  console.log("PASS sub-feeds keep independent deadlines: completed feeds neither delay nor repeat due ones");
+
+  // B. Mid-scan response-size step-down through the scheduler, then exact resume at the learned size.
+  const mediumId = await seedRetailer("Medium Store", "medium", 24);
+  const pad = "y".repeat(900);
+  const productBytes = JSON.stringify(cardProduct(1, pad)).length;
+  const mediumLog: FetchLog[] = [];
+  const mediumHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1, maxBytes: productBytes * 27,
+    fetcher: catalogFetch(mediumLog, url => {
+      const limit = Number(url.searchParams.get("limit") ?? "250");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const ids = Array.from({ length: 30 }, (_, i) => 100 + i).slice((page - 1) * limit, page * limit);
+      return jsonResponse({ products: ids.map(id => cardProduct(id, pad)) });
+    }),
+  });
+  const firstMedium = await runPriceRefreshCycle({
+    pool, httpClient: mediumHttp, retailerSlug: "medium", force: true, defaultPageSize: 250, maxPagesPerRetailer: 1,
+  });
+  assert.equal(firstMedium.results[0]?.status, "PARTIAL");
+  const mediumCheckpoint = (await pool.query(
+    `SELECT c.page_size, c.next_page, c.started_at, r.max_response_page_size
+     FROM catalog_scan_checkpoints c JOIN retailers r ON r.id=c.retailer_id WHERE r.id=$1`, [mediumId],
+  )).rows[0];
+  assert.equal(mediumCheckpoint.page_size, 25, "the checkpoint records the size its page numbers are in");
+  assert.equal(mediumCheckpoint.next_page, 2);
+  assert.equal(mediumCheckpoint.max_response_page_size, 25, "the supported size is learned");
+  mediumLog.length = 0;
+  const secondMedium = await runPriceRefreshCycle({
+    pool, httpClient: mediumHttp, retailerSlug: "medium", force: true, defaultPageSize: 250, maxPagesPerRetailer: 5,
+  });
+  assert.equal(secondMedium.results[0]?.status, "SUCCEEDED");
+  const resumeUrl = new URL(mediumLog[0]!.url);
+  assert.equal(resumeUrl.searchParams.get("page"), "2", "resumes without restarting the pass");
+  assert.equal(resumeUrl.searchParams.get("limit"), "25");
+  const mediumListings = (await pool.query(
+    `SELECT count(*)::int AS n, count(DISTINCT offer_key)::int AS distinct_n FROM listings WHERE retailer_id=$1`, [mediumId],
+  )).rows[0];
+  assert.equal(mediumListings.n, 30, "every product persisted");
+  assert.equal(mediumListings.distinct_n, 30, "no duplicates");
+  const mediumAfter = (await pool.query(
+    `SELECT r.next_refresh_at, c.started_at FROM retailers r JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id WHERE r.id=$1`,
+    [mediumId],
+  )).rows[0];
+  assert.equal(mediumAfter.started_at.getTime(), mediumCheckpoint.started_at.getTime(), "the same pass continued");
+  assert.equal(mediumAfter.next_refresh_at.getTime(), mediumCheckpoint.started_at.getTime() + 24 * 3_600_000,
+    "a completed pass is next due one interval after it started");
+  console.log("PASS oversized responses step down mid-scan, resume at the learned size and anchor the next deadline");
+
+  // C. Too large even at the minimum page size: terminal job, retailer paused with backoff.
+  const hugeId = await seedRetailer("Huge Store", "huge", 24);
+  const hugeLog: FetchLog[] = [];
+  const hugeHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1, maxBytes: 4_000,
+    fetcher: catalogFetch(hugeLog, () => jsonResponse({ products: [cardProduct(900, "z".repeat(5_000))] })),
+  });
+  const huge = await runPriceRefreshCycle({ pool, httpClient: hugeHttp, retailerSlug: "huge", force: true });
+  assert.equal(huge.results[0]?.status, "FAILED");
+  assert.equal(hugeLog.length, 4, "one bounded attempt per ladder size");
+  const hugeRow = (await pool.query(
+    `SELECT r.retailer_lifecycle_status, r.refresh_paused_until, r.response_size_unsupported_at, r.consecutive_failures,
+            c.scan_status, c.last_error, j.status AS job_status
+     FROM retailers r JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id
+     JOIN scrape_jobs j ON j.retailer_id=r.id WHERE r.id=$1 ORDER BY j.id DESC LIMIT 1`, [hugeId],
+  )).rows[0];
+  assert.equal(hugeRow.retailer_lifecycle_status, "UNSUPPORTED");
+  assert.ok(Math.abs(minutesFromNow(hugeRow.refresh_paused_until) - 24 * 60) < 5);
+  assert.ok(hugeRow.response_size_unsupported_at);
+  assert.equal(hugeRow.consecutive_failures, 1);
+  assert.equal(hugeRow.job_status, "FAILED");
+  assert.equal(hugeRow.scan_status, "INTERRUPTED");
+  assert.ok(String(hugeRow.last_error).startsWith("RESPONSE_TOO_LARGE_AT_MINIMUM_PAGE_SIZE"));
+  const paused = await runPriceRefreshCycle({ pool, retailerSlug: "huge", dryRun: true });
+  assert.equal(paused.plan[0]?.action, "SKIP_PAUSED", "no retry storm while paused");
+  assert.equal(responseTooLargePauseHours(0), 24);
+  assert.equal(responseTooLargePauseHours(1), 48);
+  assert.equal(responseTooLargePauseHours(9), 168);
+  console.log("PASS response too large at the minimum size fails the job and pauses the retailer with backoff");
+
+  // D. Learned page size is honoured; unrelated stale checkpoint sizes are not.
+  assert.equal(effectiveRefreshPageSize(25, 250, 25), 25);
+  assert.equal(effectiveRefreshPageSize(250, 250, 25), 25);
+  assert.equal(effectiveRefreshPageSize(5, 250, 125), 5);
+  assert.equal(effectiveRefreshPageSize(20, 250, 125), 125, "a non-ladder stored size is not a learned limit");
+  assert.equal(effectiveRefreshPageSize(null, 250, null), 250);
+  console.log("PASS learned response page size drives the next refresh");
+}
+
 try {
   await runTests();
+  await runDeadlineTests();
 } finally {
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   const check = await pool.query<{ leftover: string | null }>(
