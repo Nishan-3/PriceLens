@@ -100,10 +100,17 @@ async function measureEndpoint(
 }
 
 async function runExplain(label: string, sql: string, params: unknown[] = []) {
-  const { rows } = await pool.query<{ "QUERY PLAN": string }>(
-    `EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ${sql}`,
-    params,
-  );
+  // EXPLAIN ANALYZE of these hand-written approximations is diagnostic only: a
+  // statement timeout here is recorded rather than aborting the HTTP measurements.
+  let rows: { "QUERY PLAN": string }[];
+  try {
+    ({ rows } = await pool.query<{ "QUERY PLAN": string }>(
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ${sql}`,
+      params,
+    ));
+  } catch (error) {
+    return { label, planningLine: "", executionLine: "", planPreview: [], error: (error as Error).message };
+  }
   const lines = rows.map(r => r["QUERY PLAN"]);
   const executionLine = lines.find(l => l.startsWith("Execution Time:")) ?? "";
   const planningLine = lines.find(l => l.startsWith("Planning Time:")) ?? "";
@@ -267,6 +274,7 @@ try {
       ], concurrency, totalRequests)
     : null;
 
+  // Reporting-only full-table statistics: a statement timeout is recorded, not fatal.
   const dataQualityRes = await pool.query(`
     SELECT
       pg_database_size(current_database())::bigint AS database_bytes,
@@ -289,7 +297,7 @@ try {
          GROUP BY tv.product_id
          HAVING count(DISTINCT l.retailer_id) >= 2
        ) c) AS multi_retailer_comparable_items
-  `);
+  `).catch((error: Error) => ({ rows: [{ error: error.message }] }));
 
   console.log(
     JSON.stringify(
