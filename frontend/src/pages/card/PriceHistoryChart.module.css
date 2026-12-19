@@ -116,9 +116,7 @@
   text-anchor: end;
 }
 
-.xLabel {
-  text-anchor: middle;
-}
+
 
 .crosshair {
   stroke: var(--color-ink-3);

@@ -3,7 +3,7 @@ import { useHistory } from "../../api/queries";
 import type { GroupCompatibility } from "../../api/types";
 import { ErrorState, Skeleton } from "../../components/States";
 import { conditionKeyLabel, variantLabel } from "../../lib/comparison";
-import { formatDateTime, formatShortDate, plural } from "../../lib/format";
+import { formatAxisTime, formatDateTime, plural } from "../../lib/format";
 import {
   RANGES,
   buildSeries,
@@ -30,9 +30,11 @@ function niceTicks(min: number, max: number, count = 4): number[] {
   const raw = (max - min) / count;
   const mag = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw) ?? raw;
+  // Ticks always enclose the data: first ≤ min, last ≥ max.
   const start = Math.floor(min / step) * step;
+  const end = Math.ceil(max / step) * step;
   const ticks: number[] = [];
-  for (let v = start; v <= max + step * 0.001; v += step) ticks.push(Math.max(0, Math.round(v)));
+  for (let v = start; v <= end + step * 0.001; v += step) ticks.push(Math.max(0, Math.round(v)));
   return [...new Set(ticks)];
 }
 
@@ -219,9 +221,15 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
                   </text>
                 </g>
               ))}
-              {xTicks.map(t => (
-                <text key={t} x={x(t)} y={H - 8} className={styles.xLabel}>
-                  {formatShortDate(t)}
+              {xTicks.map((t, i) => (
+                <text
+                  key={t}
+                  x={x(t)}
+                  y={H - 8}
+                  className={styles.xLabel}
+                  textAnchor={xTicks.length > 1 && i === 0 ? "start" : xTicks.length > 1 && i === xTicks.length - 1 ? "end" : "middle"}
+                >
+                  {formatAxisTime(t, tMax - tMin)}
                 </text>
               ))}
               {series.map((s, i) => {

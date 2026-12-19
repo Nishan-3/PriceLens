@@ -22,9 +22,11 @@ export function BuyLink({ offer, variant = "table" }: { offer: Offer; variant?: 
       target="_blank"
       rel="noopener noreferrer nofollow"
       className={variant === "primary" ? styles.buyPrimary : styles.buy}
-      aria-label={`View offer at ${offer.retailer.name} (opens ${hostOf(url)} in a new tab)`}
+      title={`Opens ${hostOf(url)} in a new tab`}
     >
       {variant === "primary" ? `View at ${offer.retailer.name}` : "View"}
+      {variant === "table" && <span className="visually-hidden"> offer at {offer.retailer.name}</span>}
+      <span className="visually-hidden"> (opens in a new tab)</span>
       <span aria-hidden="true"> ↗</span>
     </a>
   );

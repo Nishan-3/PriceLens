@@ -81,7 +81,17 @@ export function formatDateTime(iso: string | null | undefined): string | null {
   return Number.isNaN(t) ? null : dateTime.format(t);
 }
 
+const hourOnly = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
+const dayHour = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric" });
+
 export function formatShortDate(ms: number): string {
+  return dateOnly.format(ms);
+}
+
+/** Axis label whose precision matches the visible span (times for < 1 day, dates otherwise). */
+export function formatAxisTime(ms: number, spanMs: number): string {
+  if (spanMs < 86_400_000) return hourOnly.format(ms);
+  if (spanMs < 4 * 86_400_000) return dayHour.format(ms);
   return dateOnly.format(ms);
 }
 

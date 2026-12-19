@@ -15,11 +15,12 @@ export const NAV_ITEMS: { key: NavKey; label: string; href: string }[] = [
 
 export function Logo() {
   return (
-    <Link to="/" className={styles.logo} aria-label="PriceLens home">
+    <Link to="/" className={styles.logo}>
       <span className={styles.mark} aria-hidden="true">
         PL
       </span>
       <span className={styles.wordmark}>PriceLens</span>
+      <span className="visually-hidden"> home</span>
     </Link>
   );
 }
