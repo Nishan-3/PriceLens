@@ -7,6 +7,7 @@ import { EmptyState, ErrorState, PageLoading } from "../components/States";
 import {
   conditionKeyLabel,
   currentOffers,
+  isRecommendable,
   lowestListingIds,
   lowestRecommendation,
   partitionExcluded,
@@ -21,7 +22,7 @@ import { formatCents } from "../lib/money";
 import { searchHref } from "../lib/searchState";
 import { GroupPicker } from "./card/GroupPicker";
 import { LowestPricePanel } from "./card/LowestPricePanel";
-import { OffersTable, StaleOffers } from "./card/OffersTable";
+import { ExcludedOffers, OffersTable, StaleOffers } from "./card/OffersTable";
 import { PriceHistoryChart } from "./card/PriceHistoryChart";
 import NotFoundPage from "./NotFoundPage";
 import styles from "./card/CardPage.module.css";
@@ -39,6 +40,18 @@ function trackedListings(groups: OfferGroup[]): string | null {
   }
   if (!listings.size) return null;
   return `${plural(listings.size, "listing")} at ${plural(retailers.size, "store")}, all conditions`;
+}
+
+function GradingNote({ groups }: { groups: OfferGroup[] }) {
+  const graded = groups.some(g => g.compatibility.isGraded);
+  const raw = groups.some(g => !g.compatibility.isGraded);
+  if (!groups.length) return null;
+  return (
+    <span className={styles.infoPill}>
+      <strong>Grading:</strong>{" "}
+      {graded && raw ? "raw and graded copies are compared separately" : graded ? "only graded copies are listed right now" : "only raw copies are listed right now"}
+    </span>
+  );
 }
 
 function CardDetails({ card, groups }: { card: CardDetail; groups: OfferGroup[] }) {
@@ -127,6 +140,9 @@ function CardView({ id }: { id: string }) {
         .filter(x => x.rec !== null)
     : [];
 
+  const offerCount = current.filter(isRecommendable).length;
+  const basisDelivered = selected?.comparisonBasis === "DELIVERED";
+
   return (
     <div className={`page ${styles.page}`}>
       <nav aria-label="Breadcrumb" className={styles.crumbs}>
@@ -151,18 +167,21 @@ function CardView({ id }: { id: string }) {
 
       <div className={styles.top}>
         <figure className={styles.media}>
-          <CardImage src={c.imageUrl ?? variantImage} alt={c.name} size="detail" eager />
+          <div className={styles.case}>
+            <CardImage src={c.imageUrl ?? variantImage} alt={[c.name, c.setName, c.collectorNumber].filter(Boolean).join(", ")} size="detail" tone="clear" eager />
+          </div>
           <figcaption className={styles.caption}>
-            Image from the catalog or a retailer listing. Check the listing photo for the exact copy.
+            Catalog or retailer image. Each store's listing photo shows the exact copy for sale.
           </figcaption>
         </figure>
 
         <div className={styles.summary}>
           <div className={styles.titleBlock}>
             <p className={styles.eyebrow}>
-              {[gameLabel(c.game), c.setName ?? c.setCode, c.category === "SEALED" ? "Sealed product" : null]
-                .filter(Boolean)
-                .join(" · ")}
+              {gameLabel(c.game)}
+              {(c.setName ?? c.setCode) && ` · ${c.setName ?? c.setCode}`}
+              {c.setName && c.setCode && <span className="num"> ({c.setCode})</span>}
+              {c.category === "SEALED" && " · Sealed product"}
             </p>
             <h1 className={styles.name}>{c.name}</h1>
             {(c.collectorNumber || tags.length > 0) && (
@@ -187,26 +206,47 @@ function CardView({ id }: { id: string }) {
           {selected && (
             <>
               <GroupPicker variants={variants} selected={selected} onSelect={selectGroup} />
-              <LowestPricePanel group={selected} />
+              <p className={styles.infoRow}>
+                <GradingNote groups={groups} />
+                <span className={styles.infoPill}>
+                  <strong>Printing:</strong> {plural(variants.length, "printing")} tracked
+                  {variants.length === 1 && ` (${variants[0]!.label})`}
+                </span>
+              </p>
             </>
           )}
         </div>
+
+        {selected && (
+          <div className={styles.aside}>
+            <LowestPricePanel group={selected} offerCount={offerCount} />
+          </div>
+        )}
       </div>
 
       {selected && (
         <>
-          <section className={styles.section} aria-labelledby="offers-title">
+          <section id="compare" className={styles.section} aria-labelledby="offers-title">
             <div className={styles.sectionHead}>
-              <h2 id="offers-title" className={styles.h2}>
-                Offers · {cond}
-              </h2>
-              <p className={styles.sectionSub}>
-                {variantLabel(selected.compatibility)} · {plural(current.length, "offer")} checked in the last{" "}
-                {offers.data?.freshnessPolicyHours ?? 24} h
-                {selected.comparisonBasis === "ITEM" && ", ranked by item price"}
-                {selected.comparisonBasis === "DELIVERED" && ", ranked by delivered price"}. Other conditions and grades
-                are listed separately and never ranked against these.
-              </p>
+              <div>
+                <h2 id="offers-title" className={styles.h2}>
+                  {offerCount > 1 ? `Compare ${plural(offerCount, "offer")}` : "Offers"} · {cond}
+                </h2>
+                <p className={styles.sectionSub}>
+                  {variantLabel(selected.compatibility)} · {plural(current.length, "offer")} checked in the last{" "}
+                  {offers.data?.freshnessPolicyHours ?? 24} h. Same printing, same {selected.compatibility.isGraded ? "grade" : "condition"}; other
+                  conditions and grades are never ranked against these.
+                </p>
+              </div>
+              {selected.comparisonBasis !== "NONE" && (
+                <p className={styles.basis}>
+                  <span className="visually-hidden">Ranked by </span>
+                  <span className={basisDelivered ? undefined : styles.basisOn}>Item price</span>
+                  <span className={basisDelivered ? styles.basisOn : undefined} title={basisDelivered ? undefined : "Needs confirmed shipping from every store"}>
+                    {basisDelivered ? "Delivered price" : "Delivered · not available"}
+                  </span>
+                </p>
+              )}
             </div>
             {current.length ? (
               <OffersTable
@@ -214,54 +254,32 @@ function CardView({ id }: { id: string }) {
                 caption={`Current offers for ${c.name}, ${cond}`}
                 lowestListingIds={lowestListingIds(selected, recommendation)}
                 lowestLabel={recommendation?.basis === "DELIVERED" ? "Lowest delivered price" : "Lowest item price"}
+                rec={recommendation}
               />
             ) : (
               <EmptyState title="No current offers for this printing and condition" />
             )}
             {excluded.stale.length > 0 && <StaleOffers offers={excluded.stale} />}
+            {excluded.other.length > 0 && <ExcludedOffers offers={excluded.other} />}
             <p className={styles.note}>
               Shipping is shown only when PriceLens knows the retailer's policy; unknown shipping is never treated as
               free. Estimated amounts are labelled. The retailer's checkout sets the final amount.
             </p>
             {elsewhere.length > 0 && (
-              <p className={styles.elsewhere}>
-                Elsewhere for this printing:{" "}
-                {elsewhere.map(({ g, rec }, i) => (
-                  <span key={g.groupKey}>
-                    {i > 0 && " · "}
-                    <a
-                      href={`?group=${encodeURIComponent(g.groupKey)}`}
-                      onClick={e => {
-                        e.preventDefault();
-                        selectGroup(g.groupKey);
-                      }}
-                    >
-                      {conditionKeyLabel(g.compatibility)} from{" "}
-                      <span className="num">{formatCents(rec!.priceCents, rec!.currency)}</span>
-                    </a>
-                  </span>
-                ))}
-              </p>
+              <div className={styles.elsewhere}>
+                <p>Elsewhere for this printing:</p>
+                <ul role="list">
+                  {elsewhere.map(({ g, rec }) => (
+                    <li key={g.groupKey}>
+                      <button type="button" className={styles.elsewhereButton} onClick={() => selectGroup(g.groupKey)}>
+                        {conditionKeyLabel(g.compatibility)} from <span className="num">{formatCents(rec!.priceCents, rec!.currency)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </section>
-
-          {excluded.other.length > 0 && (
-            <section className={styles.section} aria-labelledby="excluded-title">
-              <details className={styles.excluded}>
-                <summary>
-                  <h2 id="excluded-title" className={styles.h2Inline}>
-                    Unavailable offers ({excluded.other.length})
-                  </h2>
-                  <span className={styles.sectionSub}>
-                    Out of stock or not comparable. Listed for reference, never shown as the lowest price.
-                  </span>
-                </summary>
-                <div className={styles.excludedGroup}>
-                  <OffersTable offers={excluded.other} caption="Excluded offers" showReasons />
-                </div>
-              </details>
-            </section>
-          )}
 
           <div className={styles.section}>
             <PriceHistoryChart key={variantKeyOf(selected.compatibility) + selected.groupKey} cardId={id} compatibility={selected.compatibility} />

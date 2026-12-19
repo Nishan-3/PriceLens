@@ -49,6 +49,7 @@ export interface SearchState {
   grade?: string;
   minPriceCents?: number;
   maxPriceCents?: number;
+  /** Defaults to true (fresh, purchasable offers first); only `false` is written to the URL. */
   inStockOnly?: boolean;
   sort?: Sort;
   page?: number;
@@ -96,7 +97,7 @@ export function parseSearchParams(sp: URLSearchParams): SearchState {
   assign("grade", text(sp.get("grade"), 10));
   assign("minPriceCents", cents(sp.get("minPriceCents")));
   assign("maxPriceCents", cents(sp.get("maxPriceCents")));
-  if (sp.get("inStockOnly") === "true") s.inStockOnly = true;
+  if (sp.get("inStockOnly") === "false") s.inStockOnly = false;
   const sort = oneOf(SORTS, sp.get("sort"));
   // `relevance` is only meaningful with a query.
   if (sort && !(sort === "relevance" && !s.q)) s.sort = sort;
@@ -139,7 +140,7 @@ export function toSearchParams(s: SearchState): URLSearchParams {
   const sp = new URLSearchParams();
   for (const key of ORDER) {
     const v = s[key];
-    if (v === undefined || v === "" || (key === "page" && v === 1) || (key === "inStockOnly" && v !== true)) continue;
+    if (v === undefined || v === "" || (key === "page" && v === 1) || (key === "inStockOnly" && v !== false)) continue;
     sp.set(key, String(v));
   }
   return sp;
@@ -167,7 +168,7 @@ export function toApiParams(s: SearchState, limit: number = PAGE_SIZE): QueryPar
     grade: s.grade,
     minPriceCents: s.minPriceCents,
     maxPriceCents: s.maxPriceCents,
-    inStockOnly: s.inStockOnly ? true : undefined,
+    inStockOnly: isInStockOnly(s) ? true : undefined,
     sort: s.sort,
     page: s.page ?? 1,
     limit,
@@ -187,6 +188,11 @@ export function withChange(s: SearchState, patch: Partial<SearchState>): SearchS
   }
   if (next.sort === "relevance" && !next.q) delete next.sort;
   return next;
+}
+
+/** In-stock-only is the default; users opt in to unavailable cards with `inStockOnly=false`. */
+export function isInStockOnly(s: SearchState): boolean {
+  return s.inStockOnly !== false;
 }
 
 export function effectiveSort(s: SearchState): Sort {

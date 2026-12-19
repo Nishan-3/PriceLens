@@ -17,9 +17,9 @@ import {
 import { formatCents } from "../../lib/money";
 import styles from "./PriceHistoryChart.module.css";
 
-const COLORS = ["#0f6e66", "#3d434a", "#a15c07", "#5b3fa8", "#1f6fa3", "#a3345f", "#4d7c0f", "#7c5e3c"];
-const H = 260;
-const PAD = { top: 16, right: 16, bottom: 28, left: 64 };
+const COLORS = ["#0B7A6A", "#2B3036", "#B26B00", "#5B3FA8", "#1F6FA3", "#A3345F", "#4D7C0F", "#7C5E3C"];
+const H = 240;
+const PAD = { top: 16, right: 16, bottom: 30, left: 64 };
 
 function niceTicks(min: number, max: number, count = 4): number[] {
   if (min === max) {
@@ -136,7 +136,9 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
           <h2 id="history-title" className={styles.title}>
             Price history
           </h2>
-          <p className={styles.sub}>{groupLabel} · item prices observed by PriceLens</p>
+          <p className={styles.sub}>
+            {groupLabel} · item prices PriceLens recorded at each store. Hollow dots were out of stock.
+          </p>
         </div>
         <div className={styles.ranges} role="group" aria-label="Date range">
           {RANGES.map(r => (
@@ -159,7 +161,7 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
       {stats && (
         <dl className={styles.stats}>
           <div>
-            <dt>Latest observed</dt>
+            <dt>Latest recorded</dt>
             <dd>
               <span className="num">{fmt(stats.latest.priceCents)}</span>
               <span className={styles.statNote}>
@@ -181,11 +183,13 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
               <span className={styles.statNote}>{formatDateTime(stats.highPoint.observation.observedAt)}</span>
             </dd>
           </div>
-          <div>
+          <div className={styles.statWarm}>
             <dt>Observations</dt>
             <dd>
               <span className="num">{stats.observationCount}</span>
-              <span className={styles.statNote}>{complete ? "All in this range" : "Most recent loaded"}</span>
+              <span className={styles.statNote}>
+                {complete && points[0] ? `First in range ${formatDateTime(points[0].observation.observedAt)}` : "Most recent loaded"}
+              </span>
             </dd>
           </div>
         </dl>
@@ -247,22 +251,24 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
               ))}
               {series.map((s, i) => {
                 const color = COLORS[i % COLORS.length];
-                // Step-after path: each observed price is held only until the next observation
-                // of the SAME listing. Nothing is drawn beyond the last observation.
-                const d = s.points
-                  .map((p, j) => {
-                    const px = x(p.t);
-                    const py = y(p.priceCents);
-                    if (j === 0) return `M${px},${py}`;
-                    return `H${px}V${py}`;
-                  })
-                  .join("");
+                // Dots only: each is one recorded check. No price is drawn between or beyond checks.
+                // Hollow dots mark checks where the listing was out of stock.
                 return (
                   <g key={s.key}>
-                    {s.points.length > 1 && <path d={d} fill="none" stroke={color} strokeWidth={1.25} strokeOpacity={0.55} />}
-                    {s.points.map((p: Point) => (
-                      <circle key={p.observation.observationId} cx={x(p.t)} cy={y(p.priceCents)} r={3} fill={color} />
-                    ))}
+                    {s.points.map((p: Point) => {
+                      const oos = p.observation.inStock === false;
+                      return (
+                        <circle
+                          key={p.observation.observationId}
+                          cx={x(p.t)}
+                          cy={y(p.priceCents)}
+                          r={5}
+                          fill={oos ? "#FFFFFF" : color}
+                          stroke={color}
+                          strokeWidth={2.25}
+                        />
+                      );
+                    })}
                   </g>
                 );
               })}
@@ -331,8 +337,8 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
         </ul>
       )}
       <p className={styles.caption}>
-        Each dot is a recorded price check. Lines join consecutive checks of the same listing; no prices are estimated
-        between or beyond them. Only {conditionKeyLabel(compatibility).toLowerCase()} offers for this printing are shown.
+        Each dot is a real price check. PriceLens never draws estimated prices between checks; ranges fill in as more
+        checks are recorded. Only {conditionKeyLabel(compatibility).toLowerCase()} offers for this printing are shown.
       </p>
 
       {points.length > 0 && (

@@ -2,7 +2,7 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useStats } from "../../api/queries";
 import { CONDITION_LABELS, DOMAIN_LABELS, gameLabel } from "../../lib/format";
 import { centsToDollarsInput, dollarsInputToCents } from "../../lib/money";
-import { CONDITIONS, DOMAINS, GRADING_COMPANIES, type SearchState } from "../../lib/searchState";
+import { CONDITIONS, DOMAINS, GRADING_COMPANIES, isInStockOnly, type SearchState } from "../../lib/searchState";
 import styles from "./FilterPanel.module.css";
 
 interface Props {
@@ -19,27 +19,30 @@ function Group({ legend, children }: { legend: string; children: ReactNode }) {
   );
 }
 
-/** Single-value radio list; "Any" clears the parameter. */
+type Look = "list" | "segmented" | "pills";
+
+/** Single-value radio set built from real radio inputs; "Any" clears the parameter. */
 function RadioList<T extends string>({
   name,
   value,
   options,
   onSelect,
   anyLabel = "Any",
-  segmented = false,
+  look = "list",
 }: {
   name: string;
   value: T | undefined;
-  options: { value: T; label: string }[];
+  options: { value: T; label: string; short?: string }[];
   onSelect: (v: T | undefined) => void;
   anyLabel?: string;
-  segmented?: boolean;
+  look?: Look;
 }) {
   const id = useId();
+  const all = [{ value: undefined, label: anyLabel } as { value: T | undefined; label: string; short?: string }, ...options];
   return (
-    <div className={segmented ? styles.segmented : styles.radios}>
-      {[{ value: undefined, label: anyLabel } as { value: T | undefined; label: string }, ...options].map(o => (
-        <label key={o.value ?? "any"} className={styles.radio} htmlFor={`${id}-${o.value ?? "any"}`}>
+    <div className={styles[look]}>
+      {all.map(o => (
+        <label key={o.value ?? "any"} className={styles.radio} htmlFor={`${id}-${o.value ?? "any"}`} title={o.short ? o.label : undefined}>
           <input
             id={`${id}-${o.value ?? "any"}`}
             type="radio"
@@ -47,7 +50,14 @@ function RadioList<T extends string>({
             checked={value === o.value}
             onChange={() => onSelect(o.value)}
           />
-          <span>{o.label}</span>
+          {o.short ? (
+            <>
+              <span aria-hidden="true">{o.short}</span>
+              <span className="visually-hidden">{o.label}</span>
+            </>
+          ) : (
+            <span>{o.label}</span>
+          )}
         </label>
       ))}
     </div>
@@ -82,10 +92,12 @@ function TextFilters({ state, onChange }: Props) {
 
   return (
     <form onSubmit={submit} className={styles.textForm}>
-      {field("set", "Set", "Name or code")}
+      {field("set", "Set", "Name or code, e.g. Base Set")}
+      <div className={styles.pair}>
+        {field("language", "Language", "e.g. English")}
+        {field("finish", "Finish", "e.g. Holofoil")}
+      </div>
       {field("edition", "Edition", "e.g. 1st Edition")}
-      {field("language", "Language", "e.g. English")}
-      {field("finish", "Finish", "e.g. Holofoil")}
       <button type="submit" className={styles.apply}>
         Apply
       </button>
@@ -116,7 +128,7 @@ function PriceFilter({ state, onChange }: Props) {
   const errorId = useId();
   return (
     <form onSubmit={submit} className={styles.priceForm} noValidate>
-      <div className={styles.priceRow}>
+      <div className={styles.pair}>
         <label className={styles.textField}>
           <span>Min (USD)</span>
           <input
@@ -145,7 +157,6 @@ function PriceFilter({ state, onChange }: Props) {
           {error}
         </p>
       )}
-      <p className={styles.hint}>Lowest in-stock item price checked in the last 24 hours.</p>
       <button type="submit" className={styles.apply}>
         Apply price
       </button>
@@ -153,7 +164,7 @@ function PriceFilter({ state, onChange }: Props) {
   );
 }
 
-export function FilterPanel({ state, onChange }: Props) {
+export function FilterPanel({ state, onChange, onReset }: Props & { onReset?: () => void }) {
   const stats = useStats();
   const games = (stats.data?.games ?? [])
     .filter(g => g.itemCount > 0 && (!state.domain || g.domain === state.domain))
@@ -162,15 +173,38 @@ export function FilterPanel({ state, onChange }: Props) {
   if (state.game && !games.some(g => g.game === state.game)) {
     games.unshift({ domain: state.domain ?? "TCG", game: state.game, itemCount: 0 });
   }
+  const inStock = isInStockOnly(state);
 
   return (
     <div className={styles.panel}>
+      {onReset && (
+        <div className={styles.head}>
+          <h2 className={styles.title}>Filters</h2>
+          <button type="button" className={styles.reset} onClick={onReset}>
+            Reset
+          </button>
+        </div>
+      )}
+
+      <Group legend="Availability">
+        <label className={styles.switchRow}>
+          <span>In stock, checked in the last 24 h</span>
+          <input
+            type="checkbox"
+            className={styles.switch}
+            checked={inStock}
+            onChange={e => onChange({ inStockOnly: e.target.checked ? undefined : false })}
+          />
+        </label>
+        {!inStock && <p className={styles.hint}>Including cards with no current offer.</p>}
+      </Group>
+
       <Group legend="Product type">
         <RadioList
           name="category"
           value={state.category}
           anyLabel="All"
-          segmented
+          look="segmented"
           options={[
             { value: "SINGLE", label: "Singles" },
             { value: "SEALED", label: "Sealed" },
@@ -211,7 +245,12 @@ export function FilterPanel({ state, onChange }: Props) {
         <RadioList
           name="condition"
           value={state.condition}
-          options={CONDITIONS.map(c => ({ value: c, label: CONDITION_LABELS[c] ?? c }))}
+          look="pills"
+          options={CONDITIONS.map(c => ({
+            value: c,
+            label: CONDITION_LABELS[c] ?? c,
+            short: c === "SEALED" ? "Sealed" : c === "UNKNOWN" ? "Not stated" : c,
+          }))}
           onSelect={v => onChange({ condition: v })}
         />
       </Group>
@@ -220,6 +259,7 @@ export function FilterPanel({ state, onChange }: Props) {
         <RadioList
           name="graded"
           value={state.isGraded === undefined ? undefined : state.isGraded ? "true" : "false"}
+          look="pills"
           options={[
             { value: "false", label: "Ungraded" },
             { value: "true", label: "Graded" },
@@ -227,14 +267,12 @@ export function FilterPanel({ state, onChange }: Props) {
           onSelect={v => onChange({ isGraded: v === undefined ? undefined : v === "true" })}
         />
         {state.isGraded !== false && (
-          <div className={styles.gradeRow}>
+          <div className={styles.pair}>
             <label className={styles.selectField}>
               <span>Grader</span>
               <select
                 value={state.gradingCompany ?? ""}
-                onChange={e =>
-                  onChange({ gradingCompany: (e.target.value || undefined) as SearchState["gradingCompany"] })
-                }
+                onChange={e => onChange({ gradingCompany: (e.target.value || undefined) as SearchState["gradingCompany"] })}
               >
                 <option value="">Any</option>
                 {GRADING_COMPANIES.map(g => (
@@ -249,23 +287,12 @@ export function FilterPanel({ state, onChange }: Props) {
         )}
       </Group>
 
-      <Group legend="Set · Printing">
+      <Group legend="Set and printing">
         <TextFilters key={[state.set, state.edition, state.language, state.finish].join("|")} state={state} onChange={onChange} />
       </Group>
 
-      <Group legend="Item price">
+      <Group legend="Item price, USD">
         <PriceFilter key={`${state.minPriceCents}-${state.maxPriceCents}`} state={state} onChange={onChange} />
-      </Group>
-
-      <Group legend="Availability">
-        <label className={styles.check}>
-          <input
-            type="checkbox"
-            checked={state.inStockOnly === true}
-            onChange={e => onChange({ inStockOnly: e.target.checked ? true : undefined })}
-          />
-          <span>In stock, checked in the last 24 h</span>
-        </label>
       </Group>
     </div>
   );

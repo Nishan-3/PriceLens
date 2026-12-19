@@ -1,0 +1,25 @@
+.logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  min-height: var(--touch);
+  color: #fff;
+  text-decoration: none;
+}
+
+.wordmark {
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 1.4375rem;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+.lens {
+  color: var(--color-mint-2);
+}
+
+.logo:focus-visible {
+  outline-color: var(--color-mint);
+}

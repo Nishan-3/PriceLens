@@ -5,17 +5,34 @@ import { formatCents } from "../lib/money";
 import { CardImage } from "./CardImage";
 import styles from "./ProductCard.module.css";
 
+/** Set name without a trailing collector number some catalogs append ("SM9 - 14/181" → "SM9"). */
+export function cleanSetName(card: CardSummary): string | null {
+  const set = card.setName ?? card.setCode;
+  if (!set) return null;
+  const num = card.collectorNumber;
+  if (num && set !== num && set.endsWith(num)) return set.slice(0, -num.length).replace(/[\s\-–·:#]+$/, "") || set;
+  return set;
+}
+
+const NOT_A_VALUE = new Set(["none", "unspecified", "unknown", "n/a"]);
+
 export function identityLine(card: CardSummary): string {
   const parts: string[] = [];
-  if (card.setName) parts.push(card.setName);
-  else if (card.setCode) parts.push(card.setCode);
+  const set = cleanSetName(card);
+  if (set) parts.push(set);
   if (card.collectibleDomain === "SPORTS" && card.releaseYear) parts.push(String(card.releaseYear));
   return parts.join(" · ");
 }
 
 export function printingTags(card: CardSummary): string[] {
+  const set = (card.setName ?? "").toLowerCase();
   return [card.edition, card.artworkVariant, card.parallelName, card.rarity, card.isPromo ? "Promo" : null].filter(
-    (p): p is string => Boolean(p),
+    (p, i, all): p is string =>
+      Boolean(p) &&
+      !NOT_A_VALUE.has(p!.trim().toLowerCase()) &&
+      // "Base Set Unlimited" already says "Unlimited".
+      !set.includes(p!.trim().toLowerCase()) &&
+      all.indexOf(p) === i,
   );
 }
 
@@ -23,50 +40,71 @@ export function printingLine(card: CardSummary): string {
   return printingTags(card).join(" · ");
 }
 
-export function ProductCard({ card, eagerImage = false }: { card: CardSummary; eagerImage?: boolean }) {
-  // lowestInStockPriceCents is the lowest fresh (≤24 h) in-stock ITEM price across all
-  // variants and conditions, so it is labelled "any condition", never as NM.
+/** Exact printing in one line: set, then edition/variant/rarity. */
+export function exactPrinting(card: CardSummary, withGame = false): string {
+  return [withGame ? gameLabel(card.game) : null, identityLine(card), printingLine(card)].filter(Boolean).join(" · ");
+}
+
+export function compareLabel(card: CardSummary): string {
+  if (card.lowestInStockPriceCents === null) return "View card";
+  return card.retailerCount > 1 ? `Compare ${card.retailerCount} offers` : "View offer";
+}
+
+export function cardHref(card: CardSummary): string {
+  return `/cards/${encodeURIComponent(card.id)}`;
+}
+
+/** In-stock store count with the freshness dot. */
+export function StoreCount({ count, className = "" }: { count: number; className?: string }) {
+  return (
+    <span className={`${styles.stores} ${className}`}>
+      <span className="live-dot" aria-hidden="true" />
+      {plural(count, "store")}
+    </span>
+  );
+}
+
+/**
+ * Result card: image → name → exact printing → number → starting price → availability → action.
+ * lowestInStockPriceCents is the lowest fresh (≤24 h) in-stock ITEM price across all variants and
+ * conditions, so the page states "any condition" once and the card never calls it Near Mint.
+ */
+export function ProductCard({ card, eagerImage = false, showGame = false }: { card: CardSummary; eagerImage?: boolean; showGame?: boolean }) {
   const price = formatCents(card.lowestInStockPriceCents, card.lowestInStockCurrency);
-  const tags = printingTags(card);
-  const identity = [gameLabel(card.game), identityLine(card)].filter(Boolean).join(" · ");
   const sealed = card.category === "SEALED";
+  const printing = exactPrinting(card, showGame);
 
   return (
     <article className={styles.card}>
-      <Link to={`/cards/${encodeURIComponent(card.id)}`} className={styles.link}>
-        <CardImage src={card.imageUrl} alt={card.name} eager={eagerImage} />
-        <div className={styles.body}>
+      <Link to={cardHref(card)} className={styles.link}>
+        <span className={styles.media}>
+          <CardImage src={card.imageUrl} alt={printing ? `${card.name}, ${printing}` : card.name} eager={eagerImage} tone="clear" className={styles.image} />
+        </span>
+        <span className={styles.body}>
           <h3 className={styles.name}>{card.name}</h3>
-          <p className={styles.meta}>{identity}</p>
-          {(card.collectorNumber || sealed || tags.length > 0) && (
-            <p className={styles.tags}>
-              {card.collectorNumber && <span className={`num ${styles.number}`}>{card.collectorNumber}</span>}
-              {sealed && <span className={`mono ${styles.number}`}>SEALED</span>}
-              {tags.map(t => (
-                <span key={t} className={styles.tag}>
-                  {t}
-                </span>
-              ))}
-            </p>
+          {printing && <span className={styles.printing}>{printing}</span>}
+          {(card.collectorNumber || sealed) && (
+            <span className={`num ${styles.number}`}>{sealed ? "Sealed product" : card.collectorNumber}</span>
           )}
-        </div>
+          <span className={styles.priceRow}>
+            {price ? (
+              <>
+                <span className={`num ${styles.amount}`}>
+                  <span className="visually-hidden">From </span>
+                  {price}
+                  <span className="visually-hidden"> lowest in-stock item price, any condition,</span>
+                </span>
+                <StoreCount count={card.retailerCount} />
+              </>
+            ) : (
+              <span className={styles.unavailable}>Not in stock at tracked stores</span>
+            )}
+          </span>
+        </span>
+        <span className={styles.cta} aria-hidden="true">
+          {compareLabel(card)}
+        </span>
       </Link>
-      <div className={styles.price}>
-        {price ? (
-          <>
-            <p>
-              <span className={styles.from}>From</span> <span className={`num ${styles.amount}`}>{price}</span>
-            </p>
-            <p className={styles.sub}>Item price · any condition</p>
-            <p className={styles.stock}>In stock at {plural(card.retailerCount, "store")}</p>
-          </>
-        ) : (
-          <>
-            <p className={styles.sub}>Not in stock at tracked stores</p>
-            <p className={styles.sub}>No offer checked in the last 24 h</p>
-          </>
-        )}
-      </div>
     </article>
   );
 }

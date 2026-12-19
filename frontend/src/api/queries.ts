@@ -1,4 +1,4 @@
-import { QueryClient, keepPreviousData, useQuery } from "@tanstack/react-query";
+import { QueryClient, keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiGet } from "./client";
 import type {
   CardDetail,
@@ -9,6 +9,7 @@ import type {
   Pagination,
   Suggestions,
 } from "./types";
+import { pickSpotlight, type Spotlight } from "../lib/spotlight";
 import { toApiParams, type SearchState } from "../lib/searchState";
 
 const MAX_RETRIES = 2;
@@ -47,6 +48,7 @@ export const keys = {
   suggestions: (q: string) => ["suggestions", q] as const,
   card: (id: string) => ["card", id] as const,
   offers: (id: string) => ["offers", id] as const,
+  spotlight: (ids: string[]) => ["spotlight", ids] as const,
   history: (id: string, variantId: string, currency: string, from: string | undefined) =>
     ["history", id, variantId, currency, from ?? "all"] as const,
 };
@@ -72,13 +74,51 @@ export async function fetchSearch(s: SearchState, signal?: AbortSignal, limit?: 
   };
 }
 
-export function useSearch(s: SearchState, options: { enabled?: boolean; limit?: number } = {}) {
-  const { enabled = true, limit } = options;
+export function useSearch(s: SearchState, options: { enabled?: boolean; limit?: number; keepPrevious?: boolean } = {}) {
+  const { enabled = true, limit, keepPrevious = true } = options;
   return useQuery({
     queryKey: keys.search(s, limit),
     queryFn: ({ signal }) => fetchSearch(s, signal, limit),
-    placeholderData: keepPreviousData,
+    placeholderData: keepPrevious ? keepPreviousData : undefined,
     enabled,
+  });
+}
+
+export async function fetchOffers(id: string, signal?: AbortSignal): Promise<OffersComparison> {
+  return (await apiGet<OffersComparison>(`/api/cards/${encodeURIComponent(id)}/offers`, {}, signal)).data;
+}
+
+/** How many candidates the homepage spotlight inspects, one offers request at a time. */
+export const SPOTLIGHT_MAX_CANDIDATES = 4;
+
+/**
+ * Homepage spotlight: walks the candidates in order and returns the first card with a genuinely
+ * comparable group (see pickSpotlight). A candidate that disappeared (404) is skipped; any other
+ * failure is surfaced so the section can show its own error without affecting the rest of the page.
+ */
+export function useSpotlight(candidates: CardSummary[] | undefined) {
+  const client = useQueryClient();
+  const ids = (candidates ?? []).slice(0, SPOTLIGHT_MAX_CANDIDATES).map(c => c.id);
+  return useQuery({
+    queryKey: keys.spotlight(ids),
+    enabled: ids.length > 0,
+    staleTime: 5 * 60_000,
+    queryFn: async ({ signal }): Promise<Spotlight | null> => {
+      for (const card of (candidates ?? []).slice(0, SPOTLIGHT_MAX_CANDIDATES)) {
+        let offers: OffersComparison;
+        try {
+          offers = await fetchOffers(card.id, signal);
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 404) continue;
+          throw error;
+        }
+        // The card page can open instantly with the same comparison data.
+        client.setQueryData(keys.offers(card.id), offers);
+        const pick = pickSpotlight(card, offers);
+        if (pick) return pick;
+      }
+      return null;
+    },
   });
 }
 
@@ -105,8 +145,7 @@ export function useCard(id: string) {
 export function useOffers(id: string) {
   return useQuery({
     queryKey: keys.offers(id),
-    queryFn: async ({ signal }) =>
-      (await apiGet<OffersComparison>(`/api/cards/${encodeURIComponent(id)}/offers`, {}, signal)).data,
+    queryFn: ({ signal }) => fetchOffers(id, signal),
   });
 }
 

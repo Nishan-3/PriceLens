@@ -8,8 +8,13 @@
 }
 
 .thumb {
-  width: 44px;
-  flex: none;
+  width: 100%;
+  border-radius: 3px;
+}
+
+.clear {
+  background: transparent;
+  overflow: visible;
 }
 
 .img {
