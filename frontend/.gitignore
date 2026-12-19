@@ -14,3 +14,6 @@ coverage/
 playwright-report/
 test-results/
 blob-report/
+
+# Local review screenshots (large; not versioned)
+docs/screenshots/
