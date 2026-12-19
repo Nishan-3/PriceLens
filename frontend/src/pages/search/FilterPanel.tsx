@@ -25,16 +25,20 @@ function RadioList<T extends string>({
   value,
   options,
   onSelect,
+  anyLabel = "Any",
+  segmented = false,
 }: {
   name: string;
   value: T | undefined;
   options: { value: T; label: string }[];
   onSelect: (v: T | undefined) => void;
+  anyLabel?: string;
+  segmented?: boolean;
 }) {
   const id = useId();
   return (
-    <div className={styles.radios}>
-      {[{ value: undefined, label: "Any" } as { value: T | undefined; label: string }, ...options].map(o => (
+    <div className={segmented ? styles.segmented : styles.radios}>
+      {[{ value: undefined, label: anyLabel } as { value: T | undefined; label: string }, ...options].map(o => (
         <label key={o.value ?? "any"} className={styles.radio} htmlFor={`${id}-${o.value ?? "any"}`}>
           <input
             id={`${id}-${o.value ?? "any"}`}
@@ -161,21 +165,12 @@ export function FilterPanel({ state, onChange }: Props) {
 
   return (
     <div className={styles.panel}>
-      <Group legend="Availability">
-        <label className={styles.check}>
-          <input
-            type="checkbox"
-            checked={state.inStockOnly === true}
-            onChange={e => onChange({ inStockOnly: e.target.checked ? true : undefined })}
-          />
-          <span>In stock, checked in the last 24 h</span>
-        </label>
-      </Group>
-
-      <Group legend="Type">
+      <Group legend="Product type">
         <RadioList
           name="category"
           value={state.category}
+          anyLabel="All"
+          segmented
           options={[
             { value: "SINGLE", label: "Singles" },
             { value: "SEALED", label: "Sealed" },
@@ -254,12 +249,23 @@ export function FilterPanel({ state, onChange }: Props) {
         )}
       </Group>
 
-      <Group legend="Price">
+      <Group legend="Set · Printing">
+        <TextFilters key={[state.set, state.edition, state.language, state.finish].join("|")} state={state} onChange={onChange} />
+      </Group>
+
+      <Group legend="Item price">
         <PriceFilter key={`${state.minPriceCents}-${state.maxPriceCents}`} state={state} onChange={onChange} />
       </Group>
 
-      <Group legend="Printing">
-        <TextFilters key={[state.set, state.edition, state.language, state.finish].join("|")} state={state} onChange={onChange} />
+      <Group legend="Availability">
+        <label className={styles.check}>
+          <input
+            type="checkbox"
+            checked={state.inStockOnly === true}
+            onChange={e => onChange({ inStockOnly: e.target.checked ? true : undefined })}
+          />
+          <span>In stock, checked in the last 24 h</span>
+        </label>
       </Group>
     </div>
   );

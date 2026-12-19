@@ -3,23 +3,21 @@
   grid-template-columns: 232px minmax(0, 1fr);
   grid-template-areas:
     "head head"
-    "side toolbar"
+    "toolbar toolbar"
     "side results";
-  column-gap: var(--space-8);
+  column-gap: var(--space-6);
   row-gap: var(--space-4);
-  padding-top: var(--space-8);
+  padding-top: var(--space-6);
   align-items: start;
 }
 
 .head {
   grid-area: head;
   display: flex;
-  align-items: baseline;
+  align-items: flex-end;
   justify-content: space-between;
   gap: var(--space-4);
   flex-wrap: wrap;
-  padding-bottom: var(--space-4);
-  border-bottom: var(--border);
 }
 
 .title {
@@ -43,6 +41,10 @@
   align-items: center;
   gap: var(--space-3);
   flex-wrap: wrap;
+}
+
+.toolbar:not(:has(li)) {
+  display: none;
 }
 
 .filterButton {
@@ -70,11 +72,11 @@
   gap: var(--space-2);
   min-height: 30px;
   padding: 0 var(--space-2) 0 var(--space-3);
-  border: 1px solid var(--color-accent);
+  border: 1px solid var(--color-border-strong);
   border-radius: 999px;
-  background: var(--color-accent-soft);
-  color: var(--color-accent-ink);
-  font-size: var(--text-sm);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: var(--text-xs);
 }
 
 .chip span {
@@ -83,21 +85,20 @@
 }
 
 .chip:hover {
-  background: #d8eae7;
+  border-color: var(--color-ink-3);
 }
 
 .clear {
   min-height: 30px;
   border: 0;
   background: none;
-  color: var(--color-ink-2);
-  font-size: var(--text-sm);
+  color: var(--color-accent);
+  font-size: var(--text-xs);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
 .sort {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -130,8 +131,8 @@
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: var(--space-4);
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: var(--space-3);
   margin: 0;
   transition: opacity var(--dur) var(--ease);
 }
@@ -145,10 +146,21 @@
   border-radius: var(--radius-lg);
 }
 
-.pageInfo {
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
   margin-top: var(--space-6);
-  text-align: center;
-  color: var(--color-ink-3);
+}
+
+.footer > nav {
+  margin-top: 0;
+}
+
+.pageInfo {
+  color: var(--color-ink-2);
   font-size: var(--text-sm);
 }
 
@@ -208,7 +220,15 @@
       "head"
       "toolbar"
       "results";
-    padding-top: var(--space-6);
+    padding-top: var(--space-5);
+  }
+
+  .toolbar:not(:has(li)) {
+    display: flex;
+  }
+
+  .footer {
+    justify-content: center;
   }
 
   .sidebar {

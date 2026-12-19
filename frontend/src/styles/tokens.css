@@ -1,20 +1,22 @@
 /* PriceLens design tokens: off-white canvas, dark ink, restrained teal, hairline borders. */
 :root {
   /* Color */
-  --color-bg: #fafaf7;
+  --color-bg: #f8f8f6;
+  --color-header: #ffffff;
   --color-surface: #ffffff;
   --color-surface-muted: #f3f3ee;
   --color-ink: #121417;
   --color-ink-2: #3d434a;
   --color-ink-3: #5f666e; /* ≥ 4.5:1 on --color-bg */
-  --color-border: #e3e3dc;
+  --color-border: #e4e4df;
   --color-border-strong: #c9c9c0;
   --color-accent: #0f6e66; /* teal; 5.9:1 on white */
   --color-accent-hover: #0b5a53;
   --color-accent-soft: #e7f1ef;
   --color-accent-ink: #0a4f49;
   --color-warn: #8a4b00;
-  --color-warn-soft: #fbf1e2;
+  --color-warn-soft: #fdf4e3;
+  --color-warn-border: #f0dcb4;
   --color-danger: #b42318;
   --color-danger-soft: #fdecea;
   --color-focus: #0f6e66;
@@ -55,7 +57,7 @@
   --shadow-pop: 0 6px 24px rgb(18 20 23 / 0.08), 0 1px 2px rgb(18 20 23 / 0.06);
 
   /* Layout */
-  --page-max: 1240px;
+  --page-max: 1200px;
   --page-pad: clamp(1rem, 0.5rem + 2vw, 2rem);
   --header-h: 60px;
   --touch: 44px;

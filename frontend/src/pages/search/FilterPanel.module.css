@@ -5,25 +5,69 @@
 
 .group {
   margin: 0;
-  padding: var(--space-4) 0;
+  padding: 0 0 var(--space-5);
   border: 0;
-  border-top: var(--border);
   min-width: 0;
 }
 
-.group:first-child {
-  border-top: 0;
-  padding-top: 0;
-}
-
 .legend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
   padding: 0;
   margin-bottom: var(--space-2);
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--color-ink-2);
+  color: var(--color-ink);
+}
+
+.legend::after {
+  content: "";
+  flex: 1;
+  border-top: var(--border);
+}
+
+/* Segmented control built from real radio inputs (keyboard: arrow keys). */
+.segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.segmented .radio {
+  position: relative;
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 var(--space-2);
+  border-left: var(--border);
+}
+
+.segmented .radio:first-child {
+  border-left: 0;
+}
+
+.segmented .radio input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
+
+.segmented .radio:has(input:checked) {
+  background: var(--color-ink);
+  color: #fff;
+}
+
+.segmented .radio:has(input:focus-visible) {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
 }
 
 .radios {

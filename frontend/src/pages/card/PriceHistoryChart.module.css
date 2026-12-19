@@ -53,23 +53,29 @@
 
 .stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, auto));
-  justify-content: start;
-  gap: var(--space-10);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-4) var(--space-6);
   margin: 0;
 }
 
 .stats dt {
   color: var(--color-ink-3);
   font-size: var(--text-xs);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
 }
 
 .stats dd {
   margin: 0;
-  font-size: var(--text-md);
-  font-weight: var(--weight-medium);
+}
+
+.stats dd :global(.num) {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+
+@media (max-width: 720px) {
+  .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .statNote {

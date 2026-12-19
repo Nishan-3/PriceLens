@@ -69,3 +69,34 @@ function unknown(): ShippingDescription {
     totalLabel: null,
   };
 }
+
+export interface DeliveredCell {
+  /** Delivered amount text, or null when it can't be stated. */
+  value: string | null;
+  note: string;
+}
+
+/** Delivered column: exact totals, explicitly labelled estimates, otherwise nothing. */
+export function deliveredCell(o: Offer): DeliveredCell {
+  if (o.shippingBasis === "EXACT" && o.shippingStatus === "KNOWN") {
+    const total = formatCents(o.deliveredPriceCents, o.currency);
+    if (total) return { value: total, note: "Before tax" };
+  }
+  if (o.shippingBasis === "ESTIMATED") {
+    const total = formatCents(o.estimatedDeliveredPriceCents, o.currency);
+    if (total) return { value: `Est. ${total}`, note: "Estimate, before tax" };
+  }
+  return { value: null, note: "Needs exact shipping" };
+}
+
+/** Short qualifier shown under the shipping amount. */
+export function shippingNote(kind: ShippingKind): string {
+  switch (kind) {
+    case "exact":
+      return "Exact, store policy";
+    case "estimate":
+      return "Estimate";
+    default:
+      return "See retailer";
+  }
+}

@@ -16,6 +16,8 @@ export interface Series {
 export interface HistoryStats {
   lowCents: number;
   highCents: number;
+  lowPoint: Point;
+  highPoint: Point;
   latest: Point;
   observationCount: number;
 }
@@ -64,20 +66,27 @@ export function buildSeries(obs: HistoryObservation[]): Series[] {
 }
 
 export function computeStats(series: Series[]): HistoryStats | null {
-  let low = Infinity;
-  let high = -Infinity;
+  let lowPoint: Point | null = null;
+  let highPoint: Point | null = null;
   let latest: Point | null = null;
   let count = 0;
   for (const s of series) {
     for (const p of s.points) {
       count++;
-      if (p.priceCents < low) low = p.priceCents;
-      if (p.priceCents > high) high = p.priceCents;
+      if (!lowPoint || p.priceCents < lowPoint.priceCents) lowPoint = p;
+      if (!highPoint || p.priceCents > highPoint.priceCents) highPoint = p;
       if (!latest || p.t > latest.t) latest = p;
     }
   }
-  if (!latest) return null;
-  return { lowCents: low, highCents: high, latest, observationCount: count };
+  if (!latest || !lowPoint || !highPoint) return null;
+  return {
+    lowCents: lowPoint.priceCents,
+    highCents: highPoint.priceCents,
+    lowPoint,
+    highPoint,
+    latest,
+    observationCount: count,
+  };
 }
 
 export const RANGES = [

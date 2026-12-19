@@ -35,34 +35,28 @@ export function LowestPricePanel({ group }: { group: OfferGroup }) {
 
   return (
     <section className={styles.panel} aria-labelledby="lowest-title">
-      <h2 id="lowest-title" className={styles.panelLabel}>
-        {label} · {cond}
-      </h2>
-      <p className={styles.panelPrice}>
-        <span className="num">{price}</span>
-        <span className={styles.panelAt}>at {rec.offer.retailer.name}</span>
-      </p>
-      <p className={styles.panelMeta}>
-        {rec.basis === "DELIVERED" ? (
-          <>Includes {ship.label.toLowerCase()} from the retailer's published policy.</>
-        ) : (
-          <>
-            {ship.kind === "estimate" && ship.totalLabel ? `${ship.totalLabel} (estimate). ` : ""}
-            Not every offer here has a known shipping cost, so offers are compared by item price. Shipping is added at
-            checkout.
-          </>
-        )}
-      </p>
-      <p className={styles.panelMeta}>
-        {rec.isCrossRetailer
-          ? `Compared across ${plural(rec.retailerCount, "retailer")} with in-stock offers checked in the last 24 hours.`
-          : "Only one retailer has a current offer for this printing and condition, so there is nothing to compare it with."}
-        {checked && ` Price checked ${checked}.`}
-      </p>
-      <div className={styles.panelActions}>
+      <div className={styles.panelMain}>
+        <div className={styles.panelFigures}>
+          <h2 id="lowest-title" className={styles.panelLabel}>
+            {label} · {cond}
+          </h2>
+          <p className={`num ${styles.panelPrice}`}>{price}</p>
+          <p className={styles.panelAt}>
+            at <strong>{rec.offer.retailer.name}</strong> · {ship.label}
+            {checked && ` · checked ${checked}`}
+          </p>
+        </div>
         <BuyLink offer={rec.offer} variant="primary" />
       </div>
-      <p className={styles.panelFoot}>The retailer's checkout determines the final amount.</p>
+      <p className={styles.panelNote}>
+        {rec.isCrossRetailer
+          ? `Compared across ${plural(rec.retailerCount, "retailer")} with in-stock offers checked in the last 24 hours, all for this exact printing and condition.`
+          : "Only one retailer has a current offer for this printing and condition, so there is nothing to compare it with."}{" "}
+        {rec.basis === "DELIVERED"
+          ? "Delivered prices use each retailer's published US shipping policy and exclude tax."
+          : "Not every offer here has a known shipping cost, so offers are compared by item price. Shipping and tax are added at checkout."}{" "}
+        The retailer's checkout sets the final amount.
+      </p>
     </section>
   );
 }

@@ -17,8 +17,8 @@
 .page {
   display: inline-grid;
   place-items: center;
-  min-width: var(--touch);
-  min-height: var(--touch);
+  min-width: 36px;
+  min-height: 36px;
   padding: 0 var(--space-3);
   border: var(--border);
   border-radius: var(--radius);
@@ -53,5 +53,13 @@ a.step:hover,
 @media (max-width: 520px) {
   .pages li:not(:has([aria-current])):not(:first-child):not(:last-child) {
     display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .step,
+  .page {
+    min-width: var(--touch);
+    min-height: var(--touch);
   }
 }

@@ -1,201 +1,258 @@
 .home {
   display: grid;
-  gap: var(--space-16);
+  gap: var(--space-12);
 }
 
 .hero {
   display: grid;
   justify-items: center;
   text-align: center;
-  padding-top: clamp(var(--space-10), 8vw, 6rem);
+  padding-top: clamp(var(--space-10), 7vw, 5rem);
   gap: var(--space-4);
 }
 
 .title {
-  max-width: 20ch;
+  max-width: 24ch;
   font-size: var(--text-2xl);
   letter-spacing: -0.025em;
 }
 
 .lede {
-  max-width: 56ch;
+  max-width: 48ch;
   color: var(--color-ink-2);
   font-size: var(--text-md);
 }
 
 .search {
-  width: min(640px, 100%);
-  margin-top: var(--space-4);
+  width: min(608px, 100%);
+  margin-top: var(--space-6);
   text-align: left;
 }
 
 .examples {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: center;
-  gap: var(--space-2);
+  color: var(--color-ink-2);
   font-size: var(--text-sm);
 }
 
-.examplesLabel {
-  color: var(--color-ink-3);
+.examples a {
+  color: var(--color-accent);
+  text-underline-offset: 2px;
 }
 
-.example {
-  display: inline-flex;
-  align-items: center;
-  min-height: 32px;
-  padding: 0 var(--space-3);
-  border: var(--border);
-  border-radius: 999px;
-  background: var(--color-surface);
-  color: var(--color-ink-2);
-  text-decoration: none;
+.examples a:hover {
+  color: var(--color-accent-hover);
 }
 
-.example:hover {
-  border-color: var(--color-border-strong);
-  color: var(--color-ink);
+.h2 {
+  font-size: var(--text-lg);
+  margin-bottom: var(--space-4);
 }
 
 .sectionHead {
   display: flex;
   justify-content: space-between;
-  align-items: flex-end;
+  align-items: baseline;
   gap: var(--space-4);
-  margin-bottom: var(--space-4);
 }
 
-.h2 {
-  font-size: var(--text-lg);
+.sectionHead .h2 {
+  margin-bottom: var(--space-1);
 }
 
 .sectionNote {
-  margin-top: var(--space-1);
+  margin-bottom: var(--space-4);
   color: var(--color-ink-3);
   font-size: var(--text-sm);
 }
 
 .more {
-  flex: none;
   color: var(--color-accent);
   font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  text-decoration: none;
-  min-height: var(--touch);
-  display: inline-flex;
-  align-items: center;
-}
-
-.more:hover {
-  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .games {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: var(--space-3);
   margin: 0;
 }
 
 .game {
   display: grid;
-  gap: var(--space-1);
-  min-height: 84px;
-  padding: var(--space-4);
+  background: var(--color-surface);
+  border: var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  transition: border-color var(--dur) var(--ease);
+}
+
+.game:hover,
+.game:focus-within {
+  border-color: var(--color-border-strong);
+}
+
+.gameLink {
+  display: grid;
+  text-decoration: none;
+  color: inherit;
+}
+
+.gameLink:focus-visible {
+  outline-offset: -2px;
+}
+
+.gameArt {
+  display: grid;
+  place-items: center;
+  height: 90px;
+}
+
+.fan {
+  width: 104px;
+  height: auto;
+  filter: drop-shadow(0 1px 1px rgb(18 20 23 / 0.08));
+}
+
+.gameName {
+  padding: var(--space-3) var(--space-3) 0;
+  font-weight: var(--weight-semibold);
+  font-size: var(--text-sm);
+}
+
+.gameSub {
+  padding: 2px var(--space-3) var(--space-3);
+  color: var(--color-ink-3);
+  font-size: var(--text-xs);
+}
+
+.gameSub a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.gameSub a:hover {
+  color: var(--color-accent);
+  text-decoration: underline;
+}
+
+.compactGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.compact {
+  display: flex;
+  gap: var(--space-3);
+  height: 100%;
+  padding: var(--space-3);
   background: var(--color-surface);
   border: var(--border);
   border-radius: var(--radius-lg);
   text-decoration: none;
-  align-content: space-between;
+  color: inherit;
   transition: border-color var(--dur) var(--ease);
 }
 
-.game:hover {
-  border-color: var(--color-accent);
+.compact:hover {
+  border-color: var(--color-border-strong);
 }
 
-.gameName {
-  font-weight: var(--weight-semibold);
+.thumb {
+  width: 46px;
+  flex: none;
 }
 
-.gameCount {
-  color: var(--color-ink-3);
-  font-size: var(--text-sm);
-}
-
-.gameSkeleton {
-  height: 84px;
-  border-radius: var(--radius-lg);
-}
-
-.grid {
+.compactBody {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: var(--space-4);
-  margin: 0;
+  gap: 1px;
+  align-content: start;
+  min-width: 0;
 }
 
-.cardSkeleton {
-  height: 400px;
+.compactName {
+  font-weight: var(--weight-semibold);
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compact:hover .compactName {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.compactMeta,
+.compactNote {
+  color: var(--color-ink-3);
+  font-size: var(--text-xs);
+}
+
+.compactMeta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compactPrice {
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+
+.compactPrice :global(.num) {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--color-ink);
+}
+
+.compactSkeleton {
+  height: 92px;
   border-radius: var(--radius-lg);
 }
 
 .how {
-  padding-top: var(--space-8);
-  border-top: var(--border);
-}
-
-.steps {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-8);
-  margin: var(--space-6) 0 0;
-  counter-reset: step;
-}
-
-.steps li {
-  counter-increment: step;
-  display: grid;
-  gap: var(--space-2);
-  align-content: start;
-}
-
-.steps li::before {
-  content: "0" counter(step);
-  font-family: var(--font-mono);
-  color: var(--color-accent);
   font-size: var(--text-sm);
-}
-
-.steps h3 {
-  font-size: var(--text-base);
-}
-
-.steps p {
   color: var(--color-ink-2);
-  font-size: var(--text-sm);
 }
 
-@media (max-width: 860px) {
+.how strong {
+  color: var(--color-ink);
+  font-weight: var(--weight-semibold);
+}
+
+@media (max-width: 1080px) {
   .games {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .steps {
+  .compactGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .how {
     grid-template-columns: 1fr;
-    gap: var(--space-6);
+    gap: var(--space-4);
   }
 }
 
 @media (max-width: 520px) {
-  .grid {
+  .games {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-3);
+  }
+
+  .compactGrid {
+    grid-template-columns: 1fr;
   }
 
   .home {
-    gap: var(--space-12);
+    gap: var(--space-10);
   }
 }

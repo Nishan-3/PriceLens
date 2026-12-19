@@ -13,35 +13,42 @@ export function identityLine(card: CardSummary): string {
   return parts.join(" · ");
 }
 
+export function printingTags(card: CardSummary): string[] {
+  return [card.edition, card.artworkVariant, card.parallelName, card.rarity, card.isPromo ? "Promo" : null].filter(
+    (p): p is string => Boolean(p),
+  );
+}
+
 export function printingLine(card: CardSummary): string {
-  return [card.edition, card.artworkVariant, card.parallelName, card.rarity, card.isPromo ? "Promo" : null]
-    .filter((p): p is string => Boolean(p))
-    .join(" · ");
+  return printingTags(card).join(" · ");
 }
 
 export function ProductCard({ card, eagerImage = false }: { card: CardSummary; eagerImage?: boolean }) {
   // lowestInStockPriceCents is the lowest fresh (≤24 h) in-stock ITEM price across all
-  // variants and conditions, so it is labelled "from … any condition", never as NM.
+  // variants and conditions, so it is labelled "any condition", never as NM.
   const price = formatCents(card.lowestInStockPriceCents, card.lowestInStockCurrency);
-  const printing = printingLine(card);
-  const identity = identityLine(card);
+  const tags = printingTags(card);
+  const identity = [gameLabel(card.game), identityLine(card)].filter(Boolean).join(" · ");
+  const sealed = card.category === "SEALED";
 
   return (
     <article className={styles.card}>
       <Link to={`/cards/${encodeURIComponent(card.id)}`} className={styles.link}>
         <CardImage src={card.imageUrl} alt={card.name} eager={eagerImage} />
         <div className={styles.body}>
-          <p className={styles.game}>
-            {gameLabel(card.game)}
-            {card.category === "SEALED" && <span className={styles.tag}>Sealed</span>}
-          </p>
           <h3 className={styles.name}>{card.name}</h3>
-          {identity && <p className={styles.meta}>{identity}</p>}
-          <p className={styles.meta}>
-            {card.collectorNumber && <span className="num">#{card.collectorNumber}</span>}
-            {card.collectorNumber && printing && " · "}
-            {printing}
-          </p>
+          <p className={styles.meta}>{identity}</p>
+          {(card.collectorNumber || sealed || tags.length > 0) && (
+            <p className={styles.tags}>
+              {card.collectorNumber && <span className={`num ${styles.number}`}>{card.collectorNumber}</span>}
+              {sealed && <span className={`mono ${styles.number}`}>SEALED</span>}
+              {tags.map(t => (
+                <span key={t} className={styles.tag}>
+                  {t}
+                </span>
+              ))}
+            </p>
+          )}
         </div>
       </Link>
       <div className={styles.price}>
@@ -50,12 +57,14 @@ export function ProductCard({ card, eagerImage = false }: { card: CardSummary; e
             <p>
               <span className={styles.from}>From</span> <span className={`num ${styles.amount}`}>{price}</span>
             </p>
-            <p className={styles.sub}>
-              In stock at {plural(card.retailerCount, "retailer")} · item price, any condition
-            </p>
+            <p className={styles.sub}>Item price · any condition</p>
+            <p className={styles.stock}>In stock at {plural(card.retailerCount, "store")}</p>
           </>
         ) : (
-          <p className={styles.sub}>No in-stock offer checked in the last 24 h</p>
+          <>
+            <p className={styles.sub}>Not in stock at tracked stores</p>
+            <p className={styles.sub}>No offer checked in the last 24 h</p>
+          </>
         )}
       </div>
     </article>

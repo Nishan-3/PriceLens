@@ -7,6 +7,7 @@ import { EmptyState, ErrorState, Skeleton } from "../components/States";
 import { CONDITION_LABELS, DOMAIN_LABELS, formatCount, gameLabel, plural } from "../lib/format";
 import { formatCents } from "../lib/money";
 import {
+  PAGE_SIZE,
   SORT_LABELS,
   SORTS,
   effectiveSort,
@@ -88,19 +89,31 @@ export default function SearchPage() {
   return (
     <div className={`page ${styles.layout}`}>
       <div className={styles.head}>
-        <h1 className={styles.title} ref={resultsRef} tabIndex={-1}>
-          {heading(state)}
-        </h1>
-        <p className={styles.count} aria-live="polite">
-          {data ? (
-            <>
-              <span className="num">{formatCount(total)}</span> {total === 1 ? "result" : "results"}
-              {result.isFetching && <span className={styles.updating}> · updating…</span>}
-            </>
-          ) : result.isPending ? (
-            "Loading results…"
-          ) : null}
-        </p>
+        <div>
+          <h1 className={styles.title} ref={resultsRef} tabIndex={-1}>
+            {heading(state)}
+          </h1>
+          <p className={styles.count} aria-live="polite">
+            {data ? (
+              <>
+                <span className="num">{formatCount(total)}</span> {total === 1 ? "result" : "results"}
+                {result.isFetching && <span className={styles.updating}> · updating…</span>}
+              </>
+            ) : result.isPending ? (
+              "Loading results…"
+            ) : null}
+          </p>
+        </div>
+        <label className={styles.sort}>
+          <span>Sort</span>
+          <select value={sort} onChange={e => update({ sort: e.target.value as Sort })}>
+            {sortOptions.map(s => (
+              <option key={s} value={s}>
+                {SORT_LABELS[s]}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
 
       <div className={styles.toolbar}>
@@ -134,16 +147,6 @@ export default function SearchPage() {
             </li>
           </ul>
         )}
-        <label className={styles.sort}>
-          <span>Sort</span>
-          <select value={sort} onChange={e => update({ sort: e.target.value as Sort })}>
-            {sortOptions.map(s => (
-              <option key={s} value={s}>
-                {SORT_LABELS[s]}
-              </option>
-            ))}
-          </select>
-        </label>
       </div>
 
       <aside className={styles.sidebar} aria-label="Filters">
@@ -188,11 +191,14 @@ export default function SearchPage() {
                 </li>
               ))}
             </ul>
-            <p className={styles.pageInfo}>
-              Page <span className="num">{formatCount(page)}</span> of <span className="num">{formatCount(totalPages)}</span> ·{" "}
-              {plural(total, "result")}
-            </p>
-            <Pagination page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
+            <div className={styles.footer}>
+              <p className={styles.pageInfo}>
+                Showing <span className="num">{formatCount((page - 1) * PAGE_SIZE + 1)}</span>–
+                <span className="num">{formatCount((page - 1) * PAGE_SIZE + data.cards.length)}</span> of{" "}
+                {plural(total, "result")}
+              </p>
+              <Pagination page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
+            </div>
           </>
         )}
       </section>

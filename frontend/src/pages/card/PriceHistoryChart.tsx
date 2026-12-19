@@ -159,20 +159,33 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
       {stats && (
         <dl className={styles.stats}>
           <div>
-            <dt>Low</dt>
-            <dd className="num">{fmt(stats.lowCents)}</dd>
-          </div>
-          <div>
-            <dt>High</dt>
-            <dd className="num">{fmt(stats.highCents)}</dd>
-          </div>
-          <div>
-            <dt>Latest</dt>
-            <dd className="num">
-              {fmt(stats.latest.priceCents)}
+            <dt>Latest observed</dt>
+            <dd>
+              <span className="num">{fmt(stats.latest.priceCents)}</span>
               <span className={styles.statNote}>
                 {stats.latest.observation.retailerName} · {formatDateTime(stats.latest.observation.observedAt)}
               </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Low in range</dt>
+            <dd>
+              <span className="num">{fmt(stats.lowCents)}</span>
+              <span className={styles.statNote}>{formatDateTime(stats.lowPoint.observation.observedAt)}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>High in range</dt>
+            <dd>
+              <span className="num">{fmt(stats.highCents)}</span>
+              <span className={styles.statNote}>{formatDateTime(stats.highPoint.observation.observedAt)}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>Observations</dt>
+            <dd>
+              <span className="num">{stats.observationCount}</span>
+              <span className={styles.statNote}>{complete ? "All in this range" : "Most recent loaded"}</span>
             </dd>
           </div>
         </dl>

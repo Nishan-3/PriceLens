@@ -43,8 +43,13 @@ export function Layout() {
         </div>
       )}
       <header className={styles.header}>
-        <div className={`page ${styles.bar}`}>
+        <div className={`page ${styles.bar} ${isHome ? styles.barHome : ""}`}>
           <Logo />
+          {!isHome && (
+            <div className={styles.search}>
+              <SearchBox key={state.q ?? ""} variant="compact" initialQuery={state.q ?? ""} />
+            </div>
+          )}
           <nav aria-label="Browse" className={styles.nav}>
             <ul role="list" className={styles.navList}>
               {NAV_ITEMS.map(item => (
@@ -60,11 +65,6 @@ export function Layout() {
               ))}
             </ul>
           </nav>
-          {!isHome && (
-            <div className={styles.search}>
-              <SearchBox key={state.q ?? ""} variant="compact" initialQuery={state.q ?? ""} />
-            </div>
-          )}
         </div>
       </header>
       <main id="main" className={styles.main} tabIndex={-1}>
@@ -74,11 +74,8 @@ export function Layout() {
       </main>
       <footer className={styles.footer}>
         <div className={`page ${styles.footerInner}`}>
-          <Logo />
-          <p className={styles.footnote}>
-            PriceLens compares listed prices from independent retailers. Prices and availability change; the retailer's
-            checkout determines the final amount. PriceLens does not sell cards.
-          </p>
+          <p>© {new Date().getFullYear()} PriceLens · US retailers only</p>
+          <p>Prices are retailer listings and can change at any time. The retailer's checkout sets the final amount.</p>
         </div>
       </footer>
     </>
