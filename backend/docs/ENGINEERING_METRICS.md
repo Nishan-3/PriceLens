@@ -1662,3 +1662,11 @@ Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33
 - *Parity:* 377 comparisons, 0 differences.
 - *Freshness:* 672,944 unique listings refreshed in 46 minutes after the scheduling fix (about 867k per hour). Freshness was 91.76% at 22:53Z. Sustained ≥95% and the 72-hour soak remain unmeasured.
 - *Conditional requests:* 9 HTTP 304s in 1,290 requests.
+
+### 2026-12-19 migration 015 and soak arming
+
+- *Migration 015:* applied live with a 5 s lock timeout after a 304,694,038-byte, checksum-verified dump (33 s). The first automatic vacuum ran 50 s later and cut `listings` dead tuples from 111,630 to 4,477.
+- *Mixed API at concurrency 8, 400 requests × 5 runs, live ingestion:* p95 335–624 ms (median 455 ms), 69–109 req/s, 2,000/2,000 HTTP 200.
+- *Conditions:* active US/USD listings were 4.11M (previously 3.05M), and the host load average was 9–12 on 8 cores.
+- *Sequential timings:* price_asc 147–179 ms, about 100 ms of which counts the 124k-item filtered set.
+- *Freshness:* rose from 86.23% (22:18Z) to 98.21% (00:03Z), and the clean 72-hour soak armed automatically at 00:03:48Z. The 72-hour result remains unmeasured.

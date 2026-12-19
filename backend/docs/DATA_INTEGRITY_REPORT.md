@@ -173,3 +173,14 @@ Details are in [INDEPENDENT_AUDIT_REPORT.md §15](INDEPENDENT_AUDIT_REPORT.md).
 | References | 0 dangling variants; 0 alias items with active matches; 0 PLST duplicates |
 
 Details are in [INDEPENDENT_AUDIT_REPORT.md §16](INDEPENDENT_AUDIT_REPORT.md).
+
+## J. Post-remediation verification and migration 015 (2026-12-19)
+
+- Migration 015 (`listings` autovacuum thresholds) was applied live after a checksum-verified backup (`pricelens_pre_015_20261219T001242Z.dump`, 304,694,038 bytes). It is a reloptions change only and alters no data. Rollback: `migrations/rollback/015_listings_autovacuum.down.sql`.
+- LIST/PLIST remediation, re-verified:
+  - all 3,952 journaled listings still exist, are active, MATCHed and on their target PLST variants;
+  - 0 alias items with active matches; 0 dangling variants;
+  - history rows with id ≤ 3,194,189 are unchanged (3,194,179 rows, fingerprint 3981203022815770204439).
+- New listings since 22:33Z: 1,398,914, all with distinct `(retailer_id, offer_key)`. There are 0 active `(retailer, url, variant)` duplicates.
+- Pre-existing weak identifier: three non-Shopify retailers carry `external_offer_id = '1'` on many distinct-URL PENDING listings. No duplication results, but the field is not an identifier for those retailers.
+- The committed remediation ledger contains only public catalog fields and internal IDs, with no personal data or credentials.

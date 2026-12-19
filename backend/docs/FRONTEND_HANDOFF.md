@@ -61,4 +61,4 @@ This is a short guide for building the UI. The full contracts (TypeScript shapes
 ## Deployment notes for the frontend
 
 - CORS: serve through a same-origin proxy, or set `API_ALLOWED_ORIGINS` to the exact frontend origins. Credentials are not supported.
-- Typical latency under live ingestion: detail, offers and history under 10 ms; name search about 25 ms; filtered price-sorted search about 120–140 ms; deep pages about 170–200 ms.
+- Typical sequential latency under live ingestion (4.1M listings): detail, offers and history under 10 ms; name search about 30 ms; filtered price-sorted search about 150–180 ms; deep pages about 100–200 ms. At 8 concurrent clients the p95 is 335–624 ms. Debounce typing (suggestions) and avoid firing a price-sorted search on every keystroke.

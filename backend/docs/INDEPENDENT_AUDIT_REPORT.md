@@ -438,3 +438,78 @@ One further attempt aborted when a benchmark `EXPLAIN ANALYZE` hit the 15 s stat
 **Daemon resources.** About 54–152 MB RSS and near-zero CPU between cycles. Samplers use about 10 MB. Host memory is tight (low free pages, cumulative swap-outs).
 
 **Git.** No tracked credentials beyond the CI throwaway container password and the `.env.example` placeholder. Backups, logs, `.metrics` and `data/` are untracked. `docs/independent-audit/remediation-ledger-20261218.jsonl` (20 MB of listing records) is tracked from an earlier commit; dropping it from history requires a rewrite and needs approval.
+
+## 17. Migration 015, soak arming and release readiness (2026-12-19)
+
+**Backup.** A fresh dump was taken before applying migration 015: `backups/pricelens_pre_015_20261219T001242Z.dump`. It is 304,694,038 bytes and took 33 s. Its SHA-256 sidecar verified OK, and the archive's table of contents lists 171 entries. The dump is larger than the 22:33Z backup (208 MB) because ingestion discovered more offers. It is git-ignored.
+
+**Migration 015 applied** (authorized).
+- Applied with `PGOPTIONS='-c lock_timeout=5s'`. `ALTER TABLE … SET (reloptions)` takes only a SHARE UPDATE EXCLUSIVE lock, so the daemon's reads and writes were never blocked. The daemon kept running.
+- The statement is idempotent; it was applied twice.
+- Live `reloptions`: `autovacuum_vacuum_scale_factor=0.02, autovacuum_vacuum_threshold=10000, autovacuum_vacuum_insert_scale_factor=0.05, autovacuum_analyze_scale_factor=0.02`.
+- Rollback: `migrations/rollback/015_listings_autovacuum.down.sql` (RESET). The full up/down/up cycle is exercised by `test:tcg:db` and in CI.
+- No migration-tracking table exists, so 015 is recorded here.
+
+**Autovacuum effect.**
+- The first automatic vacuum ran 50 s after the change and cut `listings` dead tuples from 111,630 to 4,477. Dead tuples then grew back to about 36k over 4 min, against a trigger of about 100k. Under the default settings the trigger was about 900k.
+- Autoanalyze also runs more often now, about every 10 min under current ingestion.
+- Table sizes: `listings` 5,680 MB total (2,889 MB heap), database 7,050 MB.
+
+**API under concurrent ingestion after 015.**
+
+| Measure | Result |
+|---|---|
+| Mixed workload, concurrency 8, 400 requests, 5 runs | p95 455, 624, 459, 335, 397 ms (median 455); 69–109 req/s; 2,000/2,000 HTTP 200 |
+| Sequential in-stock price_asc | 147–179 ms |
+| Deep page 100 | 102–105 ms |
+| Deep page 1000 | 176–195 ms |
+| Name search | about 30 ms |
+| Detail, offers, history | under 10 ms |
+
+- Conditions are not comparable with §16. Active US/USD listings grew from 3.05M to 4.11M (+35%), and the host load average was 9–12 on 8 cores during the runs (daemon plus 8 benchmark workers).
+- **The p95 ≤ 425 ms target is not consistently met:** 2 of 5 runs met it.
+- Live `EXPLAIN ANALYZE` of the price search at 180 ms: about 100 ms materializes and counts the 124k-item filtered set for `pagination.total`. The cheapest-first ranking itself is about 70 ms.
+- Remaining lever: cheaper total counting, for example a rollup-backed count. That is a structural change and is not made here.
+
+**Benchmark tooling.** The benchmark's EXPLAIN of a hand-written approximation of the old full aggregate, and its reporting-only full-table statistics query, now exceed the 15 s statement timeout at 4.1M listings. Neither is what the API executes. Both now record the error instead of aborting the run. HTTP measurements are unaffected.
+
+**Freshness and soak.**
+- Pre-arm samples: 22:18Z 86.23%, 22:33Z 88.99%, 22:48Z 91.00%, 23:03Z 92.86%, 23:18Z 94.66%, 23:33Z 95.98%, 23:48Z 97.21%.
+- The clean soak armed automatically. First armed sample at 00:03:48Z: 98.21% (4,035,459 of 4,108,947 active US/USD listings), 0 overdue retailers, 0 expired leases, heartbeat 41 s.
+- The 72-hour window ends about 2026-12-22T00:04Z. The original failed soak is preserved and still running.
+- Daemon over those cycles: 8 cycles and 0 cycle errors; 8 of 332 requests failed (7 `BODY_TOO_LARGE`, 12 `BUDGET_EXCEEDED` job codes); 0 rate-limited; 294,058 offers processed.
+
+**Listing growth.** Of 1,398,914 listings created since 22:33Z, all `(retailer_id, offer_key)` pairs are distinct, and there are 0 active `(retailer, url, variant)` duplicates. The growth comes mainly from anubis (+310k), baxters (+264k), magic-and-monsters (+223k) and dapper-games (+219k). Pre-existing, from 16–17 Dec: three non-Shopify retailers store placeholder `external_offer_id = '1'` on distinct-URL PENDING listings. These are not duplicates but should not be relied on as an identifier.
+
+**Identity repair re-verified.**
+- All 3,952 journaled listings still exist, are active, MATCHed, and on their journaled PLST variants.
+- Alias items with active matches: 0. Dangling variants: 0.
+- Price history: rows with id ≤ 3,194,189 still give 3,194,179 rows with fingerprint 3981203022815770204439, identical to before the remediation. Total history is 4,710,618 rows.
+
+**Committed ledger.** `docs/independent-audit/remediation-ledger-20261218.jsonl` (commit e5ae3cc, not on any remote): 29,924 rows, 20,145,373 bytes. The packed repository is 1.29 MiB.
+- Fields: listing, retailer, variant and product IDs; activity and match status; category; condition; card, set and collector identifiers; price.
+- Actions: ZERO_PRICE_QUARANTINE 24,114; SEALED_SINGLE 5,525; THE_LIST_WRONG 230; THE_LIST_POLLUTED_ITEM 55.
+- No URLs, hosts, emails, people, tokens or credentials. Every pattern hit ("Secret", "Token", "Bearer") is a card name.
+- **Recommendation:** a history rewrite is not necessary for security. It would be cosmetic only, and the commit has never been pushed.
+
+**Cleanup plan (nothing deleted).**
+
+| Object | Size | Status | Proposed action |
+|---|---|---|---|
+| DB `pricelens_plist_rehearsal` | 3,813 MB | superseded by `pricelens_restore_plist` | drop after approval |
+| DB `pricelens_restore_verify` | 3,701 MB | superseded | drop after approval |
+| DB `postgresql://nishanthapa@localhost:5432/postgres?host=%2Ftmp/pr` | 7.7 MB | accidental empty database from an earlier mistyped `createdb` (no connections) | drop after approval |
+| DB `pricelens_restore_plist` | 4,057 MB | restore of the remediation backup, used for rollback rehearsal | keep until the soak passes, then drop |
+| `pricelens_pre_015_20261219T001242Z.dump` (+ .sha256) | 305 MB | current backup | keep |
+| `pricelens_pre_plist_remediation_20261218T223333Z.dump` (+ .sha256) | 208 MB | identity-repair restore point | keep until the soak passes |
+| `plist-alias-live-journal-*`, `the-list-rematch-*`, `plist-alias-ledger-live-*` | under 3 MB each | rollback journals | keep permanently (small) |
+| `pricelens_pre_014_*`, `pricelens_pre_plist_rehearsal_*` | 191 + 196 MB | superseded | archive off-machine or drop after the soak |
+| `pricelens_pre_remediation_20261218`, `pricelens_pre_audit_cleanup_20261218`, `pricelens_before_freshness_20261217`, `pricelens_pre_us_expansion_*`, `pricelens_db_pre_002` | 191 + 163 + 60 + 40 + 0.03 MB | historical | archive off-machine, then drop after approval |
+| `plist-alias-rehearsal*-journal-*` | 3 + 3 MB | rehearsal only | drop after approval |
+
+Disk: 732 GiB free, so none of this is urgent.
+
+**Git.**
+- 0 behind and 24 ahead of `origin/main`; no remote `feature/us-retailer-expansion` branch.
+- Tracked files contain no dumps, logs, `.metrics`, `data/` or `.env`.
+- CI applies migrations 001–015 and runs every suite.
