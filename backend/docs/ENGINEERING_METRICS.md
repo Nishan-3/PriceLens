@@ -1670,3 +1670,19 @@ Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33
 - *Conditions:* active US/USD listings were 4.11M (previously 3.05M), and the host load average was 9–12 on 8 cores.
 - *Sequential timings:* price_asc 147–179 ms, about 100 ms of which counts the 124k-item filtered set.
 - *Freshness:* rose from 86.23% (22:18Z) to 98.21% (00:03Z), and the clean 72-hour soak armed automatically at 00:03:48Z. The 72-hour result remains unmeasured.
+
+### 2026-12-19 reliability fixes (commits 640c744, 2d9e534; not deployed)
+
+- *Soak evidence (read-only re-evaluation):* both 2026-12-18 runs fail the new continuity rule. `clean-20261218T221758Z` had a 463-minute gap and 9.55 h of continuous coverage; `freshness-20261218T213236Z` had a 479-minute gap and 11.8 h. The cause was host Low Power Sleep from 09:37Z to 17:04Z.
+- *Backup:* 487,457,989-byte custom dump in 52.8 s, SHA-256 verified; full restore in 157.6 s (7,316,789 listings, 7,552,530 history rows, 9.4 GB).
+- *Migration 016 on the full restore:* 55 ms up, 61 ms down, idempotent re-apply.
+- *Placeholder remediation rehearsal:*
+  - 192 CardsHQ listings active at registered placeholder prices were deactivated in 8.1 s, including tool start-up.
+  - `price_history` count and sum were unchanged and rollup drift was 0.
+  - Rollback restored 192 of 192, and the integrity snapshot was byte-identical to the baseline.
+- *Card 34664:* the public offer and history maximum at 999,999,900¢ became 0 offers and 0 history points.
+- *Throughput model:* about 11,098 page requests per pass; the pre-outage daemon ran 790–920 requests/h. T = 20 h needs 555 requests/h, 1.53× headroom.
+- *Per-retailer cap:* about 60 pages/h under unchanged request limits. Flipside needs 2,507 sub-feed pages (about 41.8 h) and Constellation 1,220 (about 20.3 h).
+- *Live WAL, one 3-minute read-only sample:* about 2.5 GB/h while refreshing. Only 9 of 7,134,387 `listings` updates were HOT.
+- *Tests:* 19 backend suites passed on a disposable PostgreSQL 18 cluster with 016. That includes the new `test:paging` and the DB-backed deadline, step-down and unsupported-backoff tests. A mutation that restores the old completion formula fails the deadline test (1,440 minutes instead of about 240).
+- *Unmeasured:* live canary, post-rollout throughput, the 20 h interval in practice, and the 72-hour clean soak.
