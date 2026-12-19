@@ -18,8 +18,13 @@ import {
 import { SUGGEST_DEBOUNCE_MS } from "../components/SearchBox";
 import { renderApp, type Call, type Handler } from "./render";
 
+const IMAGED = CARDS.map((c, i) => (i === 0 ? { ...c, imageUrl: "https://images.example.com/lapras.jpg" } : c));
+
 const defaultHandler: Handler = ({ path, params }: Call): ApiResult<unknown> => {
   if (path === "/api/cards/stats") return { data: STATS };
+  if (path === "/api/cards" && params.category === "SINGLE" && params.sort === "offers_desc" && params.maxPriceCents === undefined) {
+    return { data: IMAGED, pagination: { page: 1, limit: 4, total: 4, totalPages: 1 } };
+  }
   if (path === "/api/cards/suggestions") return { data: makeSuggestions(String(params.q)) };
   if (path === "/api/cards") {
     return { data: CARDS, pagination: { page: Number(params.page ?? 1), limit: 24, total: 60, totalPages: 3 } };
@@ -56,46 +61,39 @@ describe("global navigation", () => {
     expect(within(nav).getByRole("link", { name: "Sports" })).not.toHaveAttribute("aria-current");
   });
 
-  it("puts exactly one search field in the global header on every page", async () => {
+  it("keeps exactly one search field on every page: the hero on home, the header elsewhere", async () => {
     for (const url of ["/", "/search?q=lapras", "/cards/152168"]) {
       const { unmount } = renderApp(url, defaultHandler);
       await screen.findByRole("heading", { level: 1 });
-      expect(within(screen.getByRole("banner")).getByRole("combobox", { name: "Search trading cards" })).toBeInTheDocument();
       expect(screen.getAllByRole("combobox", { name: "Search trading cards" })).toHaveLength(1);
+      const inHeader = within(screen.getByRole("banner")).queryByRole("combobox", { name: "Search trading cards" });
+      if (url === "/") expect(inHeader).not.toBeInTheDocument();
+      else expect(inHeader).toBeInTheDocument();
       unmount();
     }
   });
 });
 
 describe("homepage discovery", () => {
-  it("spotlights a genuinely comparable card with per-condition prices from the same printing", async () => {
+  it("shows one game section with real card images that link to each game", async () => {
     renderApp("/", defaultHandler);
-    const spot = await screen.findByRole("article", { name: "Lapras" });
-    const cta = within(spot).getByRole("link", { name: /Compare 3 stores/ });
-    expect(cta.getAttribute("href")).toMatch(/^\/cards\/152168\?group=/);
-    expect(spot).toHaveTextContent(/Near Mint: in stock at 3 stores/);
-    const ladder = within(spot).getByRole("list", { name: /by condition/ });
-    expect(within(ladder).getByRole("link", { name: /Near Mint \$48\.00 item price/ })).toHaveAttribute("aria-current", "true");
-    expect(within(ladder).getByRole("link", { name: /Lightly Played \$43\.25 delivered/ })).toBeInTheDocument();
-    expect(ladder).not.toHaveTextContent("$9.99"); // Japanese PSA 10 is another printing
-    expect(ladder).not.toHaveTextContent("$19.99"); // stale
+    const section = (await screen.findByRole("heading", { name: "Browse by game" })).closest("section")!;
+    const pokemon = within(section).getByRole("link", { name: /^Pokémon/ });
+    expect(pokemon).toHaveAttribute("href", "/search?domain=TCG&game=POKEMON");
+    await waitFor(() => expect(pokemon).toHaveTextContent("Shown: Lapras"));
+    expect(screen.queryByText(/spotlight/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "More games" })).toBeInTheDocument();
   });
 
-  it("skips spotlight candidates that are gone and never features a single-store card", async () => {
-    renderApp("/", call => {
-      if (call.path === "/api/cards/152168/offers") throw new ApiError("http", 404, "gone");
-      if (call.path === "/api/cards/122809/offers") return { data: makeOffersComparison([hpSingleRetailerGroup()]) };
-      return defaultHandler(call);
-    });
-    expect(await screen.findByText("No multi-store comparison right now")).toBeInTheDocument();
-  });
-
-  it("lists only in-stock singles under $10 in the affordable section", async () => {
+  it("lists only in-stock Pokémon singles under $30", async () => {
     const { calls } = renderApp("/", defaultHandler);
-    const section = (await screen.findByRole("heading", { name: "Affordable singles under $10" })).closest("section")!;
-    await within(section).findByText("Charizard Spirit Link");
-    expect(section).not.toHaveTextContent("Lapras"); // $14.50
-    expect(calls.find(c => c.path === "/api/cards" && c.params.maxPriceCents === 999)!.params).toMatchObject({
+    const section = (await screen.findByRole("heading", { name: "Pokémon singles under $30" })).closest("section")!;
+    await within(section).findByText("Lapras");
+    expect(section).toHaveTextContent("Charizard Spirit Link");
+    expect(section).not.toHaveTextContent("Booster Box"); // $129.99
+    expect(section).not.toHaveTextContent("Black Lotus"); // no current price
+    expect(calls.find(c => c.path === "/api/cards" && c.params.maxPriceCents === 2999)!.params).toMatchObject({
+      game: "POKEMON",
       category: "SINGLE",
       inStockOnly: true,
       sort: "offers_desc",
@@ -105,13 +103,13 @@ describe("homepage discovery", () => {
   it("keeps every section independent: one failure or a slow query never blocks search or the rest", async () => {
     const user = userEvent.setup();
     const { router } = renderApp("/", call => {
-      if (call.path === "/api/cards" && call.params.category === "SEALED") throw new ApiError("http", 503, "down");
-      if (call.path === "/api/cards" && call.params.maxPriceCents === 999) return new Promise<never>(() => {}); // never resolves
+      if (call.path === "/api/cards" && call.params.maxPriceCents === 2999) throw new ApiError("http", 503, "down");
+      if (call.path === "/api/cards" && call.params.game === "MTG") return new Promise<never>(() => {}); // never resolves
       return defaultHandler(call);
     });
-    const sealed = (await screen.findByRole("heading", { name: "Sealed product in stock" })).closest("section")!;
-    expect(await within(sealed).findByText("Temporarily unavailable")).toBeInTheDocument();
-    expect(await screen.findByRole("article", { name: "Lapras" })).toBeInTheDocument();
+    const under = (await screen.findByRole("heading", { name: "Pokémon singles under $30" })).closest("section")!;
+    expect(await within(under).findByText("Temporarily unavailable")).toBeInTheDocument();
+    expect((await screen.findAllByText("Shown: Lapras", { exact: false })).length).toBe(4); // every tile but the stalled MTG one
     const box = screen.getByRole("combobox", { name: "Search trading cards" });
     await user.type(box, "pikachu{Enter}");
     await waitFor(() => expect(router.state.location.search).toBe("?q=pikachu"));
@@ -129,9 +127,9 @@ describe("search results", () => {
 
     // Users can opt in to unavailable cards; the choice lives in the URL.
     const sidebar = screen.getByRole("complementary", { name: "Filters" });
-    const inStock = within(sidebar).getByRole("checkbox", { name: /In stock/ });
-    expect(inStock).toBeChecked();
-    await user.click(inStock);
+    const include = within(sidebar).getByRole("switch", { name: /Include out-of-stock/ });
+    expect(include).not.toBeChecked();
+    await user.click(include);
     await waitFor(() => expect(router.state.location.search).toBe("?domain=TCG&inStockOnly=false"));
     await waitFor(() => {
       const last = calls.filter(c => c.path === "/api/cards").at(-1)!.params;
@@ -139,6 +137,10 @@ describe("search results", () => {
       expect(last.inStockOnly).toBeUndefined();
     });
 
+    // Less frequent filters start collapsed.
+    const condition = within(sidebar).getByRole("button", { name: /Condition/ });
+    expect(condition).toHaveAttribute("aria-expanded", "false");
+    await user.click(condition);
     await user.click(within(sidebar).getAllByRole("radio", { name: "Near Mint" })[0]!);
     await waitFor(() => expect(router.state.location.search).toContain("condition=NM"));
 
@@ -146,6 +148,8 @@ describe("search results", () => {
     await user.type(within(sidebar).getByLabelText("Min (USD)"), "19.99");
     await user.click(within(sidebar).getByRole("button", { name: "Apply price" }));
     await waitFor(() => expect(router.state.location.search).toContain("minPriceCents=1999"));
+
+    expect(screen.getByRole("list", { name: "Applied filters" })).toHaveTextContent("Including out-of-stock");
 
     // Removing a chip updates the URL; browser history restores it.
     await user.click(screen.getByRole("button", { name: "Remove filter Near Mint" }));
@@ -159,11 +163,13 @@ describe("search results", () => {
     const card = (await screen.findAllByRole("article"))[0]!;
     expect(within(card).getByText(/\$14\.50/)).toBeInTheDocument();
     // Stated once for the whole grid instead of repeated on every card…
-    expect(screen.getByText(/lowest in-stock item price in any condition, checked in the last 24 hours/)).toBeInTheDocument();
+    expect(await screen.findByText(/Prices are the lowest in-stock item price in any condition/)).toBeInTheDocument();
     // …and still available to screen readers on each card.
     expect(card).toHaveTextContent(/lowest in-stock item price, any condition/);
     expect(card).not.toHaveTextContent(/near mint|ungraded/i);
-    expect(within(card).getByRole("link")).toHaveTextContent(/Compare 4 offers/);
+    // The whole card is one link with an accurately labelled store count.
+    expect(within(card).getByRole("link")).toHaveAttribute("href", expect.stringMatching(/^\/cards\/152168/));
+    expect(card).toHaveTextContent(/4 stores/);
   });
 
   it("offers unavailable cards when nothing in stock matches", async () => {
@@ -173,7 +179,7 @@ describe("search results", () => {
         ? { data: [], pagination: { page: 1, limit: 24, total: 0, totalPages: 0 } }
         : defaultHandler(call),
     );
-    await user.click(await screen.findByRole("button", { name: "Include cards that are out of stock" }));
+    await user.click(await screen.findByRole("button", { name: "Include out-of-stock cards" }));
     await waitFor(() => expect(router.state.location.search).toBe("?q=zzz&inStockOnly=false"));
   });
 
@@ -221,7 +227,7 @@ describe("autocomplete", () => {
     expect(screen.queryByText("STALE RESULT")).not.toBeInTheDocument();
 
     await act(async () => pending.get("charzard")!({ data: makeSuggestions("charzard") }));
-    expect(await screen.findByText("Charizard", { selector: "strong" })).toBeInTheDocument(); // did you mean
+    expect(await screen.findByText(/Did you mean/)).toHaveTextContent("Did you mean Charizard?");
   });
 
   it("is keyboard accessible and opens a filtered search, not a sample product", async () => {
@@ -246,7 +252,7 @@ describe("autocomplete", () => {
     });
     const box = await screen.findByRole("combobox", { name: "Search trading cards" });
     await user.type(box, "lapras");
-    expect(await screen.findByText(/Suggestions are unavailable/, {}, { timeout: SUGGEST_DEBOUNCE_MS + 1500 })).toBeInTheDocument();
+    expect(await screen.findByText(/Suggestions aren't loading right now/, {}, { timeout: SUGGEST_DEBOUNCE_MS + 1500 })).toBeInTheDocument();
     await user.keyboard("{Enter}");
     await waitFor(() => expect(router.state.location.search).toBe("?q=lapras"));
   });
@@ -260,25 +266,42 @@ describe("card detail and comparison", () => {
     // The cheaper stale ($19.99) offer is never the recommendation.
     expect(panel).not.toHaveTextContent("$19.99");
     expect(panel).not.toHaveTextContent(/delivered price|cheapest|best deal|guarantee|save/i);
-    expect(panel).toHaveTextContent(/compared by item price/);
-    expect(panel).toHaveTextContent(/Compared across 3 retailers/);
+    expect(panel).toHaveTextContent(/at Dapper Games/);
+    expect(panel).toHaveTextContent(/Shipping not listed · checked/);
+    expect(within(panel).getByRole("link", { name: /Visit Dapper Games/ })).toHaveAttribute("target", "_blank");
 
-    const table = screen.getByRole("table", { name: /Current offers/ });
+    const table = screen.getByRole("table", { name: /Store offers for Lapras, Near Mint/ });
     expect(within(table).queryByText("$19.99")).not.toBeInTheDocument();
-    expect(within(table).getByText("Shipping unknown")).toBeInTheDocument();
+    expect(within(table).getByText("Shipping not listed")).toBeInTheDocument(); // unknown is never "free"
     expect(within(table).getByText("Free shipping")).toBeInTheDocument(); // exact, known $0
-    expect(within(table).getByText("Est. +$4.99 shipping")).toBeInTheDocument();
-    expect(within(table).getByText("Est. $57.99")).toBeInTheDocument();
-    expect(within(table).getAllByText("Lowest item price")).toHaveLength(1);
+    expect(table).toHaveTextContent(/\+\$4\.99 shipping · estimated/);
+    // Item basis: no delivered column, and the note says why.
+    expect(within(table).queryByRole("columnheader", { name: /Delivered/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/compared by item price and there's no delivered-price column/)).toBeInTheDocument();
+    expect(within(table).getAllByText("Lowest")).toHaveLength(1);
+    expect(within(table).getByText("+$3.00")).toBeInTheDocument();
   });
 
-  it("lists stale offers separately and never marks them lowest", async () => {
+  it("collapses stale and unavailable offers under Not compared and never marks them lowest", async () => {
+    const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
     await screen.findByRole("region", { name: /Lowest item price/ });
-    const stale = screen.getByRole("table", { name: "Stale offers" });
-    expect(within(stale).getByText("$19.99")).toBeInTheDocument();
-    expect(within(stale).queryByText(/Lowest/)).not.toBeInTheDocument();
-    expect(screen.getByRole("region", { name: /Not ranked · not checked in the last 24 hours/ })).toContainElement(stale);
+    const toggle = screen.getByRole("button", { name: /Not compared \(2\)/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent(/Out of stock, not checked recently/);
+    await user.click(toggle);
+    const list = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(list).toBeVisible();
+    expect(list).toHaveTextContent(/\$19\.99.*Not checked in the last 24 hours/);
+    expect(list).toHaveTextContent(/\$25\.00.*Out of stock/);
+    expect(list).not.toHaveTextContent(/Lowest/);
+  });
+
+  it("shows how many stores have each condition in stock", async () => {
+    renderApp("/cards/152168", defaultHandler);
+    await screen.findByRole("region", { name: /Lowest item price/ });
+    expect(screen.getByRole("radio", { name: /Near Mint 3 stores in stock/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Moderately Played No current offer/ })).toBeInTheDocument();
   });
 
   it("claims a delivered price only for a DELIVERED-basis group", async () => {
@@ -288,6 +311,9 @@ describe("card detail and comparison", () => {
     await user.click(screen.getByRole("radio", { name: /Lightly Played/ }));
     const panel = await screen.findByRole("region", { name: /Lowest delivered price · Lightly Played/ });
     expect(within(panel).getByText("$43.25")).toBeInTheDocument();
+    const table = screen.getByRole("table", { name: /Lightly Played/ });
+    expect(within(table).getByRole("columnheader", { name: "Delivered price" })).toBeInTheDocument();
+    expect(within(table).getByText("Lowest delivered")).toBeInTheDocument();
   });
 
   it("does not imply competition for single-retailer groups", async () => {
@@ -296,9 +322,9 @@ describe("card detail and comparison", () => {
     await screen.findByRole("region", { name: /Lowest item price/ });
     await user.click(screen.getByRole("radio", { name: /Heavily Played/ }));
     const panel = await screen.findByRole("region", { name: /Lowest item price · Heavily Played/ });
-    expect(panel).toHaveTextContent(/Only one retailer has a current offer/);
-    expect(panel).not.toHaveTextContent(/Compared across/);
-    const table = screen.getByRole("table", { name: /Current offers/ });
+    expect(panel).toHaveTextContent(/only one store has a current offer/);
+    expect(screen.getByRole("heading", { name: /Store offers · Heavily Played/ })).toBeInTheDocument();
+    const table = screen.getByRole("table", { name: /Heavily Played/ });
     expect(within(table).getByText("Below order minimum")).toBeInTheDocument();
     expect(within(table).getByText("Shipping not calculated")).toBeInTheDocument();
   });
@@ -316,17 +342,20 @@ describe("card detail and comparison", () => {
 
   it("shows no recommendation when every offer in the group is stale", async () => {
     renderApp("/cards/152168", ({ path, ...rest }) =>
-      path === "/api/cards/152168/offers"
-        ? { data: makeOffersComparison([allStaleGroup()]) }
-        : defaultHandler({ path, ...rest }),
+      path === "/api/cards/152168/offers" ? { data: makeOffersComparison([allStaleGroup()]) } : defaultHandler({ path, ...rest }),
     );
     const panel = await screen.findByRole("region", { name: /No current offer/ });
     expect(panel).not.toHaveTextContent("$");
+    expect(screen.queryByRole("link", { name: /^Visit / })).not.toBeInTheDocument();
   });
 
-  it("charts only observations compatible with the selected group", async () => {
+  it("charts only observations compatible with the selected group, behind a disclosure", async () => {
+    const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
     await screen.findByRole("region", { name: /Lowest item price/ });
+    const toggle = await screen.findByRole("button", { name: /Price history · Near Mint/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
     fireEvent.click(await screen.findByText("View observations as a table"));
     const table = await screen.findByRole("table", { name: /Price observations/ });
     const rows = within(table).getAllByRole("row").slice(1);
@@ -334,6 +363,23 @@ describe("card detail and comparison", () => {
     expect(table).not.toHaveTextContent("$1.00"); // DMG observation
     expect(table).not.toHaveTextContent("$0.50"); // other variant
     expect(screen.getByText(/Based on all 4 observations/)).toBeInTheDocument();
+  });
+
+  it("shows a limited-history state without a trend line when each store was checked once", async () => {
+    const user = userEvent.setup();
+    renderApp("/cards/152168", call => {
+      if (call.path === "/api/cards/152168/price-history") {
+        const obs = makeHistory().filter(o => o.variantId === call.params.variantId && (o.listingId === "6002" || o.priceCents === 4800));
+        return { data: { observations: obs }, pagination: { page: 1, limit: 100, total: obs.length, totalPages: 1 } };
+      }
+      return defaultHandler(call);
+    });
+    const toggle = await screen.findByRole("button", { name: /Price history · Near Mint.*Limited history/ });
+    await user.click(toggle);
+    const strip = screen.getByRole("list", { name: /Prices seen per store/ });
+    expect(within(strip).getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.getByText(/never joined into one line/)).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Date range" })).not.toBeInTheDocument();
   });
 
   it("renders a 404 empty state for unknown cards and rejects malformed IDs without a request", async () => {

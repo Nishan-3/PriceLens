@@ -9,7 +9,7 @@
 .spinner {
   width: 16px;
   height: 16px;
-  border: 2px solid var(--color-border-strong);
+  border: 2px solid var(--color-control);
   border-top-color: var(--color-accent);
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
@@ -23,7 +23,7 @@
 
 .skeleton {
   display: block;
-  background: linear-gradient(90deg, var(--color-surface-muted), #ecece6, var(--color-surface-muted));
+  background: linear-gradient(90deg, var(--color-surface-muted), #f5f7fb, var(--color-surface-muted));
   background-size: 200% 100%;
   border-radius: var(--radius-sm);
   animation: shimmer 1.4s ease-in-out infinite;
@@ -41,7 +41,8 @@
 .box,
 .boxCompact {
   display: grid;
-  justify-items: start;
+  justify-items: center;
+  text-align: center;
   gap: var(--space-2);
   border: var(--border);
   border-radius: var(--radius-lg);
@@ -57,24 +58,26 @@
 }
 
 .title {
-  font-weight: var(--weight-semibold);
+  font-size: 1.125rem;
+  font-weight: var(--weight-heavy);
 }
 
 .detail {
-  color: var(--color-ink-2);
+  color: var(--color-ink-3);
   max-width: 60ch;
 }
 
 .button {
   margin-top: var(--space-2);
-  min-height: 36px;
-  padding: 0 var(--space-4);
-  background: var(--color-surface);
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius);
-  font-weight: var(--weight-medium);
+  min-height: var(--touch);
+  padding: 0 var(--space-5);
+  background: var(--color-accent);
+  border: 0;
+  border-radius: var(--radius-pill);
+  color: #fff;
+  font-weight: var(--weight-bold);
 }
 
 .button:hover {
-  border-color: var(--color-ink-3);
+  background: var(--color-accent-hover);
 }

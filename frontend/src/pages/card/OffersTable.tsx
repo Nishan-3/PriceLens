@@ -1,28 +1,85 @@
+import { useId, useState } from "react";
 import type { Offer } from "../../api/types";
-import { isRecommendable, reasonLabel, type Recommendation } from "../../lib/comparison";
-import { formatAge, formatDateTime, hostOf, safeHttpUrl } from "../../lib/format";
+import { isRecommendable, isStale, reasonLabel, type Recommendation } from "../../lib/comparison";
+import { formatAge, formatDateTime, hostOf, plural, safeHttpUrl } from "../../lib/format";
 import { formatCents } from "../../lib/money";
-import { deliveredCell, describeShipping, shippingNote } from "../../lib/shipping";
+import { deliveredCell, describeShipping } from "../../lib/shipping";
 import styles from "./OffersTable.module.css";
 
-function availability(o: Offer): string {
+export function CheckIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className={styles.icon}>
+      <circle cx="7" cy="7" r="6.2" fill="currentColor" />
+      <path d="M4 7.2l2 2 4-4.2" fill="none" stroke="#fff" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function OutIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className={styles.icon}>
+      <circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M3.2 10.8l7.6-7.6" stroke="currentColor" strokeWidth="1.6" />
+    </svg>
+  );
+}
+
+function ClockIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className={styles.icon}>
+      <circle cx="7" cy="7" r="5.6" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M7 4v3.2l2 1.3" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function InfoIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" className={styles.icon}>
+      <circle cx="8" cy="8" r="6.8" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M8 7.2v4M8 4.8v.1" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function ExternalIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true" className={styles.icon}>
+      <path d="M5.5 2.5H2.5v9h9V8.5M8 2.5h3.5V6M11.5 2.5L6.5 7.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function Availability({ o }: { o: Offer }) {
   if (o.inStock === true) {
-    return o.availableQuantity !== null && o.availableQuantity > 0 ? `In stock · ${o.availableQuantity}` : "In stock";
+    return (
+      <span className={styles.inStock}>
+        <CheckIcon />
+        In stock{o.availableQuantity !== null && o.availableQuantity > 0 ? ` · ${o.availableQuantity}` : ""}
+      </span>
+    );
   }
-  if (o.inStock === false) return "Out of stock";
-  return "Unknown";
+  if (o.inStock === false) {
+    return (
+      <span className={styles.status}>
+        <OutIcon />
+        Out of stock
+      </span>
+    );
+  }
+  return <span className={styles.muted}>Availability unknown</span>;
 }
 
 export function BuyLink({ offer, variant = "table" }: { offer: Offer; variant?: "table" | "primary" | "text" }) {
   const url = safeHttpUrl(offer.productUrl);
-  if (!url) return <span className={styles.noLink}>Link unavailable</span>;
+  if (!url) return <span className={styles.muted}>Link unavailable</span>;
   const cls = variant === "primary" ? styles.buyPrimary : variant === "text" ? styles.buyText : styles.buy;
   return (
     <a href={url} target="_blank" rel="noopener noreferrer nofollow" className={cls} title={`Opens ${hostOf(url)} in a new tab`}>
-      {variant === "primary" ? `Visit ${offer.retailer.name}` : "Visit store"}
-      {variant !== "primary" && <span className="visually-hidden"> {offer.retailer.name}</span>}
+      {variant === "primary" ? `Visit ${offer.retailer.name}` : variant === "text" ? "View listing" : "Visit store"}
+      {variant !== "primary" && <span className="visually-hidden"> at {offer.retailer.name}</span>}
       <span className="visually-hidden"> (opens in a new tab)</span>
-      <span aria-hidden="true"> ↗</span>
+      {variant !== "text" && <ExternalIcon />}
     </a>
   );
 }
@@ -36,17 +93,6 @@ function LastChecked({ o, prefix = "" }: { o: Offer; prefix?: string }) {
       {age}
     </time>
   );
-}
-
-interface Props {
-  offers: Offer[];
-  caption: string;
-  /** Listing IDs at the lowest current price (ties included); only fresh, eligible offers. */
-  lowestListingIds?: ReadonlySet<string>;
-  lowestLabel?: string;
-  showReasons?: boolean;
-  /** When given, rows are ranked on the recommendation's basis and show the gap to the lowest. */
-  rec?: Recommendation | null;
 }
 
 function rankPrice(o: Offer, rec: Recommendation): number | null {
@@ -66,109 +112,88 @@ export function rankOffers(offers: Offer[], rec: Recommendation | null | undefin
     .map(x => x.o);
 }
 
-export function OffersTable({ offers, caption, lowestListingIds, lowestLabel = "Lowest", showReasons = false, rec }: Props) {
+interface Props {
+  offers: Offer[];
+  caption: string;
+  /** Listing IDs at the lowest current price (ties included); only fresh, eligible offers. */
+  lowestListingIds?: ReadonlySet<string>;
+  /** Rows are ranked on the recommendation's basis and show the gap to the lowest. */
+  rec?: Recommendation | null;
+}
+
+/**
+ * Current offers for ONE comparison group. The delivered column appears only when the group is
+ * compared on a delivered basis; otherwise a note explains why there is none.
+ */
+export function OffersTable({ offers, caption, lowestListingIds, rec }: Props) {
   const rows = rankOffers(offers, rec);
-  let rank = 0;
+  const delivered = rec?.basis === "DELIVERED";
   return (
     <div className={styles.wrap}>
       <table className={styles.table}>
         <caption className="visually-hidden">{caption}</caption>
         <thead>
           <tr>
-            {rec && (
-              <th scope="col" className={styles.rankCol}>
-                <span aria-hidden="true">#</span>
-                <span className="visually-hidden">Rank</span>
-              </th>
-            )}
             <th scope="col">Store</th>
-            <th scope="col" className={styles.right}>
-              Item price
-            </th>
-            {rec && (
-              <th scope="col" className={styles.right}>
-                vs lowest
-              </th>
-            )}
+            <th scope="col">Item price</th>
             <th scope="col">Shipping</th>
-            <th scope="col" className={styles.right}>
-              Delivered
-            </th>
-            <th scope="col">Stock</th>
-            <th scope="col">Checked</th>
-            {showReasons && <th scope="col">Why not compared</th>}
+            {delivered && <th scope="col">Delivered price</th>}
+            <th scope="col">Availability</th>
+            <th scope="col">Last checked</th>
             <th scope="col">
-              <span className="visually-hidden">Link</span>
+              <span className="visually-hidden">Store link</span>
             </th>
           </tr>
         </thead>
         <tbody>
           {rows.map(o => {
             const ship = describeShipping(o);
-            const delivered = deliveredCell(o);
+            const del = deliveredCell(o);
             const item = formatCents(o.itemPriceCents, o.currency);
-            const isRec = lowestListingIds?.has(o.listingId) ?? false;
+            const isLowest = lowestListingIds?.has(o.listingId) ?? false;
             const p = rec ? rankPrice(o, rec) : null;
-            const position = p !== null ? ++rank : null;
             const gap = rec && p !== null ? p - rec.priceCents : null;
             return (
-              <tr key={o.listingId} className={isRec ? styles.recommended : undefined}>
-                {rec && (
-                  <td className={`num ${styles.rank}`} data-rank>
-                    {position ?? <span aria-label="Not ranked">—</span>}
-                  </td>
-                )}
-                <th scope="row" data-label="Store" className={styles.retailer}>
-                  <span>{o.retailer.name}</span>
-                  {isRec && <span className={styles.badge}>{lowestLabel}</span>}
-                  <span className={styles.title} title={o.title}>
+              <tr key={o.listingId} className={isLowest ? styles.lowestRow : undefined}>
+                <th scope="row" className={styles.store}>
+                  <span className={styles.storeName}>{o.retailer.name}</span>
+                  <span className={styles.listing} title={o.title}>
                     {o.title}
                   </span>
                 </th>
-                <td data-label="Item price" className={`num ${styles.right} ${styles.price}`}>
-                  {item ?? <span className={styles.muted}>No price</span>}
+                <td data-label="Item price" className={styles.priceCell}>
+                  <span className={`num ${styles.price}`}>{item ?? "No price"}</span>
+                  {isLowest ? (
+                    <span className={styles.lowest}>{delivered ? "Lowest delivered" : "Lowest"}</span>
+                  ) : gap !== null && gap > 0 && !delivered ? (
+                    <span className={`num ${styles.gap}`}>+{formatCents(gap, o.currency)}</span>
+                  ) : null}
                 </td>
-                {rec && (
-                  <td data-label="vs lowest" className={`num ${styles.right} ${styles.gap}`}>
-                    {gap === null ? (
-                      <span aria-label="Not ranked">—</span>
-                    ) : gap === 0 ? (
-                      <span className={styles.gapLowest}>Lowest</span>
-                    ) : (
-                      `+${formatCents(gap, o.currency)}`
-                    )}
-                  </td>
-                )}
-                <td data-label="Shipping">
-                  <span className={styles.stack}>
-                    <span className={styles[`ship_${ship.kind}`]} title={ship.detail}>
+                <td data-label="Shipping" className={styles.ship} title={ship.detail}>
+                  {ship.kind === "exact" ? (
+                    ship.label
+                  ) : ship.kind === "estimate" ? (
+                    <>
+                      {ship.label.replace(/^Est\. /, "")} <span className={styles.estimated}>· estimated</span>
+                    </>
+                  ) : (
+                    <span className={styles.muted}>
+                      <InfoIcon />
                       {ship.label}
                     </span>
-                    <span className={ship.kind === "exact" ? styles.note : styles.noteWarn}>{shippingNote(ship.kind)}</span>
-                  </span>
+                  )}
                 </td>
-                <td data-label="Delivered" className={styles.right}>
-                  <span className={styles.stack}>
-                    {delivered.value ? <span className="num">{delivered.value}</span> : <span aria-hidden="true">—</span>}
-                    <span className={styles.note}>{delivered.note}</span>
-                  </span>
-                </td>
-                <td data-label="Stock">{availability(o)}</td>
-                <td data-label="Checked" className={styles.checked}>
-                  <span>
-                    {o.freshness.isFresh && <span className="live-dot" aria-hidden="true" />}
-                    <LastChecked o={o} />
-                    {!o.freshness.isFresh && <span className={styles.staleTag}>Stale</span>}
-                  </span>
-                </td>
-                {showReasons && (
-                  <td data-label="Why not compared">
-                    {o.eligibility.exclusionReasons
-                      .filter(r => r !== "UNKNOWN_SHIPPING")
-                      .map(reasonLabel)
-                      .join(", ") || "—"}
+                {delivered && (
+                  <td data-label="Delivered price">
+                    {del.value ? <span className="num">{del.value}</span> : <span className={styles.muted}>Not available</span>}
                   </td>
                 )}
+                <td data-label="Availability">
+                  <Availability o={o} />
+                </td>
+                <td data-label="Last checked" className={styles.checked}>
+                  <LastChecked o={o} />
+                </td>
                 <td className={styles.linkCell}>
                   <BuyLink offer={o} />
                 </td>
@@ -181,82 +206,58 @@ export function OffersTable({ offers, caption, lowestListingIds, lowestLabel = "
   );
 }
 
-/** Out-of-stock or otherwise ineligible offers: listed for reference, never ranked. */
-export function ExcludedOffers({ offers }: { offers: Offer[] }) {
+function whyNot(o: Offer): { label: string; kind: "stale" | "out" | "other" } {
+  if (isStale(o)) return { label: "Not checked in the last 24 hours", kind: "stale" };
+  if (o.inStock === false) return { label: "Out of stock", kind: "out" };
+  const reasons = o.eligibility.exclusionReasons.filter(r => r !== "UNKNOWN_SHIPPING").map(reasonLabel);
+  return { label: reasons.length ? reasons.join(", ") : "Not comparable", kind: "other" };
+}
+
+/**
+ * Offers that are never ranked: stale, out of stock or otherwise not comparable. Collapsed by
+ * default; each row states its status in words.
+ */
+export function NotCompared({ offers }: { offers: Offer[] }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  if (!offers.length) return null;
+  const kinds = new Set(offers.map(o => whyNot(o).kind));
+  const summary = [kinds.has("out") && "out of stock", kinds.has("stale") && "not checked recently", kinds.has("other") && "not comparable"]
+    .filter(Boolean)
+    .join(", ");
   return (
-    <section className={styles.excludedBox} aria-labelledby="excluded-title">
-      <h3 id="excluded-title" className={styles.excludedTitle}>
-        Not ranked · out of stock or not comparable
-      </h3>
-      <table className={styles.staleTable}>
-        <caption className="visually-hidden">Excluded offers</caption>
-        <thead className="visually-hidden">
-          <tr>
-            <th scope="col">Retailer</th>
-            <th scope="col">Item price</th>
-            <th scope="col">Why not ranked</th>
-            <th scope="col">Last checked</th>
-            <th scope="col">Link</th>
-          </tr>
-        </thead>
-        <tbody>
-          {offers.map(o => (
-            <tr key={o.listingId}>
-              <th scope="row">{o.retailer.name}</th>
-              <td className={`num ${styles.right}`}>{formatCents(o.itemPriceCents, o.currency) ?? "No price"}</td>
-              <td className={styles.excludedWhy}>
-                {o.eligibility.exclusionReasons
-                  .filter(r => r !== "UNKNOWN_SHIPPING")
-                  .map(reasonLabel)
-                  .join(", ") || availability(o)}
-              </td>
-              <td className={styles.excludedWhy}>
+    <div className={styles.notCompared}>
+      <button type="button" className={styles.ncToggle} aria-expanded={open} aria-controls={id} onClick={() => setOpen(o => !o)}>
+        <span aria-hidden="true" className={styles.sign}>
+          {open ? "−" : "+"}
+        </span>
+        Not compared ({offers.length})<span className={styles.ncSummary}>{summary.charAt(0).toUpperCase() + summary.slice(1)}</span>
+      </button>
+      <ul role="list" id={id} className={styles.ncList} hidden={!open}>
+        {offers.map(o => {
+          const why = whyNot(o);
+          return (
+            <li key={o.listingId} className={styles.ncRow}>
+              <span className={styles.ncStore}>{o.retailer.name}</span>
+              <span className={`num ${styles.ncPrice}`}>{formatCents(o.itemPriceCents, o.currency) ?? "No price"}</span>
+              <span className={styles.ncWhy}>
+                {why.kind === "stale" ? <ClockIcon /> : <OutIcon />}
+                {why.label}
+              </span>
+              <span className={styles.muted}>
                 <LastChecked o={o} prefix="Checked " />
-              </td>
-              <td className={styles.right}>
+              </span>
+              <span className={styles.ncLink}>
                 <BuyLink offer={o} variant="text" />
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </section>
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
-/** Offers not checked in the last 24 hours: listed for reference, never ranked. */
-export function StaleOffers({ offers }: { offers: Offer[] }) {
-  return (
-    <section className={styles.staleBox} aria-labelledby="stale-title">
-      <h3 id="stale-title" className={styles.staleTitle}>
-        Not ranked · not checked in the last 24 hours
-      </h3>
-      <p className={styles.staleSub}>These prices may have changed. We show them for reference but never call them lowest.</p>
-      <table className={styles.staleTable}>
-        <caption className="visually-hidden">Stale offers</caption>
-        <thead className="visually-hidden">
-          <tr>
-            <th scope="col">Retailer</th>
-            <th scope="col">Item price</th>
-            <th scope="col">Last checked</th>
-            <th scope="col">Link</th>
-          </tr>
-        </thead>
-        <tbody>
-          {offers.map(o => (
-            <tr key={o.listingId}>
-              <th scope="row">{o.retailer.name}</th>
-              <td className={`num ${styles.right}`}>{formatCents(o.itemPriceCents, o.currency) ?? "No price"}</td>
-              <td className={styles.staleAge}>
-                <LastChecked o={o} prefix="Checked " />
-              </td>
-              <td className={styles.right}>
-                <BuyLink offer={o} variant="text" />
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </section>
-  );
+export function storesInStock(offers: Offer[]): string {
+  return plural(new Set(offers.filter(isRecommendable).map(o => o.retailer.id)).size, "store");
 }

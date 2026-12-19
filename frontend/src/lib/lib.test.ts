@@ -24,9 +24,8 @@ import { centsToDollarsInput, dollarsInputToCents, formatCents } from "./money";
 import { activeNav, parseSearchParams, searchHref, toApiParams, toSearchParams, withChange } from "./searchState";
 import { describeShipping } from "./shipping";
 import { safeHttpUrl } from "./format";
-import { pickSpotlight } from "./spotlight";
 import { cleanSetName, exactPrinting } from "../components/ProductCard";
-import { makeCard, makeOffersComparison } from "../api/fixtures";
+import { makeCard } from "../api/fixtures";
 import { isInStockOnly } from "./searchState";
 
 describe("integer-cent money", () => {
@@ -108,7 +107,7 @@ describe("shipping copy", () => {
     }
     // Even if a malformed payload carried 0 cents with UNKNOWN basis, it is still unknown.
     const odd = describeShipping(makeOffer({ shippingBasis: "UNKNOWN", shippingCents: 0 }));
-    expect(odd.label).toBe("Shipping unknown");
+    expect(odd.label).toBe("Shipping not listed");
   });
 
   it("only says free shipping for an exact, known zero", () => {
@@ -265,30 +264,6 @@ describe("in-stock default", () => {
     expect(toSearchParams(all).toString()).toBe("q=lapras&inStockOnly=false");
     // A legacy `inStockOnly=true` link still means in stock.
     expect(isInStockOnly(parseSearchParams(new URLSearchParams("inStockOnly=true")))).toBe(true);
-  });
-});
-
-describe("homepage spotlight", () => {
-  it("features the genuinely comparable group with the most fresh retailers", () => {
-    const pick = pickSpotlight(makeCard(), makeOffersComparison())!;
-    expect(pick.group.compatibility.condition).toBe("NM");
-    expect(pick.rec.retailerCount).toBe(3);
-    expect(pick.rec.isCrossRetailer).toBe(true);
-  });
-
-  it("builds the condition ladder from the same printing only, each group priced on its own basis", () => {
-    const pick = pickSpotlight(makeCard(), makeOffersComparison())!;
-    // The Japanese PSA 10 ($9.99) is a different printing; the all-stale MP group has no current price.
-    expect(pick.ladder.map(l => [l.label, l.priceCents, l.basis])).toEqual([
-      ["Near Mint", 4800, "ITEM"],
-      ["Lightly Played", 4325, "DELIVERED"],
-      ["Heavily Played", 2900, "ITEM"],
-    ]);
-  });
-
-  it("returns nothing when no group has two or more fresh, eligible retailers", () => {
-    const offers = makeOffersComparison([hpSingleRetailerGroup(), japaneseGradedGroup(), allStaleGroup()]);
-    expect(pickSpotlight(makeCard(), offers)).toBeNull();
   });
 });
 

@@ -10,105 +10,77 @@ interface Props {
   onChange: (patch: Partial<SearchState>) => void;
 }
 
-function Group({ legend, children }: { legend: string; children: ReactNode }) {
+/** Collapsible filter section: a real button controls the region. */
+function Section({ title, defaultOpen, children }: { title: string; defaultOpen: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const id = useId();
   return (
-    <fieldset className={styles.group}>
-      <legend className={styles.legend}>{legend}</legend>
-      {children}
-    </fieldset>
+    <div className={styles.section}>
+      <h3 className={styles.sectionTitle}>
+        <button type="button" className={styles.toggle} aria-expanded={open} aria-controls={id} onClick={() => setOpen(o => !o)}>
+          {title}
+          <span aria-hidden="true" className={styles.sign}>
+            {open ? "−" : "+"}
+          </span>
+        </button>
+      </h3>
+      <div id={id} className={styles.sectionBody} hidden={!open}>
+        {children}
+      </div>
+    </div>
   );
 }
 
-type Look = "list" | "segmented" | "pills";
+type Look = "list" | "pills";
 
-/** Single-value radio set built from real radio inputs; "Any" clears the parameter. */
+/** Single-value choice built from real radio inputs; "Any" clears the parameter. */
 function RadioList<T extends string>({
-  name,
+  legend,
   value,
   options,
   onSelect,
   anyLabel = "Any",
   look = "list",
 }: {
-  name: string;
+  legend: string;
   value: T | undefined;
-  options: { value: T; label: string; short?: string }[];
+  options: { value: T; label: string }[];
   onSelect: (v: T | undefined) => void;
   anyLabel?: string;
   look?: Look;
 }) {
   const id = useId();
-  const all = [{ value: undefined, label: anyLabel } as { value: T | undefined; label: string; short?: string }, ...options];
+  const all = [{ value: undefined, label: anyLabel } as { value: T | undefined; label: string }, ...options];
   return (
-    <div className={styles[look]}>
-      {all.map(o => (
-        <label key={o.value ?? "any"} className={styles.radio} htmlFor={`${id}-${o.value ?? "any"}`} title={o.short ? o.label : undefined}>
-          <input
-            id={`${id}-${o.value ?? "any"}`}
-            type="radio"
-            name={`${id}-${name}`}
-            checked={value === o.value}
-            onChange={() => onSelect(o.value)}
-          />
-          {o.short ? (
-            <>
-              <span aria-hidden="true">{o.short}</span>
-              <span className="visually-hidden">{o.label}</span>
-            </>
-          ) : (
+    <fieldset className={styles.fieldset}>
+      <legend className="visually-hidden">{legend}</legend>
+      <div className={styles[look]}>
+        {all.map(o => (
+          <label key={o.value ?? "any"} className={styles.choice}>
+            <input type="radio" name={id} checked={value === o.value} onChange={() => onSelect(o.value)} />
             <span>{o.label}</span>
-          )}
-        </label>
-      ))}
-    </div>
-  );
-}
-
-function TextFilters({ state, onChange }: Props) {
-  const [draft, setDraft] = useState({
-    set: state.set ?? "",
-    edition: state.edition ?? "",
-    language: state.language ?? "",
-    finish: state.finish ?? "",
-  });
-  function submit(e: FormEvent) {
-    e.preventDefault();
-    const clean = (v: string) => v.trim() || undefined;
-    onChange({ set: clean(draft.set), edition: clean(draft.edition), language: clean(draft.language), finish: clean(draft.finish) });
-  }
-
-  const field = (key: keyof typeof draft, label: string, placeholder: string) => (
-    <label className={styles.textField}>
-      <span>{label}</span>
-      <input
-        type="text"
-        value={draft[key]}
-        maxLength={200}
-        placeholder={placeholder}
-        onChange={e => setDraft(d => ({ ...d, [key]: e.target.value }))}
-      />
-    </label>
-  );
-
-  return (
-    <form onSubmit={submit} className={styles.textForm}>
-      {field("set", "Set", "Name or code, e.g. Base Set")}
-      <div className={styles.pair}>
-        {field("language", "Language", "e.g. English")}
-        {field("finish", "Finish", "e.g. Holofoil")}
+          </label>
+        ))}
       </div>
-      {field("edition", "Edition", "e.g. 1st Edition")}
-      <button type="submit" className={styles.apply}>
-        Apply
-      </button>
-    </form>
+    </fieldset>
   );
 }
+
+const PRICE_RANGES: { key: string; label: string; min?: number; max?: number }[] = [
+  { key: "u25", label: "Under $25", max: 2499 },
+  { key: "25-100", label: "$25 to $100", min: 2500, max: 9999 },
+  { key: "100-500", label: "$100 to $500", min: 10000, max: 49999 },
+  { key: "500", label: "$500 and up", min: 50000 },
+];
 
 function PriceFilter({ state, onChange }: Props) {
   const [min, setMin] = useState(centsToDollarsInput(state.minPriceCents ?? null));
   const [max, setMax] = useState(centsToDollarsInput(state.maxPriceCents ?? null));
   const [error, setError] = useState<string | null>(null);
+  const errorId = useId();
+  const quick = PRICE_RANGES.find(r => r.min === state.minPriceCents && r.max === state.maxPriceCents)?.key;
+  const custom = !quick && (state.minPriceCents !== undefined || state.maxPriceCents !== undefined);
+
   function submit(e: FormEvent) {
     e.preventDefault();
     const minC = min.trim() ? dollarsInputToCents(min) : null;
@@ -125,46 +97,90 @@ function PriceFilter({ state, onChange }: Props) {
     onChange({ minPriceCents: minC ?? undefined, maxPriceCents: maxC ?? undefined });
   }
 
-  const errorId = useId();
   return (
-    <form onSubmit={submit} className={styles.priceForm} noValidate>
-      <div className={styles.pair}>
-        <label className={styles.textField}>
-          <span>Min (USD)</span>
-          <input
-            inputMode="decimal"
-            value={min}
-            onChange={e => setMin(e.target.value)}
-            placeholder="0.00"
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? errorId : undefined}
-          />
-        </label>
-        <label className={styles.textField}>
-          <span>Max (USD)</span>
-          <input
-            inputMode="decimal"
-            value={max}
-            onChange={e => setMax(e.target.value)}
-            placeholder="Any"
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? errorId : undefined}
-          />
-        </label>
-      </div>
-      {error && (
-        <p id={errorId} className={styles.error} role="alert">
-          {error}
-        </p>
-      )}
-      <button type="submit" className={styles.apply}>
-        Apply price
+    <>
+      <RadioList
+        legend="Price range"
+        value={quick ?? (custom ? "custom" : undefined)}
+        anyLabel="Any price"
+        options={[...PRICE_RANGES.map(r => ({ value: r.key, label: r.label })), ...(custom ? [{ value: "custom", label: "Custom range" }] : [])]}
+        onSelect={v => {
+          const r = PRICE_RANGES.find(x => x.key === v);
+          if (v === "custom") return;
+          onChange({ minPriceCents: r?.min, maxPriceCents: r?.max });
+        }}
+      />
+      <form onSubmit={submit} className={styles.priceForm} noValidate>
+        <div className={styles.pair}>
+          <label className={styles.textField}>
+            <span>Min (USD)</span>
+            <input
+              inputMode="decimal"
+              value={min}
+              onChange={e => setMin(e.target.value)}
+              placeholder="0.00"
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errorId : undefined}
+            />
+          </label>
+          <label className={styles.textField}>
+            <span>Max (USD)</span>
+            <input
+              inputMode="decimal"
+              value={max}
+              onChange={e => setMax(e.target.value)}
+              placeholder="Any"
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errorId : undefined}
+            />
+          </label>
+        </div>
+        {error && (
+          <p id={errorId} className={styles.error} role="alert">
+            {error}
+          </p>
+        )}
+        <button type="submit" className={styles.apply}>
+          Apply price
+        </button>
+      </form>
+      <p className={styles.hint}>Matches cards with any in-stock offer in this range.</p>
+    </>
+  );
+}
+
+function TextFilter({
+  label,
+  placeholder,
+  value,
+  onCommit,
+}: {
+  label: string;
+  placeholder: string;
+  value: string | undefined;
+  onCommit: (v: string | undefined) => void;
+}) {
+  const [draft, setDraft] = useState(value ?? "");
+  return (
+    <form
+      className={styles.textForm}
+      onSubmit={e => {
+        e.preventDefault();
+        onCommit(draft.trim() || undefined);
+      }}
+    >
+      <label className={styles.textField}>
+        <span>{label}</span>
+        <input type="text" value={draft} maxLength={200} placeholder={placeholder} onChange={e => setDraft(e.target.value)} />
+      </label>
+      <button type="submit" className={styles.applySmall}>
+        Apply<span className="visually-hidden"> {label.toLowerCase()}</span>
       </button>
     </form>
   );
 }
 
-export function FilterPanel({ state, onChange, onReset }: Props & { onReset?: () => void }) {
+export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () => void }) {
   const stats = useStats();
   const games = (stats.data?.games ?? [])
     .filter(g => g.itemCount > 0 && (!state.domain || g.domain === state.domain))
@@ -177,46 +193,37 @@ export function FilterPanel({ state, onChange, onReset }: Props & { onReset?: ()
 
   return (
     <div className={styles.panel}>
-      {onReset && (
+      {onHide && (
         <div className={styles.head}>
           <h2 className={styles.title}>Filters</h2>
-          <button type="button" className={styles.reset} onClick={onReset}>
-            Reset
+          <button type="button" className={styles.hide} onClick={onHide}>
+            Hide<span className="visually-hidden"> filters</span>
           </button>
         </div>
       )}
 
-      <Group legend="Availability">
+      <div className={styles.availability}>
         <label className={styles.switchRow}>
-          <span>In stock, checked in the last 24 h</span>
+          <span>Include out-of-stock</span>
           <input
             type="checkbox"
+            role="switch"
             className={styles.switch}
-            checked={inStock}
-            onChange={e => onChange({ inStockOnly: e.target.checked ? undefined : false })}
+            checked={!inStock}
+            onChange={e => onChange({ inStockOnly: e.target.checked ? false : undefined })}
           />
         </label>
-        {!inStock && <p className={styles.hint}>Including cards with no current offer.</p>}
-      </Group>
+        <p className={styles.hint}>
+          {inStock ? "Off: only cards in stock at a store checked in the last 24 hours." : "On: cards with no current offer are included."}
+        </p>
+      </div>
 
-      <Group legend="Product type">
+      <Section title="Game" defaultOpen>
         <RadioList
-          name="category"
-          value={state.category}
-          anyLabel="All"
-          look="segmented"
-          options={[
-            { value: "SINGLE", label: "Singles" },
-            { value: "SEALED", label: "Sealed" },
-          ]}
-          onSelect={v => onChange({ category: v })}
-        />
-      </Group>
-
-      <Group legend="Domain">
-        <RadioList
-          name="domain"
+          legend="Collectible type"
           value={state.domain}
+          look="pills"
+          anyLabel="All"
           options={DOMAINS.map(d => ({ value: d, label: DOMAIN_LABELS[d] ?? d }))}
           onSelect={v => {
             // Keep the selected game unless it belongs to a different domain.
@@ -225,9 +232,6 @@ export function FilterPanel({ state, onChange, onReset }: Props & { onReset?: ()
             onChange(keepGame ? { domain: v } : { domain: v, game: undefined });
           }}
         />
-      </Group>
-
-      <Group legend="Game">
         <label className={styles.selectField}>
           <span className="visually-hidden">Game</span>
           <select value={state.game ?? ""} onChange={e => onChange({ game: e.target.value || undefined })}>
@@ -239,25 +243,52 @@ export function FilterPanel({ state, onChange, onReset }: Props & { onReset?: ()
             ))}
           </select>
         </label>
-      </Group>
+      </Section>
 
-      <Group legend="Condition">
+      <Section title="Product type" defaultOpen>
         <RadioList
-          name="condition"
+          legend="Product type"
+          value={state.category}
+          look="pills"
+          anyLabel="All"
+          options={[
+            { value: "SINGLE", label: "Singles" },
+            { value: "SEALED", label: "Sealed" },
+          ]}
+          onSelect={v => onChange({ category: v })}
+        />
+      </Section>
+
+      <Section title="Set" defaultOpen>
+        <TextFilter key={state.set ?? ""} label="Set name or code" placeholder="e.g. Fossil" value={state.set} onCommit={set => onChange({ set })} />
+      </Section>
+
+      <Section title="Price" defaultOpen>
+        <PriceFilter key={`${state.minPriceCents}-${state.maxPriceCents}`} state={state} onChange={onChange} />
+      </Section>
+
+      <Section title="Condition" defaultOpen={Boolean(state.condition)}>
+        <RadioList
+          legend="Condition"
           value={state.condition}
           look="pills"
-          options={CONDITIONS.map(c => ({
-            value: c,
-            label: CONDITION_LABELS[c] ?? c,
-            short: c === "SEALED" ? "Sealed" : c === "UNKNOWN" ? "Not stated" : c,
-          }))}
+          options={CONDITIONS.map(c => ({ value: c, label: c === "UNKNOWN" ? "Not stated" : (CONDITION_LABELS[c] ?? c) }))}
           onSelect={v => onChange({ condition: v })}
         />
-      </Group>
+      </Section>
 
-      <Group legend="Grading">
+      <Section title="Language" defaultOpen={Boolean(state.language)}>
+        <TextFilter key={state.language ?? ""} label="Language" placeholder="e.g. English" value={state.language} onCommit={language => onChange({ language })} />
+      </Section>
+
+      <Section title="Finish and edition" defaultOpen={Boolean(state.finish || state.edition)}>
+        <TextFilter key={`f${state.finish ?? ""}`} label="Finish" placeholder="e.g. Holofoil" value={state.finish} onCommit={finish => onChange({ finish })} />
+        <TextFilter key={`e${state.edition ?? ""}`} label="Edition" placeholder="e.g. 1st Edition" value={state.edition} onCommit={edition => onChange({ edition })} />
+      </Section>
+
+      <Section title="Grading" defaultOpen={state.isGraded !== undefined || Boolean(state.gradingCompany || state.grade)}>
         <RadioList
-          name="graded"
+          legend="Grading"
           value={state.isGraded === undefined ? undefined : state.isGraded ? "true" : "false"}
           look="pills"
           options={[
@@ -285,15 +316,7 @@ export function FilterPanel({ state, onChange, onReset }: Props & { onReset?: ()
             <GradeInput key={state.grade ?? ""} value={state.grade} onCommit={grade => onChange({ grade })} />
           </div>
         )}
-      </Group>
-
-      <Group legend="Set and printing">
-        <TextFilters key={[state.set, state.edition, state.language, state.finish].join("|")} state={state} onChange={onChange} />
-      </Group>
-
-      <Group legend="Item price, USD">
-        <PriceFilter key={`${state.minPriceCents}-${state.maxPriceCents}`} state={state} onChange={onChange} />
-      </Group>
+      </Section>
     </div>
   );
 }

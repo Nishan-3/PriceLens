@@ -29,32 +29,38 @@ test("complete search-to-retailer journey", async ({ page }) => {
   await expect(buy).toHaveAttribute("target", "_blank");
   await expect(buy).toHaveAttribute("rel", /noopener/);
 
-  // Stale offers are listed separately and never as current or lowest.
-  const stale = page.getByRole("table", { name: "Stale offers" });
-  await expect(stale).toContainText("$19.99");
-  await expect(page.getByRole("table", { name: /Current offers/ })).not.toContainText("$19.99");
+  // Stale offers are collapsed under "Not compared" and never shown as current or lowest.
+  const table = page.getByRole("table", { name: /Store offers for Lapras, Near Mint/ });
+  await expect(table).not.toContainText("$19.99");
+  await page.getByRole("button", { name: /Not compared \(2\)/ }).click();
+  await expect(page.getByText("Not checked in the last 24 hours")).toBeVisible();
 });
 
 test("filters stay in the URL and survive reload and back navigation", async ({ page, isMobile }) => {
   await page.goto("/search?domain=TCG");
-  // In stock is the default and shown as a removable filter.
-  await expect(page.getByRole("button", { name: "Remove filter In stock" })).toBeVisible();
+  // In stock is the default; including out-of-stock cards is an explicit, removable choice.
+  const chip = page.getByRole("button", { name: "Remove filter Including out-of-stock" });
+  await expect(chip).toHaveCount(0);
   if (isMobile) await page.getByRole("button", { name: /^Filters/ }).click();
   const scope = isMobile ? page.getByRole("dialog", { name: "Filters" }) : page.getByRole("complementary", { name: "Filters" });
-  await scope.getByRole("checkbox", { name: /In stock/ }).click();
+  await scope.getByRole("switch", { name: /Include out-of-stock/ }).click();
   await expect(page).toHaveURL(/\/search\?domain=TCG&inStockOnly=false$/);
+  if (isMobile) await page.getByRole("button", { name: "Close filters" }).click();
   await page.reload();
-  await expect(page.getByRole("button", { name: "Remove filter In stock" })).toHaveCount(0);
+  await expect(chip).toBeVisible();
   await page.goBack();
   await expect(page).toHaveURL(/\/search\?domain=TCG$/);
-  await expect(page.getByRole("button", { name: "Remove filter In stock" })).toBeVisible();
+  await expect(chip).toHaveCount(0);
 });
 
-test("homepage spotlight opens the featured comparison group", async ({ page }) => {
+test("homepage game tiles and the under-$30 row open real searches and cards", async ({ page }) => {
   await page.goto("/");
-  const spot = page.getByRole("article", { name: "Lapras" });
-  await spot.getByRole("link", { name: /Compare 3 stores/ }).click();
-  await expect(page).toHaveURL(/\/cards\/152168\?group=/);
+  await page.getByRole("link", { name: /^Pokémon/ }).first().click();
+  await expect(page).toHaveURL(/\/search\?domain=TCG&game=POKEMON$/);
+  await page.goBack();
+  const row = page.getByRole("region", { name: "Pokémon singles under $30" });
+  await row.getByRole("article").filter({ hasText: "Lapras" }).getByRole("link").click();
+  await expect(page).toHaveURL(/\/cards\/152168/);
   await expect(page.getByRole("region", { name: /Lowest item price · Near Mint/ })).toContainText("$48.00");
 });
 
@@ -62,7 +68,7 @@ test("autocomplete shows in-stock matches that open the card", async ({ page }) 
   await page.goto("/search?q=x");
   const box = page.getByRole("combobox", { name: "Search trading cards" });
   await box.fill("lapras");
-  const group = page.getByRole("group", { name: "In stock now" });
+  const group = page.getByRole("group", { name: "Cards in stock" });
   await expect(group).toBeVisible();
   await group.getByRole("option", { name: /Lapras/ }).click();
   await expect(page).toHaveURL(/\/cards\/152168$/);
@@ -70,6 +76,7 @@ test("autocomplete shows in-stock matches that open the card", async ({ page }) 
 
 test("price history chart is keyboard navigable", async ({ page }) => {
   await page.goto("/cards/152168");
+  await page.getByRole("button", { name: /Price history/ }).click();
   const chart = page.getByRole("application", { name: /Price history/ });
   await chart.focus();
   await page.keyboard.press("End");

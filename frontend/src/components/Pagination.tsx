@@ -29,11 +29,11 @@ export function Pagination({ page, totalPages, hrefFor }: Props) {
     <nav aria-label="Pagination" className={styles.nav}>
       {prev ? (
         <Link className={styles.step} to={prev} rel="prev">
-          ← Previous
+          Previous
         </Link>
       ) : (
         <span className={styles.step} aria-disabled="true">
-          ← Previous
+          Previous
         </span>
       )}
       <ul role="list" className={styles.pages}>
@@ -58,11 +58,11 @@ export function Pagination({ page, totalPages, hrefFor }: Props) {
       </ul>
       {next ? (
         <Link className={styles.step} to={next} rel="next">
-          Next →
+          Next
         </Link>
       ) : (
         <span className={styles.step} aria-disabled="true">
-          Next →
+          Next
         </span>
       )}
     </nav>

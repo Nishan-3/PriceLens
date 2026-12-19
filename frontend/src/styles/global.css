@@ -1,12 +1,8 @@
-@import "@fontsource/geist-sans/400.css";
-@import "@fontsource/geist-sans/500.css";
-@import "@fontsource/geist-sans/600.css";
-@import "@fontsource/geist-sans/700.css";
-@import "@fontsource/bricolage-grotesque/700.css";
-@import "@fontsource/bricolage-grotesque/800.css";
-@import "@fontsource/geist-mono/400.css";
-@import "@fontsource/geist-mono/500.css";
-@import "@fontsource/geist-mono/600.css";
+@import "@fontsource/plus-jakarta-sans/400.css";
+@import "@fontsource/plus-jakarta-sans/500.css";
+@import "@fontsource/plus-jakarta-sans/600.css";
+@import "@fontsource/plus-jakarta-sans/700.css";
+@import "@fontsource/plus-jakarta-sans/800.css";
 @import "./tokens.css";
 
 *,
@@ -27,6 +23,7 @@ body {
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: var(--leading);
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -48,9 +45,9 @@ h1,
 h2,
 h3,
 h4 {
-  font-weight: var(--weight-semibold);
+  font-weight: var(--weight-heavy);
   line-height: var(--leading-tight);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
 }
 
 ul[role="list"],
@@ -60,7 +57,11 @@ ol[role="list"] {
 }
 
 a {
-  color: inherit;
+  color: var(--color-accent);
+}
+
+a:hover {
+  color: var(--color-accent-hover);
 }
 
 img,
@@ -82,17 +83,14 @@ button {
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-focus);
+  outline: 3px solid var(--color-focus);
   outline-offset: 2px;
-  border-radius: var(--radius-sm);
 }
 
-.mono,
+/* Prices and counts: same family, tabular figures. */
 .num {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum" 1, "zero" 0;
-  letter-spacing: -0.01em;
+  font-feature-settings: "tnum" 1;
 }
 
 .visually-hidden {
@@ -107,31 +105,17 @@ button {
   border: 0;
 }
 
-.display {
-  font-family: var(--font-display);
-  font-weight: 800;
-  letter-spacing: -0.03em;
-}
-
 /* Section heading shared by every page. */
 .h2 {
-  font-family: var(--font-display);
-  font-size: 1.25rem;
-  font-weight: var(--weight-bold);
+  font-size: var(--text-lg);
+  line-height: 1.75rem;
+  font-weight: var(--weight-heavy);
   letter-spacing: -0.02em;
 }
 
-.eyebrow {
-  font-size: var(--text-xs);
-  font-weight: var(--weight-semibold);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--color-ink-3);
-}
-
 .link-more {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-semibold);
+  font-size: var(--text-base);
+  font-weight: var(--weight-bold);
   color: var(--color-accent);
   text-decoration: none;
 }
@@ -141,19 +125,16 @@ button {
   text-decoration: underline;
 }
 
-/* In-stock freshness dot (decorative; the text beside it carries the meaning). */
-.live-dot {
-  display: inline-block;
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--color-live);
-}
-
 .page {
   width: 100%;
   max-width: var(--page-max);
+  margin-inline: auto;
+  padding-inline: var(--page-pad);
+}
+
+.page-wide {
+  width: 100%;
+  max-width: var(--page-wide);
   margin-inline: auto;
   padding-inline: var(--page-pad);
 }

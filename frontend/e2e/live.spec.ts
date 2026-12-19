@@ -13,7 +13,7 @@ test("live home, search and detail render real data without mock banner", async 
 
   await page.goto("/search?q=charizard&game=POKEMON&inStockOnly=true&sort=price_asc");
   const first = page.getByRole("article").first();
-  await expect(first).toContainText(/From \$\d/);
+  await expect(first).toContainText(/from \$\d/);
   await first.getByRole("link").first().click();
   await expect(page).toHaveURL(/\/cards\/\d+/);
   await expect(page.getByRole("region", { name: /Lowest (item|delivered) price|No current offer/ })).toBeVisible();

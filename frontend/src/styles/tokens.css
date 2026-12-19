@@ -1,55 +1,46 @@
-/* PriceLens design tokens: graphite, foil and signal. Graphite frames, warm paper grounds, teal signals, amber foil accents. */
+/*
+ * PriceLens design tokens: bright consumer palette.
+ * One accent (electric blue) for actions and selection, emerald only for verified availability.
+ * Contrast (WCAG 2.2 AA) noted next to each text colour.
+ */
 :root {
   /* Color */
-  --color-bg: #f4f3ef; /* paper */
-  --color-header: #101418; /* graphite */
-  --color-header-line: #22282f;
-  --color-header-ink-2: #c9ced4;
-  --color-header-ink-3: #9aa3ad;
-  --color-surface: #ffffff;
-  --color-surface-muted: #efede7;
-  --color-surface-sunk: #e9e7e0;
-  --color-ink: #101418;
-  --color-ink-2: #2b3036;
-  --color-ink-3: #5b616a; /* 5.6:1 on paper */
-  --color-ink-4: #8a9099; /* decorative only */
-  --color-border: #e3e1da;
-  --color-border-soft: #efede7;
-  --color-border-strong: #d6d3ca;
-  --color-border-hover: #c9c6bc;
-  --color-accent: #0b7a6a; /* signal teal; 5.4:1 on white */
-  --color-accent-hover: #075e51;
-  --color-accent-soft: #e3f2ee;
-  --color-accent-ink: #0a4f45;
-  --color-mint: #3cc8b0; /* on graphite only */
-  --color-mint-2: #5fd8c2;
-  --color-live: #12a58c; /* freshness dot, decorative */
-  --color-amber: #f0b04a; /* foil: spotlight CTA and active nav only */
-  --color-warn: #8a4b00;
-  --color-warn-soft: #fdf5e6;
-  --color-warn-ink: #5a3a00;
-  --color-warn-border: #f0dcb4;
-  --color-danger: #b42318;
-  --color-danger-soft: #fdecea;
-  --color-focus: #0b7a6a;
+  --color-bg: #f7f8fc; /* cloud white page */
+  --color-surface: #ffffff; /* product surfaces, header */
+  --color-surface-muted: #eef1f7; /* image wells, skeletons */
+  --color-ink: #172033; /* deep ink, 15.3:1 on page */
+  --color-ink-2: #2a3448;
+  --color-ink-3: #586276; /* slate, 6.1:1 on white, 5.8:1 on page */
+  --color-border: #e2e6ee; /* decorative dividers only (1.25:1) */
+  --color-control: #7f889b; /* input and outline-button edges, 3.4:1 on page */
+  --color-accent: #2457eb; /* electric blue, 5.8:1 on white */
+  --color-accent-hover: #1c47c9;
+  --color-accent-soft: #eef3fe;
+  --color-accent-line: #c9d6fb;
+  --color-accent-ink: #1c47c9; /* text on accent-soft, 6.8:1 */
+  --color-positive: #087c59; /* emerald, 5.2:1 on white */
+  --color-positive-soft: #f1f8f5; /* lowest-row tint; emerald on it 4.8:1 */
+  --color-notice: #fff3d6; /* soft amber notice ground */
+  --color-notice-ink: #6b4e00; /* 7.0:1 on notice */
+  --color-danger: #b42318; /* 6.6:1 on white */
+  --color-focus: #2457eb;
 
-  /* Typography */
-  --font-display: "Bricolage Grotesque", "Geist Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Geist Sans", "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --text-xs: 0.75rem;
-  --text-sm: 0.8125rem;
-  --text-base: 0.9375rem;
-  --text-md: 1.0625rem;
-  --text-lg: 1.25rem;
-  --text-xl: 1.625rem;
-  --text-2xl: clamp(1.875rem, 1.2rem + 2.4vw, 2.75rem);
+  /* Typography: one family, tabular numerals for prices */
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --text-xs: 0.75rem; /* 12 */
+  --text-sm: 0.8125rem; /* 13 */
+  --text-base: 0.9375rem; /* 15 */
+  --text-md: 1.0625rem; /* 17 */
+  --text-lg: 1.375rem; /* 22 */
+  --text-xl: 2.125rem; /* 34 */
+  --text-display: clamp(2rem, 1.4rem + 2.4vw, 3rem); /* 32 → 48 */
   --leading-tight: 1.2;
   --leading: 1.5;
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
   --weight-bold: 700;
+  --weight-heavy: 800;
 
   /* Space (4px grid) */
   --space-1: 0.25rem;
@@ -61,23 +52,25 @@
   --space-8: 2rem;
   --space-10: 2.5rem;
   --space-12: 3rem;
+  --space-14: 3.5rem;
   --space-16: 4rem;
 
   /* Shape */
-  --radius-sm: 6px;
-  --radius: 8px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
+  --radius-sm: 8px;
+  --radius: 10px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
   --radius-pill: 999px;
   --border: 1px solid var(--color-border);
-  --shadow-pop: 0 18px 50px rgb(16 20 24 / 0.22), 0 0 0 1px var(--color-border);
-  --shadow-lift: 0 6px 18px rgb(16 20 24 / 0.08);
-  --shadow-panel: 0 10px 30px rgb(16 20 24 / 0.06);
+  --shadow-pop: 0 16px 40px rgb(23 32 51 / 0.14);
+  --shadow-lift: 0 6px 20px rgb(23 32 51 / 0.1);
+  --shadow-soft: 0 4px 16px rgb(23 32 51 / 0.06);
 
   /* Layout */
-  --page-max: 1376px;
+  --page-max: 1280px;
+  --page-wide: 1680px;
   --page-pad: clamp(1rem, 0.5rem + 2vw, 2rem);
-  --header-h: 72px;
+  --header-h: 68px;
   --touch: 44px;
 
   /* Motion */

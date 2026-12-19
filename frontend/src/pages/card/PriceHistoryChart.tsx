@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { useHistory } from "../../api/queries";
 import type { GroupCompatibility } from "../../api/types";
 import { ErrorState, Skeleton } from "../../components/States";
@@ -17,7 +17,7 @@ import {
 import { formatCents } from "../../lib/money";
 import styles from "./PriceHistoryChart.module.css";
 
-const COLORS = ["#0B7A6A", "#2B3036", "#B26B00", "#5B3FA8", "#1F6FA3", "#A3345F", "#4D7C0F", "#7C5E3C"];
+const COLORS = ["#2457EB", "#087C59", "#B4540A", "#7A3FB8", "#0E7490", "#A3345F", "#4D7C0F", "#586276"];
 const H = 240;
 const PAD = { top: 16, right: 16, bottom: 30, left: 64 };
 
@@ -51,9 +51,12 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(720);
   const [active, setActive] = useState<number | null>(null);
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
 
   useEffect(() => {
     const el = wrapRef.current;
+    if (!open) return;
     if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(entries => {
       const w = entries[0]?.contentRect.width;
@@ -61,18 +64,35 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [open]);
 
   const { series, points, stats } = useMemo(() => {
     const obs = history.data ? compatibleObservations(history.data.observations, compatibility) : [];
     const s: Series[] = buildSeries(obs);
     const pts = s
-      .flatMap((ser, i) => ser.points.map(p => ({ ...p, seriesIndex: i, retailerName: ser.retailerName })))
+      .flatMap((ser, i) =>
+        ser.points.map(p => ({
+          ...p,
+          seriesIndex: i,
+          retailerName: ser.retailerName,
+        })),
+      )
       .sort((a, b) => a.t - b.t || a.priceCents - b.priceCents);
     return { series: s, points: pts, stats: computeStats(s) };
   }, [history.data, compatibility]);
 
   const complete = history.data?.complete ?? false;
+  // No listing has been checked more than once: there is no trend to draw yet.
+  const limited = series.length > 0 && series.every(ser => ser.points.length < 2);
+  const strip = limited
+    ? series
+        .map(ser => ({
+          key: ser.key,
+          name: ser.retailerName,
+          p: ser.points[ser.points.length - 1]!,
+        }))
+        .sort((a, b) => a.p.priceCents - b.p.priceCents)
+    : [];
   const currency = compatibility.currency;
   const fmt = (c: number) => formatCents(c, currency) ?? "—";
   const groupLabel = `${variantLabel(compatibility)}, ${conditionKeyLabel(compatibility)}`;
@@ -131,244 +151,327 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
 
   return (
     <section className={styles.section} aria-labelledby="history-title">
-      <div className={styles.head}>
-        <div>
-          <h2 id="history-title" className={styles.title}>
-            Price history
-          </h2>
-          <p className={styles.sub}>
-            {groupLabel} · item prices PriceLens recorded at each store. Hollow dots were out of stock.
-          </p>
-        </div>
-        <div className={styles.ranges} role="group" aria-label="Date range">
-          {RANGES.map(r => (
-            <button
-              key={r.key}
-              type="button"
-              className={styles.range}
-              aria-pressed={range === r.key}
-              onClick={() => {
-                setRange(r.key);
-                setFrom(rangeFrom(r.key));
-              }}
-            >
-              {r.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {stats && (
-        <dl className={styles.stats}>
+      <h2 className={styles.heading}>
+        <button
+          type="button"
+          className={styles.toggle}
+          aria-expanded={open}
+          aria-controls={bodyId}
+          onClick={() => setOpen(o => !o)}
+        >
+          <span aria-hidden="true" className={styles.sign}>
+            {open ? "−" : "+"}
+          </span>
+          <span id="history-title" className={styles.title}>
+            Price history · {conditionKeyLabel(compatibility)}
+          </span>
+          {limited && <span className={styles.badge}>Limited history</span>}
+          {stats && (
+            <span className={styles.summary}>
+              {plural(stats.observationCount, "price")} seen · <span className="num">{fmt(stats.lowCents)}</span>
+              {stats.highCents > stats.lowCents && (
+                <>
+                  {" "}
+                  to <span className="num">{fmt(stats.highCents)}</span>
+                </>
+              )}
+            </span>
+          )}
+        </button>
+      </h2>
+      <div id={bodyId} className={styles.body} hidden={!open}>
+        {limited ? (
           <div>
-            <dt>Latest recorded</dt>
-            <dd>
-              <span className="num">{fmt(stats.latest.priceCents)}</span>
-              <span className={styles.statNote}>
-                {stats.latest.observation.retailerName} · {formatDateTime(stats.latest.observation.observedAt)}
-              </span>
-            </dd>
-          </div>
-          <div>
-            <dt>Low in range</dt>
-            <dd>
-              <span className="num">{fmt(stats.lowCents)}</span>
-              <span className={styles.statNote}>{formatDateTime(stats.lowPoint.observation.observedAt)}</span>
-            </dd>
-          </div>
-          <div>
-            <dt>High in range</dt>
-            <dd>
-              <span className="num">{fmt(stats.highCents)}</span>
-              <span className={styles.statNote}>{formatDateTime(stats.highPoint.observation.observedAt)}</span>
-            </dd>
-          </div>
-          <div className={styles.statWarm}>
-            <dt>Observations</dt>
-            <dd>
-              <span className="num">{stats.observationCount}</span>
-              <span className={styles.statNote}>
-                {complete && points[0] ? `First in range ${formatDateTime(points[0].observation.observedAt)}` : "Most recent loaded"}
-              </span>
-            </dd>
-          </div>
-        </dl>
-      )}
-      {stats && (
-        <p className={styles.coverage}>
-          {complete
-            ? `Based on all ${plural(stats.observationCount, "observation")} in this range.`
-            : `Based on the ${plural(stats.observationCount, "most recent loaded observation")}; older observations in this range were not loaded, so the low and high may not cover the full range.`}
-        </p>
-      )}
-
-      <div className={styles.chartWrap} ref={wrapRef}>
-        {history.isPending ? (
-          <Skeleton style={{ height: H }} />
-        ) : history.isError ? (
-          <ErrorState error={history.error} onRetry={() => void history.refetch()} compact />
-        ) : !points.length ? (
-          <div className={styles.empty} style={{ minHeight: H }}>
-            <p>No price observations for this printing and condition in the selected range.</p>
-          </div>
-        ) : (
-          <div
-            className={styles.chart}
-            tabIndex={0}
-            role="application"
-            aria-roledescription="price history chart"
-            aria-label={`Price history for ${groupLabel}. ${plural(points.length, "observation")} from ${plural(series.length, "listing")}. Use the left and right arrow keys to move between observations.`}
-            aria-describedby="history-readout"
-            onKeyDown={onKeyDown}
-            onBlur={() => setActive(null)}
-          >
-            <svg
-              width={width}
-              height={H}
-              viewBox={`0 0 ${width} ${H}`}
-              aria-hidden="true"
-              onPointerMove={onPointerMove}
-              onPointerLeave={() => setActive(null)}
-            >
-              {yTicks.map(v => (
-                <g key={v}>
-                  <line x1={PAD.left} x2={width - PAD.right} y1={y(v)} y2={y(v)} className={styles.grid} />
-                  <text x={PAD.left - 8} y={y(v)} className={styles.yLabel} dy="0.32em">
-                    {fmt(v)}
-                  </text>
-                </g>
-              ))}
-              {xTicks.map((t, i) => (
-                <text
-                  key={t}
-                  x={x(t)}
-                  y={H - 8}
-                  className={styles.xLabel}
-                  textAnchor={xTicks.length > 1 && i === 0 ? "start" : xTicks.length > 1 && i === xTicks.length - 1 ? "end" : "middle"}
-                >
-                  {formatAxisTime(t, tMax - tMin)}
-                </text>
-              ))}
-              {series.map((s, i) => {
-                const color = COLORS[i % COLORS.length];
-                // Dots only: each is one recorded check. No price is drawn between or beyond checks.
-                // Hollow dots mark checks where the listing was out of stock.
+            <p className={styles.limitedNote}>
+              Each store has been checked once so far
+              {points[0] && points[points.length - 1]
+                ? ` (${formatDateTime(points[0].observation.observedAt)} to ${formatDateTime(points[points.length - 1]!.observation.observedAt)})`
+                : ""}
+              . A trend chart with date ranges appears once stores have been checked again. Prices from different stores are never
+              joined into one line.
+            </p>
+            <ul role="list" className={styles.strip} aria-label={`Prices seen per store, ${groupLabel}`}>
+              {strip.map(row => {
+                const span = (stats?.highCents ?? 0) - (stats?.lowCents ?? 0);
+                const left = span > 0 ? 4 + (92 * (row.p.priceCents - stats!.lowCents)) / span : 50;
+                const oos = row.p.observation.inStock === false;
                 return (
-                  <g key={s.key}>
-                    {s.points.map((p: Point) => {
-                      const oos = p.observation.inStock === false;
-                      return (
-                        <circle
-                          key={p.observation.observationId}
-                          cx={x(p.t)}
-                          cy={y(p.priceCents)}
-                          r={5}
-                          fill={oos ? "#FFFFFF" : color}
-                          stroke={color}
-                          strokeWidth={2.25}
-                        />
-                      );
-                    })}
-                  </g>
+                  <li key={row.key} className={styles.stripRow}>
+                    <span className={styles.stripName}>{row.name}</span>
+                    <span className={styles.track} aria-hidden="true">
+                      <span className={styles.dot} data-oos={oos || undefined} style={{ left: `${left}%` }} />
+                    </span>
+                    <span className={`num ${styles.stripPrice}`}>
+                      {fmt(row.p.priceCents)}
+                      {oos && <span className="visually-hidden">, out of stock when checked</span>}
+                    </span>
+                  </li>
                 );
               })}
-              {activePoint && (
-                <g>
-                  <line
-                    x1={x(activePoint.t)}
-                    x2={x(activePoint.t)}
-                    y1={PAD.top}
-                    y2={PAD.top + innerH}
-                    className={styles.crosshair}
-                  />
-                  <circle
-                    cx={x(activePoint.t)}
-                    cy={y(activePoint.priceCents)}
-                    r={6}
-                    fill="#fff"
-                    stroke={COLORS[activePoint.seriesIndex % COLORS.length]}
-                    strokeWidth={2.5}
-                  />
-                </g>
-              )}
-            </svg>
-            {activePoint && (
-              <div
-                className={styles.tooltip}
-                style={{
-                  left: Math.min(Math.max(x(activePoint.t), 90), width - 90),
-                  top: Math.max(0, y(activePoint.priceCents) - 76),
-                }}
-                aria-hidden="true"
-              >
-                <strong className="num">{fmt(activePoint.priceCents)}</strong>
-                <span>{activePoint.retailerName}</span>
-                <span>{formatDateTime(activePoint.observation.observedAt)}</span>
-                <span>
-                  {activePoint.observation.inStock === true
-                    ? "In stock"
-                    : activePoint.observation.inStock === false
-                      ? "Out of stock"
-                      : "Availability unknown"}
-                </span>
-              </div>
-            )}
+            </ul>
+            <p className={styles.legendLine}>
+              <span>
+                <span className={styles.keyDot} aria-hidden="true" />
+                In stock when checked
+              </span>
+              <span>
+                <span className={styles.keyDot} data-oos aria-hidden="true" />
+                Out of stock when checked
+              </span>
+            </p>
           </div>
+        ) : (
+          <>
+            <div className={styles.head}>
+              <p className={styles.sub}>
+                {groupLabel} · item prices PriceLens recorded at each store. Hollow dots were out of stock.
+              </p>
+              <div className={styles.ranges} role="group" aria-label="Date range">
+                {RANGES.map(r => (
+                  <button
+                    key={r.key}
+                    type="button"
+                    className={styles.range}
+                    aria-pressed={range === r.key}
+                    onClick={() => {
+                      setRange(r.key);
+                      setFrom(rangeFrom(r.key));
+                    }}
+                  >
+                    {r.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {stats && (
+              <dl className={styles.stats}>
+                <div>
+                  <dt>Latest recorded</dt>
+                  <dd>
+                    <span className="num">{fmt(stats.latest.priceCents)}</span>
+                    <span className={styles.statNote}>
+                      {stats.latest.observation.retailerName} · {formatDateTime(stats.latest.observation.observedAt)}
+                    </span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Low in range</dt>
+                  <dd>
+                    <span className="num">{fmt(stats.lowCents)}</span>
+                    <span className={styles.statNote}>{formatDateTime(stats.lowPoint.observation.observedAt)}</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>High in range</dt>
+                  <dd>
+                    <span className="num">{fmt(stats.highCents)}</span>
+                    <span className={styles.statNote}>{formatDateTime(stats.highPoint.observation.observedAt)}</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Observations</dt>
+                  <dd>
+                    <span className="num">{stats.observationCount}</span>
+                    <span className={styles.statNote}>
+                      {complete && points[0]
+                        ? `First in range ${formatDateTime(points[0].observation.observedAt)}`
+                        : "Most recent loaded"}
+                    </span>
+                  </dd>
+                </div>
+              </dl>
+            )}
+            {stats && (
+              <p className={styles.coverage}>
+                {complete
+                  ? `Based on all ${plural(stats.observationCount, "observation")} in this range.`
+                  : `Based on the ${plural(stats.observationCount, "most recent loaded observation")}; older observations in this range were not loaded, so the low and high may not cover the full range.`}
+              </p>
+            )}
+
+            <div className={styles.chartWrap} ref={wrapRef}>
+              {history.isPending ? (
+                <Skeleton style={{ height: H }} />
+              ) : history.isError ? (
+                <ErrorState error={history.error} onRetry={() => void history.refetch()} compact />
+              ) : !points.length ? (
+                <div className={styles.empty} style={{ minHeight: H }}>
+                  <p>No price observations for this printing and condition in the selected range.</p>
+                </div>
+              ) : (
+                <div
+                  className={styles.chart}
+                  tabIndex={0}
+                  role="application"
+                  aria-roledescription="price history chart"
+                  aria-label={`Price history for ${groupLabel}. ${plural(points.length, "observation")} from ${plural(series.length, "listing")}. Use the left and right arrow keys to move between observations.`}
+                  aria-describedby="history-readout"
+                  onKeyDown={onKeyDown}
+                  onBlur={() => setActive(null)}
+                >
+                  <svg
+                    width={width}
+                    height={H}
+                    viewBox={`0 0 ${width} ${H}`}
+                    aria-hidden="true"
+                    onPointerMove={onPointerMove}
+                    onPointerLeave={() => setActive(null)}
+                  >
+                    {yTicks.map(v => (
+                      <g key={v}>
+                        <line x1={PAD.left} x2={width - PAD.right} y1={y(v)} y2={y(v)} className={styles.grid} />
+                        <text x={PAD.left - 8} y={y(v)} className={styles.yLabel} dy="0.32em">
+                          {fmt(v)}
+                        </text>
+                      </g>
+                    ))}
+                    {xTicks.map((t, i) => (
+                      <text
+                        key={t}
+                        x={x(t)}
+                        y={H - 8}
+                        className={styles.xLabel}
+                        textAnchor={
+                          xTicks.length > 1 && i === 0 ? "start" : xTicks.length > 1 && i === xTicks.length - 1 ? "end" : "middle"
+                        }
+                      >
+                        {formatAxisTime(t, tMax - tMin)}
+                      </text>
+                    ))}
+                    {series.map((s, i) => {
+                      const color = COLORS[i % COLORS.length];
+                      // Dots only: each is one recorded check. No price is drawn between or beyond checks.
+                      // Hollow dots mark checks where the listing was out of stock.
+                      return (
+                        <g key={s.key}>
+                          {s.points.map((p: Point) => {
+                            const oos = p.observation.inStock === false;
+                            return (
+                              <circle
+                                key={p.observation.observationId}
+                                cx={x(p.t)}
+                                cy={y(p.priceCents)}
+                                r={5}
+                                fill={oos ? "#FFFFFF" : color}
+                                stroke={color}
+                                strokeWidth={2.25}
+                              />
+                            );
+                          })}
+                        </g>
+                      );
+                    })}
+                    {activePoint && (
+                      <g>
+                        <line
+                          x1={x(activePoint.t)}
+                          x2={x(activePoint.t)}
+                          y1={PAD.top}
+                          y2={PAD.top + innerH}
+                          className={styles.crosshair}
+                        />
+                        <circle
+                          cx={x(activePoint.t)}
+                          cy={y(activePoint.priceCents)}
+                          r={6}
+                          fill="#fff"
+                          stroke={COLORS[activePoint.seriesIndex % COLORS.length]}
+                          strokeWidth={2.5}
+                        />
+                      </g>
+                    )}
+                  </svg>
+                  {activePoint && (
+                    <div
+                      className={styles.tooltip}
+                      style={{
+                        left: Math.min(Math.max(x(activePoint.t), 90), width - 90),
+                        top: Math.max(0, y(activePoint.priceCents) - 76),
+                      }}
+                      aria-hidden="true"
+                    >
+                      <strong className="num">{fmt(activePoint.priceCents)}</strong>
+                      <span>{activePoint.retailerName}</span>
+                      <span>{formatDateTime(activePoint.observation.observedAt)}</span>
+                      <span>
+                        {activePoint.observation.inStock === true
+                          ? "In stock"
+                          : activePoint.observation.inStock === false
+                            ? "Out of stock"
+                            : "Availability unknown"}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <p id="history-readout" className="visually-hidden" aria-live="polite">
+              {activePoint
+                ? `${fmt(activePoint.priceCents)} at ${activePoint.retailerName}, ${formatDateTime(activePoint.observation.observedAt)}, ${
+                    activePoint.observation.inStock === true
+                      ? "in stock"
+                      : activePoint.observation.inStock === false
+                        ? "out of stock"
+                        : "availability unknown"
+                  }. Observation ${active! + 1} of ${points.length}.`
+                : ""}
+            </p>
+
+            {series.length > 0 && (
+              <ul role="list" className={styles.legend} aria-label="Listings">
+                {series.map((s, i) => (
+                  <li key={s.key}>
+                    <span className={styles.swatch} style={{ background: COLORS[i % COLORS.length] }} aria-hidden="true" />
+                    {s.retailerName}
+                    <span className={styles.legendCount}> · {plural(s.points.length, "observation")}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className={styles.caption}>
+              Each dot is a real price check. PriceLens never draws estimated prices between checks; ranges fill in as more checks
+              are recorded. Only {conditionKeyLabel(compatibility).toLowerCase()} offers for this printing are shown.
+            </p>
+
+            {points.length > 0 && (
+              <details className={styles.tableToggle}>
+                <summary>View observations as a table</summary>
+                <div className={styles.tableWrap}>
+                  <table className={styles.table}>
+                    <caption className="visually-hidden">Price observations for {groupLabel}</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Observed</th>
+                        <th scope="col">Retailer</th>
+                        <th scope="col">Item price</th>
+                        <th scope="col">Availability</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[...points].reverse().map(p => (
+                        <tr key={p.observation.observationId}>
+                          <td>{formatDateTime(p.observation.observedAt)}</td>
+                          <td>{p.retailerName}</td>
+                          <td className="num">{fmt(p.priceCents)}</td>
+                          <td>
+                            {p.observation.inStock === true
+                              ? "In stock"
+                              : p.observation.inStock === false
+                                ? "Out of stock"
+                                : "Unknown"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            )}
+          </>
         )}
       </div>
-
-      <p id="history-readout" className="visually-hidden" aria-live="polite">
-        {activePoint
-          ? `${fmt(activePoint.priceCents)} at ${activePoint.retailerName}, ${formatDateTime(activePoint.observation.observedAt)}, ${
-              activePoint.observation.inStock === true ? "in stock" : activePoint.observation.inStock === false ? "out of stock" : "availability unknown"
-            }. Observation ${active! + 1} of ${points.length}.`
-          : ""}
-      </p>
-
-      {series.length > 0 && (
-        <ul role="list" className={styles.legend} aria-label="Listings">
-          {series.map((s, i) => (
-            <li key={s.key}>
-              <span className={styles.swatch} style={{ background: COLORS[i % COLORS.length] }} aria-hidden="true" />
-              {s.retailerName}
-              <span className={styles.legendCount}> · {plural(s.points.length, "observation")}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-      <p className={styles.caption}>
-        Each dot is a real price check. PriceLens never draws estimated prices between checks; ranges fill in as more
-        checks are recorded. Only {conditionKeyLabel(compatibility).toLowerCase()} offers for this printing are shown.
-      </p>
-
-      {points.length > 0 && (
-        <details className={styles.tableToggle}>
-          <summary>View observations as a table</summary>
-          <div className={styles.tableWrap}>
-            <table className={styles.table}>
-              <caption className="visually-hidden">Price observations for {groupLabel}</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Observed</th>
-                  <th scope="col">Retailer</th>
-                  <th scope="col">Item price</th>
-                  <th scope="col">Availability</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[...points].reverse().map(p => (
-                  <tr key={p.observation.observationId}>
-                    <td>{formatDateTime(p.observation.observedAt)}</td>
-                    <td>{p.retailerName}</td>
-                    <td className="num">{fmt(p.priceCents)}</td>
-                    <td>{p.observation.inStock === true ? "In stock" : p.observation.inStock === false ? "Out of stock" : "Unknown"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      )}
     </section>
   );
 }

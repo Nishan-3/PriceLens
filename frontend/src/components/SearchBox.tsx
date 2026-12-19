@@ -7,12 +7,28 @@ import { formatCents } from "../lib/money";
 import { searchHref } from "../lib/searchState";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { CardImage } from "./CardImage";
-import { cleanSetName } from "./ProductCard";
+import { cleanSetName, printingLine } from "./ProductCard";
 import styles from "./SearchBox.module.css";
 
 interface Props {
   initialQuery?: string;
   autoFocus?: boolean;
+  /** "hero" is the large homepage field; "header" is the compact one on every other page. */
+  size?: "header" | "hero";
+}
+
+/** Bold the part of a suggestion that matches what was typed (prefix match only). */
+function Highlight({ text, typed }: { text: string; typed: string }) {
+  const t = typed.trim();
+  if (t && text.toLowerCase().startsWith(t.toLowerCase())) {
+    return (
+      <>
+        <strong className={styles.match}>{text.slice(0, t.length)}</strong>
+        {text.slice(t.length)}
+      </>
+    );
+  }
+  return <>{text}</>;
 }
 
 type Option =
@@ -30,7 +46,7 @@ function optionKey(o: Option): string {
   return `${o.kind}-${o.text}`;
 }
 
-export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
+export function SearchBox({ initialQuery = "", autoFocus = false, size = "header" }: Props) {
   const navigate = useNavigate();
   const [value, setValue] = useState(initialQuery);
   const [open, setOpen] = useState(false);
@@ -129,7 +145,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
     if (o.kind === "didYouMean") {
       return (
         <div key={optionKey(o)} {...common} className={styles.didYouMean}>
-          Did you mean <strong>{o.text}</strong>?
+          No exact match for “{value.trim()}”. Did you mean <span className={styles.dymTerm}>{o.text}</span>?
         </div>
       );
     }
@@ -140,9 +156,12 @@ export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
             <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" strokeWidth="2" />
             <path d="M20 20l-3.5-3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
           </svg>
-          <span className={styles.optText}>{o.text}</span>
+          <span className={styles.optText}>
+            <Highlight text={o.text} typed={value} />
+          </span>
+          <span className={styles.optGame}>in {gameLabel(o.game)}</span>
           <span className={styles.optMeta}>
-            {gameLabel(o.game)} · <span className="num">{formatCount(o.itemCount)}</span> {o.itemCount === 1 ? "item" : "items"}
+            <span className="num">{formatCount(o.itemCount)}</span> {o.itemCount === 1 ? "product" : "products"}
           </span>
         </div>
       );
@@ -157,13 +176,11 @@ export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
           </span>
           <span className={styles.productBody}>
             <span className={styles.optText}>{c.name}</span>
-            <span className={styles.optMeta}>
-              {[cleanSetName(c), c.collectorNumber].filter(Boolean).join(" · ")}
-            </span>
+            <span className={styles.optMeta}>{[cleanSetName(c), c.collectorNumber, printingLine(c)].filter(Boolean).join(" · ")}</span>
           </span>
           {price && (
             <span className={styles.productPrice}>
-              <span className="num">{price}</span>
+              <span className="num">from {price}</span>
               <span className={styles.productStores}>{plural(c.retailerCount, "store")}</span>
             </span>
           )}
@@ -172,7 +189,12 @@ export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
     }
     return (
       <div key={optionKey(o)} {...common} className={styles.seeAll}>
-        See all <span className="num">{formatCount(o.total)}</span> in-stock results for “{o.text}”
+        <span>
+          See all <span className="num">{formatCount(o.total)}</span> in-stock results for “{o.text}”
+        </span>
+        <span className={styles.enter} aria-hidden="true">
+          Enter
+        </span>
       </div>
     );
   };
@@ -180,12 +202,12 @@ export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
   const hasAny = options.length > 0;
 
   return (
-    <form role="search" className={styles.form} onSubmit={onSubmit} aria-labelledby={labelId}>
+    <form role="search" className={`${styles.form} ${size === "hero" ? styles.hero : ""}`} onSubmit={onSubmit} aria-labelledby={labelId}>
       <span id={labelId} className="visually-hidden">
         Search trading cards
       </span>
       <div className={styles.field}>
-        <svg className={styles.icon} width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+        <svg className={styles.icon} width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
           <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" strokeWidth="2" />
           <path d="M20 20l-3.5-3.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
         </svg>
@@ -199,7 +221,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
           autoComplete="off"
           spellCheck={false}
           maxLength={200}
-          placeholder="Search cards, sets, collector numbers"
+          placeholder="Card name, set or collector number"
           role="combobox"
           aria-label="Search trading cards"
           aria-autocomplete="list"
@@ -223,36 +245,41 @@ export function SearchBox({ initialQuery = "", autoFocus = false }: Props) {
       <div className={styles.popover} hidden={!showList}>
         <div id={listId} role="listbox" aria-label="Search suggestions" className={styles.list} hidden={!hasAny}>
           {didYouMean.map(renderOption)}
-          <div role="presentation" className={styles.columns} data-single={products.length === 0 || undefined}>
-            {named.length > 0 && (
-              <div role="group" aria-labelledby={`${listId}-g1`} className={styles.col}>
-                <p id={`${listId}-g1`} role="presentation" className={styles.colHead}>
-                  Suggestions
-                </p>
-                {named.map(renderOption)}
-              </div>
-            )}
-            {products.length > 0 && (
-              <div role="group" aria-labelledby={`${listId}-g2`} className={`${styles.col} ${styles.colAlt}`}>
-                <p id={`${listId}-g2`} role="presentation" className={styles.colHead}>
-                  In stock now
-                </p>
-                {products.map(renderOption)}
-                {all.map(renderOption)}
-              </div>
-            )}
-          </div>
+          {named.length > 0 && (
+            <div role="group" aria-labelledby={`${listId}-g1`}>
+              <p id={`${listId}-g1`} role="presentation" className={styles.groupHead}>
+                Names
+              </p>
+              {named.map(renderOption)}
+            </div>
+          )}
+          {products.length > 0 && (
+            <div role="group" aria-labelledby={`${listId}-g2`} className={styles.groupProducts}>
+              <p id={`${listId}-g2`} role="presentation" className={styles.groupHead}>
+                Cards in stock
+              </p>
+              {products.map(renderOption)}
+            </div>
+          )}
+          {all.map(renderOption)}
         </div>
-        {loading && <p className={styles.status}>Searching…</p>}
-        {failed && <p className={styles.status}>Suggestions are unavailable. Press Enter to search.</p>}
-        {showList && isCurrent && !loading && !failed && suggestions.isSuccess && !hasAny && (
-          <p className={styles.status}>No suggestions. Press Enter to search all cards.</p>
-        )}
-        {hasAny && (
-          <p className={styles.hints} aria-hidden="true">
-            <kbd>↑</kbd>
-            <kbd>↓</kbd> to move · <kbd>Enter</kbd> to open · <kbd>Esc</kbd> to close
+        {loading && (
+          <p className={styles.status} role="status">
+            <span className={styles.spinner} aria-hidden="true" />
+            Searching…
           </p>
+        )}
+        {failed && (
+          <div className={styles.statusBox} role="status">
+            <p className={styles.statusTitle}>Suggestions aren't loading right now</p>
+            <p>Press Enter to search for “{value.trim()}”.</p>
+          </div>
+        )}
+        {showList && isCurrent && !loading && !failed && suggestions.isSuccess && !hasAny && (
+          <div className={styles.statusBox} role="status">
+            <p className={styles.statusTitle}>No matches for “{value.trim()}”</p>
+            <p>Check the spelling, or try a set name or collector number such as 10/62. Press Enter to search anyway.</p>
+          </div>
         )}
       </div>
     </form>

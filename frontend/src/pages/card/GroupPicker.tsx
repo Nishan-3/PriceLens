@@ -1,8 +1,7 @@
 import { useId } from "react";
 import type { OfferGroup } from "../../api/types";
-import { conditionKeyLabel, isRecommendable, lowestRecommendation, sortGroupsForPicker, variantKeyOf, type VariantOption } from "../../lib/comparison";
+import { conditionKeyLabel, isRecommendable, sortGroupsForPicker, variantKeyOf, type VariantOption } from "../../lib/comparison";
 import { plural } from "../../lib/format";
-import { formatCents } from "../../lib/money";
 import styles from "./CardPage.module.css";
 
 interface Props {
@@ -16,9 +15,8 @@ function freshRetailers(g: OfferGroup): number {
 }
 
 /**
- * Two single-select controls built ONLY from backend comparison groups:
- * printing/variant first, then the conditions or grades that exist for it.
- * Each condition shows its own group's lowest price; groups are never merged.
+ * Compact selectors built ONLY from backend comparison groups: printing first (when there is
+ * more than one), then the conditions or grades that exist for it. Groups are never merged.
  */
 export function GroupPicker({ variants, selected, onSelect }: Props) {
   const variantName = useId();
@@ -26,15 +24,16 @@ export function GroupPicker({ variants, selected, onSelect }: Props) {
   const selectedVariantKey = variantKeyOf(selected.compatibility);
   const current = variants.find(v => v.key === selectedVariantKey);
   const conditionGroups = current ? sortGroupsForPicker(current.groups) : [selected];
+  const graded = conditionGroups.some(g => g.compatibility.isGraded);
 
   return (
     <div className={styles.picker}>
       {variants.length > 1 && (
         <fieldset className={styles.pickGroup}>
           <legend>Printing</legend>
-          <div className={styles.printings}>
+          <div className={styles.pills}>
             {variants.map(v => (
-              <label key={v.key} className={styles.printing}>
+              <label key={v.key} className={styles.pill}>
                 <input
                   type="radio"
                   name={variantName}
@@ -45,34 +44,26 @@ export function GroupPicker({ variants, selected, onSelect }: Props) {
                     onSelect((same ?? sortGroupsForPicker(v.groups)[0] ?? v.groups[0]!).groupKey);
                   }}
                 />
-                <span>{v.label}</span>
+                <span className={styles.pillBody}>
+                  <span className={styles.pillLabel}>{v.label}</span>
+                </span>
               </label>
             ))}
           </div>
         </fieldset>
       )}
       <fieldset className={styles.pickGroup}>
-        <legend>
-          {conditionGroups.some(g => g.compatibility.isGraded) ? "Condition or grade" : "Condition"}{" "}
-          <span className={styles.legendNote}>· lowest current price for each</span>
-        </legend>
-        <div className={styles.conditions}>
+        <legend>{graded ? "Condition or grade" : "Condition"}</legend>
+        <div className={styles.pills}>
           {conditionGroups.map(g => {
-            // Same rule as the price panel: only fresh, eligible offers within this one group.
-            const rec = lowestRecommendation(g);
-            const low = rec ? formatCents(rec.priceCents, rec.currency) : null;
             const stores = freshRetailers(g);
             return (
-              <label key={g.groupKey} className={styles.condition}>
+              <label key={g.groupKey} className={styles.pill}>
                 <input type="radio" name={condName} checked={g.groupKey === selected.groupKey} onChange={() => onSelect(g.groupKey)} />
-                <span className={styles.condLabel}>{conditionKeyLabel(g.compatibility)}</span>
-                <span className={`num ${styles.condPrice}`}>{low ?? "No current offer"}</span>
-                {rec && (
-                  <span className={styles.condStores}>
-                    {plural(stores, "store")}
-                    {rec.basis === "DELIVERED" ? " · delivered" : ""}
-                  </span>
-                )}
+                <span className={styles.pillBody}>
+                  <span className={styles.pillLabel}>{conditionKeyLabel(g.compatibility)}</span>
+                  <span className={styles.pillMeta}>{stores ? `${plural(stores, "store")} in stock` : "No current offer"}</span>
+                </span>
               </label>
             );
           })}

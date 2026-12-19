@@ -23,6 +23,14 @@ test.describe("mobile layout", () => {
     await expect(dialog).toBeHidden();
   });
 
+  test("filter drawer applies with Show results", async ({ page }) => {
+    await page.goto("/search?q=lapras");
+    await page.getByRole("button", { name: /^Filters/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Filters" });
+    await dialog.getByRole("button", { name: /^Show \d/ }).click();
+    await expect(dialog).toBeHidden();
+  });
+
   test("no horizontal overflow on key pages", async ({ page }) => {
     for (const path of ["/", "/search?q=lapras", "/cards/152168"]) {
       await page.goto(path);
@@ -32,9 +40,9 @@ test.describe("mobile layout", () => {
     }
   });
 
-  test("offers render as labelled stacked rows", async ({ page }) => {
+  test("offers render as stacked cards", async ({ page }) => {
     await page.goto("/cards/152168");
-    const row = page.getByRole("table", { name: /Current offers/ }).getByRole("row").nth(1);
+    const row = page.getByRole("table", { name: /Store offers/ }).getByRole("row").nth(1);
     await expect(row).toBeVisible();
     const box = await row.boundingBox();
     expect(box!.width).toBeLessThanOrEqual(page.viewportSize()!.width);

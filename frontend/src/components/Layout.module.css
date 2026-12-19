@@ -1,117 +1,63 @@
 .mockBanner {
   padding: var(--space-2) var(--page-pad);
-  background: var(--color-warn-soft);
-  color: var(--color-warn);
-  border-bottom: 1px solid var(--color-warn-border);
+  background: var(--color-notice);
+  color: var(--color-notice-ink);
   font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
+  font-weight: var(--weight-semibold);
   text-align: center;
 }
 
 .header {
   position: relative;
   z-index: 30;
-  background: var(--color-header);
-  color: #fff;
+  background: var(--color-surface);
+  border-bottom: var(--border);
 }
 
 .bar {
   display: flex;
   align-items: center;
-  gap: var(--space-8);
+  gap: var(--space-2) var(--space-6);
   min-height: var(--header-h);
+}
+
+.nav {
+  min-width: 0;
+}
+
+.navList {
+  display: flex;
+  gap: 2px;
+}
+
+.navLink {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  color: var(--color-ink-3);
+  font-weight: var(--weight-semibold);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.navLink:hover {
+  color: var(--color-ink);
+  background: var(--color-surface-muted);
+}
+
+.navLink[aria-current="page"] {
+  color: var(--color-ink);
+  background: var(--color-accent-soft);
+  box-shadow: inset 0 -2px 0 var(--color-accent);
 }
 
 .search {
   flex: 1;
   min-width: 0;
-  max-width: 760px;
-}
-
-.region {
+  max-width: 600px;
   margin-left: auto;
-  font-size: var(--text-xs);
-  color: var(--color-header-ink-3);
-  white-space: nowrap;
-}
-
-.navRow {
-  display: flex;
-  align-items: center;
-  border-top: 1px solid var(--color-header-line);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.navRow::-webkit-scrollbar {
-  display: none;
-}
-
-.nav,
-.games {
-  flex: none;
-}
-
-.navList {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.navLink,
-.gameLink {
-  display: flex;
-  align-items: center;
-  height: var(--touch);
-  padding: 0 14px;
-  white-space: nowrap;
-  text-decoration: none;
-  transition: color var(--dur) var(--ease);
-}
-
-.navLink {
-  font-size: 0.875rem;
-  font-weight: var(--weight-semibold);
-  color: var(--color-header-ink-2);
-}
-
-.navList li:first-child .navLink {
-  margin-left: -14px;
-}
-
-.gameLink {
-  padding: 0 11px;
-  font-size: var(--text-sm);
-  color: var(--color-header-ink-3);
-}
-
-.navLink:hover,
-.gameLink:hover,
-.navLink[aria-current="page"],
-.gameLink[aria-current="page"] {
-  color: #fff;
-}
-
-.navLink[aria-current="page"] {
-  box-shadow: inset 0 -3px 0 var(--color-amber);
-}
-
-.gameLink[aria-current="page"] {
-  box-shadow: inset 0 -2px 0 var(--color-mint);
-}
-
-.navLink:focus-visible,
-.gameLink:focus-visible {
-  outline-color: var(--color-mint);
-  outline-offset: -2px;
-}
-
-.navDivider {
-  flex: none;
-  width: 1px;
-  height: 18px;
-  margin: 0 10px;
-  background: #2e353d;
 }
 
 .main {
@@ -120,47 +66,45 @@
 }
 
 .footer {
-  margin-top: var(--space-12);
-  border-top: var(--border);
+  margin-top: var(--space-16);
   background: var(--color-surface);
+  border-top: var(--border);
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
 }
 
 .footerInner {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  gap: var(--space-2) var(--space-4);
-  padding-block: 18px;
-  font-size: var(--text-xs);
-  color: var(--color-ink-3);
+  gap: var(--space-3) var(--space-8);
+  padding-block: var(--space-6) var(--space-8);
 }
 
-@media (max-width: 760px) {
+.footerInner p {
+  max-width: 720px;
+}
+
+@media (max-width: 860px) {
   .bar {
     flex-wrap: wrap;
-    gap: 0 var(--space-4);
-    padding-bottom: var(--space-3);
+    padding-top: var(--space-2);
+    padding-bottom: var(--space-2);
   }
-
+  .nav {
+    order: 2;
+    width: 100%;
+    overflow-x: auto;
+    margin-inline: calc(var(--space-3) * -1);
+  }
   .search {
     order: 3;
     flex-basis: 100%;
     max-width: none;
-  }
-
-  .region {
-    font-size: 0.6875rem;
-  }
-
-  .navRow {
-    padding-inline: var(--page-pad);
-  }
-
-  .navList li:first-child .navLink {
     margin-left: 0;
   }
+}
 
-  .navLink {
-    padding: 0 10px;
-  }
+.copy {
+  white-space: nowrap;
 }

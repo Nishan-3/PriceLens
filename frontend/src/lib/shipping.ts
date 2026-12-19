@@ -5,7 +5,7 @@ export type ShippingKind = "exact" | "estimate" | "unknown" | "unsupported" | "m
 
 export interface ShippingDescription {
   kind: ShippingKind;
-  /** Short cell text, e.g. "+$4.99 shipping", "Est. +$4.99", "Shipping unknown". */
+  /** Short cell text, e.g. "+$4.99 shipping", "Est. +$4.99", "Shipping not listed". */
   label: string;
   /** Longer explanation for a tooltip or footnote. */
   detail: string;
@@ -64,7 +64,7 @@ export function describeShipping(o: Offer): ShippingDescription {
 function unknown(): ShippingDescription {
   return {
     kind: "unknown",
-    label: "Shipping unknown",
+    label: "Shipping not listed",
     detail: "The retailer's shipping cost is not known. It is added at checkout.",
     totalLabel: null,
   };
