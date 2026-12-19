@@ -102,7 +102,7 @@ describe("search results", () => {
     renderApp("/search?q=lapras", defaultHandler);
     const card = (await screen.findAllByRole("article"))[0]!;
     expect(within(card).getByText("$14.50")).toBeInTheDocument();
-    expect(card).toHaveTextContent(/item price, any condition/);
+    expect(card).toHaveTextContent(/Item price · any condition/);
     expect(card).not.toHaveTextContent(/near mint|ungraded/i);
   });
 
@@ -196,8 +196,8 @@ describe("card detail and comparison", () => {
     expect(within(table).getByText("Shipping unknown")).toBeInTheDocument();
     expect(within(table).getByText("Free shipping")).toBeInTheDocument(); // exact, known $0
     expect(within(table).getByText("Est. +$4.99 shipping")).toBeInTheDocument();
-    expect(within(table).getByText("Est. $57.99 delivered")).toBeInTheDocument();
-    expect(within(table).getAllByText("Lowest")).toHaveLength(1);
+    expect(within(table).getByText("Est. $57.99")).toBeInTheDocument();
+    expect(within(table).getAllByText("Lowest item price")).toHaveLength(1);
   });
 
   it("lists stale offers separately and never marks them lowest", async () => {
@@ -205,8 +205,8 @@ describe("card detail and comparison", () => {
     await screen.findByRole("region", { name: /Lowest item price/ });
     const stale = screen.getByRole("table", { name: "Stale offers" });
     expect(within(stale).getByText("$19.99")).toBeInTheDocument();
-    expect(within(stale).queryByText("Lowest")).not.toBeInTheDocument();
-    expect(within(stale).getByText("Not checked in the last 24 hours")).toBeInTheDocument();
+    expect(within(stale).queryByText(/Lowest/)).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: /Not ranked · not checked in the last 24 hours/ })).toContainElement(stale);
   });
 
   it("claims a delivered price only for a DELIVERED-basis group", async () => {
@@ -223,7 +223,7 @@ describe("card detail and comparison", () => {
     renderApp("/cards/152168", defaultHandler);
     await screen.findByRole("region", { name: /Lowest item price/ });
     await user.click(screen.getByRole("radio", { name: /Heavily Played/ }));
-    const panel = await screen.findByRole("region", { name: /Heavily Played/ });
+    const panel = await screen.findByRole("region", { name: /Lowest item price · Heavily Played/ });
     expect(panel).toHaveTextContent(/Only one retailer has a current offer/);
     expect(panel).not.toHaveTextContent(/Compared across/);
     const table = screen.getByRole("table", { name: /Current offers/ });
@@ -238,7 +238,7 @@ describe("card detail and comparison", () => {
     // The $9.99 Japanese PSA 10 offer must not appear while English NM is selected.
     expect(screen.getByRole("region", { name: /Lowest item price · Near Mint/ })).not.toHaveTextContent("$9.99");
     await user.click(screen.getByRole("radio", { name: /Japanese/ }));
-    const panel = await screen.findByRole("region", { name: /PSA 10/ });
+    const panel = await screen.findByRole("region", { name: /Lowest item price · .*PSA 10/ });
     expect(within(panel).getByText("$9.99")).toBeInTheDocument();
   });
 

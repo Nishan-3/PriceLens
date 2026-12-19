@@ -24,13 +24,12 @@ test("complete search-to-retailer journey", async ({ page }) => {
   const panel = page.getByRole("region", { name: /Lowest item price · Near Mint/ });
   await expect(panel).toContainText("$48.00");
   await expect(panel).not.toContainText(/cheapest|guarantee/i);
-  const buy = panel.getByRole("link", { name: /^View at .* \(opens in a new tab\)/ });
+  const buy = panel.getByRole("link", { name: /^Visit .* \(opens in a new tab\)/ });
   await expect(buy).toHaveAttribute("href", /^https?:\/\//);
   await expect(buy).toHaveAttribute("target", "_blank");
   await expect(buy).toHaveAttribute("rel", /noopener/);
 
   // Stale offers are listed separately and never as current or lowest.
-  await page.getByText("Offers not compared").click();
   const stale = page.getByRole("table", { name: "Stale offers" });
   await expect(stale).toContainText("$19.99");
   await expect(page.getByRole("table", { name: /Current offers/ })).not.toContainText("$19.99");
