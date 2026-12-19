@@ -513,3 +513,18 @@ Disk: 732 GiB free, so none of this is urgent.
 - 0 behind and 24 ahead of `origin/main`; no remote `feature/us-retailer-expansion` branch.
 - Tracked files contain no dumps, logs, `.metrics`, `data/` or `.env`.
 - CI applies migrations 001–015 and runs every suite.
+
+## 18. Ledger removed from branch history (2026-12-19)
+
+The repository is public. With the owner's approval, `docs/independent-audit/remediation-ledger-20261218.jsonl` (29,924 listing-level rows, 20,145,373 bytes) was removed from the unpushed `feature/us-retailer-expansion` history.
+
+- **Method:** `git filter-branch --index-filter 'git rm --cached …'` limited to `origin/main..feature/us-retailer-expansion`. The ledger had never been on any remote.
+- **Verification:**
+  - all 27 rewritten commits keep their author, committer, dates and messages;
+  - each new commit differs from its original only by the absence of the ledger;
+  - the final tree differs from the old HEAD only by that file;
+  - the ledger appears in 0 reachable objects in the range;
+  - `git fsck` is clean;
+  - the branch is still 0 behind `origin/main`.
+- **Recovery:** git-ignored `backups/recovery-ledger-removal-20261219T004630Z/` contains the ledger, a verified bundle of the original 27 commits, the old HEAD and commit list, and `SHA256SUMS`. The working copy of the ledger is restored locally and now ignored by `/docs/independent-audit/*-ledger-*.jsonl`.
+- **References:** §11.2 and §16–17 refer to this file. It is local evidence only and is not in the repository. Its row counts are recorded in `remediation-summary-20261218.json`.

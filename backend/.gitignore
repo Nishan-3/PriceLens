@@ -30,3 +30,6 @@ credentials.json
 
 # Script-written runtime state (rollout checkpoints, registry snapshots, validation outputs)
 /data/
+
+# Listing-level remediation ledgers are internal evidence: keep local, never publish
+/docs/independent-audit/*-ledger-*.jsonl
