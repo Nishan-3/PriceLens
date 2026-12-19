@@ -80,7 +80,8 @@ describe("homepage discovery", () => {
     const section = (await screen.findByRole("heading", { name: "Browse by game" })).closest("section")!;
     const pokemon = within(section).getByRole("link", { name: /^Pokémon/ });
     expect(pokemon).toHaveAttribute("href", "/search?domain=TCG&game=POKEMON");
-    await waitFor(() => expect(pokemon).toHaveTextContent("Shown: Lapras"));
+    // Real card images, with the cards shown named for the curious.
+    await waitFor(() => expect(pokemon).toHaveAttribute("title", expect.stringMatching(/^Shown: Lapras/)));
     expect(screen.queryByText(/spotlight/i)).not.toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "More games" })).toBeInTheDocument();
   });
@@ -109,7 +110,7 @@ describe("homepage discovery", () => {
     });
     const under = (await screen.findByRole("heading", { name: "Pokémon singles under $30" })).closest("section")!;
     expect(await within(under).findByText("Temporarily unavailable")).toBeInTheDocument();
-    expect((await screen.findAllByText("Shown: Lapras", { exact: false })).length).toBe(4); // every tile but the stalled MTG one
+    await waitFor(() => expect(document.querySelectorAll('a[title^="Shown: Lapras"]')).toHaveLength(4)); // all but the stalled MTG tile
     const box = screen.getByRole("combobox", { name: "Search trading cards" });
     await user.type(box, "pikachu{Enter}");
     await waitFor(() => expect(router.state.location.search).toBe("?q=pikachu"));
@@ -163,7 +164,7 @@ describe("search results", () => {
     const card = (await screen.findAllByRole("article"))[0]!;
     expect(within(card).getByText(/\$14\.50/)).toBeInTheDocument();
     // Stated once for the whole grid instead of repeated on every card…
-    expect(await screen.findByText(/Prices are the lowest in-stock item price in any condition/)).toBeInTheDocument();
+    expect(await screen.findByText(/lowest price in any condition/)).toBeInTheDocument();
     // …and still available to screen readers on each card.
     expect(card).toHaveTextContent(/lowest in-stock item price, any condition/);
     expect(card).not.toHaveTextContent(/near mint|ungraded/i);
@@ -259,36 +260,37 @@ describe("autocomplete", () => {
 });
 
 describe("card detail and comparison", () => {
-  it("recommends only fresh eligible offers and labels the item-price basis honestly", async () => {
-    renderApp("/cards/152168", defaultHandler);
-    const panel = await screen.findByRole("region", { name: /Lowest item price · Near Mint/ });
-    expect(within(panel).getByText("$48.00")).toBeInTheDocument();
-    // The cheaper stale ($19.99) offer is never the recommendation.
-    expect(panel).not.toHaveTextContent("$19.99");
-    expect(panel).not.toHaveTextContent(/delivered price|cheapest|best deal|guarantee|save/i);
-    expect(panel).toHaveTextContent(/at Dapper Games/);
-    expect(panel).toHaveTextContent(/Shipping not listed · checked/);
-    expect(within(panel).getByRole("link", { name: /Visit Dapper Games/ })).toHaveAttribute("target", "_blank");
+  const offerList = () => screen.findByRole("list", { name: /Store offers, Near Mint/ });
 
-    const table = screen.getByRole("table", { name: /Store offers for Lapras, Near Mint/ });
-    expect(within(table).queryByText("$19.99")).not.toBeInTheDocument();
-    expect(within(table).getByText("Shipping not listed")).toBeInTheDocument(); // unknown is never "free"
-    expect(within(table).getByText("Free shipping")).toBeInTheDocument(); // exact, known $0
-    expect(table).toHaveTextContent(/\+\$4\.99 shipping · estimated/);
-    // Item basis: no delivered column, and the note says why.
-    expect(within(table).queryByRole("columnheader", { name: /Delivered/ })).not.toBeInTheDocument();
-    expect(screen.getByText(/compared by item price and there's no delivered-price column/)).toBeInTheDocument();
-    expect(within(table).getAllByText("Lowest")).toHaveLength(1);
-    expect(within(table).getByText("+$3.00")).toBeInTheDocument();
+  it("ranks fresh eligible offers on item price and shows each price and visit action once", async () => {
+    renderApp("/cards/152168", defaultHandler);
+    const list = await offerList();
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent(/Dapper Games.*\$48\.00.*Lowest price/);
+    expect(rows[1]).toHaveTextContent(/\+\$3\.00/);
+    // The cheaper stale ($19.99) offer is never shown as a current offer.
+    expect(list).not.toHaveTextContent("$19.99");
+    expect(list).not.toHaveTextContent(/cheapest|best deal|guarantee|save/i);
+    // Unknown shipping is never "free"; exact $0 is; estimated is labelled.
+    expect(rows[0]).toHaveTextContent("Shipping not listed");
+    expect(rows[1]).toHaveTextContent("Free shipping");
+    expect(rows[2]).toHaveTextContent("Est. +$4.99 shipping");
+    expect(list).toHaveTextContent(/checked/);
+    // One visit action per offer, and only one price block on the page for each store.
+    const visits = within(list).getAllByRole("link", { name: /^Visit store at/ });
+    expect(visits).toHaveLength(3);
+    expect(screen.getAllByRole("link", { name: /^Visit store at Dapper Games/ })).toHaveLength(1);
+    expect(screen.getAllByText("$48.00")).toHaveLength(1);
+    expect(screen.getByRole("heading", { name: /3 stores in stock/ })).toBeInTheDocument();
   });
 
-  it("collapses stale and unavailable offers under Not compared and never marks them lowest", async () => {
+  it("collapses stale and unavailable offers and never ranks them", async () => {
     const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
-    await screen.findByRole("region", { name: /Lowest item price/ });
-    const toggle = screen.getByRole("button", { name: /Not compared \(2\)/ });
+    await offerList();
+    const toggle = screen.getByRole("button", { name: "2 unavailable offers" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveTextContent(/Out of stock, not checked recently/);
     await user.click(toggle);
     const list = document.getElementById(toggle.getAttribute("aria-controls")!)!;
     expect(list).toBeVisible();
@@ -297,62 +299,74 @@ describe("card detail and comparison", () => {
     expect(list).not.toHaveTextContent(/Lowest/);
   });
 
-  it("shows how many stores have each condition in stock", async () => {
+  it("shows conditions with stock first and tucks the rest behind one control", async () => {
+    const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
-    await screen.findByRole("region", { name: /Lowest item price/ });
-    expect(screen.getByRole("radio", { name: /Near Mint 3 stores in stock/ })).toBeChecked();
-    expect(screen.getByRole("radio", { name: /Moderately Played No current offer/ })).toBeInTheDocument();
+    await offerList();
+    expect(screen.getByRole("radio", { name: /Near Mint 3 stores/ })).toBeChecked();
+    expect(screen.queryByRole("radio", { name: /Moderately Played/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "+1 without offers" }));
+    expect(screen.getByRole("radio", { name: /Moderately Played No offers/ })).toBeInTheDocument();
   });
 
   it("claims a delivered price only for a DELIVERED-basis group", async () => {
     const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
-    await screen.findByRole("region", { name: /Lowest item price/ });
+    await offerList();
     await user.click(screen.getByRole("radio", { name: /Lightly Played/ }));
-    const panel = await screen.findByRole("region", { name: /Lowest delivered price · Lightly Played/ });
-    expect(within(panel).getByText("$43.25")).toBeInTheDocument();
-    const table = screen.getByRole("table", { name: /Lightly Played/ });
-    expect(within(table).getByRole("columnheader", { name: "Delivered price" })).toBeInTheDocument();
-    expect(within(table).getByText("Lowest delivered")).toBeInTheDocument();
+    const list = await screen.findByRole("list", { name: /Store offers, Lightly Played/ });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent(/\$43\.25.*Lowest delivered/);
+    expect(rows[0]).toHaveTextContent(/Item \$43\.25 free shipping/);
+    expect(rows[1]).toHaveTextContent(/\$44\.99/);
   });
 
   it("does not imply competition for single-retailer groups", async () => {
     const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
-    await screen.findByRole("region", { name: /Lowest item price/ });
+    await offerList();
     await user.click(screen.getByRole("radio", { name: /Heavily Played/ }));
-    const panel = await screen.findByRole("region", { name: /Lowest item price · Heavily Played/ });
-    expect(panel).toHaveTextContent(/only one store has a current offer/);
-    expect(screen.getByRole("heading", { name: /Store offers · Heavily Played/ })).toBeInTheDocument();
-    const table = screen.getByRole("table", { name: /Heavily Played/ });
-    expect(within(table).getByText("Below order minimum")).toBeInTheDocument();
-    expect(within(table).getByText("Shipping not calculated")).toBeInTheDocument();
+    const list = await screen.findByRole("list", { name: /Store offers, Heavily Played/ });
+    expect(screen.getByRole("heading", { name: /1 store in stock/ })).toBeInTheDocument();
+    expect(list).not.toHaveTextContent(/Lowest/);
+    expect(list).toHaveTextContent("Item price");
+    expect(list).toHaveTextContent("Below order minimum");
+    expect(list).toHaveTextContent("Shipping not calculated");
   });
 
   it("keeps printings separate: switching to the Japanese graded printing shows only its group", async () => {
     const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
-    await screen.findByRole("region", { name: /Lowest item price/ });
-    // The $9.99 Japanese PSA 10 offer must not appear while English NM is selected.
-    expect(screen.getByRole("region", { name: /Lowest item price · Near Mint/ })).not.toHaveTextContent("$9.99");
-    await user.click(screen.getByRole("radio", { name: /Japanese/ }));
-    const panel = await screen.findByRole("region", { name: /Lowest item price · .*PSA 10/ });
-    expect(within(panel).getByText("$9.99")).toBeInTheDocument();
+    expect(await offerList()).not.toHaveTextContent("$9.99");
+    const printing = screen.getByRole("combobox", { name: "Printing" });
+    const japanese = within(printing).getByRole("option", { name: /Japanese/ }) as HTMLOptionElement;
+    await user.selectOptions(printing, japanese);
+    const list = await screen.findByRole("list", { name: /Store offers, .*PSA 10/ });
+    expect(list).toHaveTextContent("$9.99");
+    expect(list).not.toHaveTextContent("$48.00");
   });
 
-  it("shows no recommendation when every offer in the group is stale", async () => {
+  it("shows no offer and no visit action when every offer in the group is stale", async () => {
     renderApp("/cards/152168", ({ path, ...rest }) =>
       path === "/api/cards/152168/offers" ? { data: makeOffersComparison([allStaleGroup()]) } : defaultHandler({ path, ...rest }),
     );
-    const panel = await screen.findByRole("region", { name: /No current offer/ });
-    expect(panel).not.toHaveTextContent("$");
-    expect(screen.queryByRole("link", { name: /^Visit / })).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /No stores in stock/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Visit store/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "1 unavailable offer" })).toBeInTheDocument();
+  });
+
+  it("opens a larger view of the card image", async () => {
+    const user = userEvent.setup();
+    renderApp("/cards/152168", call =>
+      call.path === "/api/cards/152168" ? { data: makeCardDetail({ imageUrl: "https://images.example.com/lapras.jpg" }) } : defaultHandler(call),
+    );
+    await user.click(await screen.findByRole("button", { name: /Enlarge image/ }));
+    expect(screen.getByRole("button", { name: "Close image" })).toBeInTheDocument();
   });
 
   it("charts only observations compatible with the selected group, behind a disclosure", async () => {
     const user = userEvent.setup();
     renderApp("/cards/152168", defaultHandler);
-    await screen.findByRole("region", { name: /Lowest item price/ });
     const toggle = await screen.findByRole("button", { name: /Price history · Near Mint/ });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     await user.click(toggle);
@@ -362,7 +376,7 @@ describe("card detail and comparison", () => {
     expect(rows).toHaveLength(4);
     expect(table).not.toHaveTextContent("$1.00"); // DMG observation
     expect(table).not.toHaveTextContent("$0.50"); // other variant
-    expect(screen.getByText(/Based on all 4 observations/)).toBeInTheDocument();
+    expect(screen.getByText(/Low/, { selector: "p" })).toHaveTextContent(/Low \$48\.00 · High \$52\.00 · Latest \$48\.00/);
   });
 
   it("shows a limited-history state without a trend line when each store was checked once", async () => {
@@ -378,7 +392,7 @@ describe("card detail and comparison", () => {
     await user.click(toggle);
     const strip = screen.getByRole("list", { name: /Prices seen per store/ });
     expect(within(strip).getAllByRole("listitem")).toHaveLength(2);
-    expect(screen.getByText(/never joined into one line/)).toBeInTheDocument();
+    expect(screen.getByText(/One price per store so far/)).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Date range" })).not.toBeInTheDocument();
   });
 

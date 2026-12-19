@@ -144,7 +144,7 @@ function PriceFilter({ state, onChange }: Props) {
           Apply price
         </button>
       </form>
-      <p className={styles.hint}>Matches cards with any in-stock offer in this range.</p>
+      <p className={styles.hint}>Any in-stock offer in range.</p>
     </>
   );
 }
@@ -213,9 +213,6 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
             onChange={e => onChange({ inStockOnly: e.target.checked ? false : undefined })}
           />
         </label>
-        <p className={styles.hint}>
-          {inStock ? "Off: only cards in stock at a store checked in the last 24 hours." : "On: cards with no current offer are included."}
-        </p>
       </div>
 
       <Section title="Game" defaultOpen>

@@ -126,7 +126,7 @@ export default function SearchPage() {
                     <span className="num">{formatCount(total)}</span> {resultsWord} ·{" "}
                   </>
                 )}
-                {inStock ? "In stock at one or more stores" : "Including cards with no current offer"}
+                {inStock ? "In stock · lowest price in any condition" : "Including out of stock"}
                 {result.isFetching && <span> · updating…</span>}
               </>
             ) : result.isPending ? (
@@ -242,16 +242,16 @@ export default function SearchPage() {
               <ul role="list" className={`${styles.grid} ${result.isPlaceholderData ? styles.stale : ""}`}>
                 {data.cards.map((c, i) => (
                   <li key={c.id}>
-                    <ProductCard card={c} eagerImage={i < 6} showGame={!state.game} />
+                    <ProductCard card={c} eagerImage={i < 8} />
                   </li>
                 ))}
               </ul>
               <div className={styles.footer}>
                 <Pagination page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
                 <p className={styles.pageInfo}>
-                  Showing <span className="num">{formatCount((page - 1) * PAGE_SIZE + 1)}</span>–
+                  <span className="num">{formatCount((page - 1) * PAGE_SIZE + 1)}</span>–
                   <span className="num">{formatCount((page - 1) * PAGE_SIZE + data.cards.length)}</span> of{" "}
-                  <span className="num">{formatCount(total)}</span>. Prices are the lowest in-stock item price in any condition.
+                  <span className="num">{formatCount(total)}</span>
                 </p>
               </div>
             </>

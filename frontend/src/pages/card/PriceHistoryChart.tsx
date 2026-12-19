@@ -18,7 +18,7 @@ import { formatCents } from "../../lib/money";
 import styles from "./PriceHistoryChart.module.css";
 
 const COLORS = ["#2457EB", "#087C59", "#B4540A", "#7A3FB8", "#0E7490", "#A3345F", "#4D7C0F", "#586276"];
-const H = 240;
+const H = 190;
 const PAD = { top: 16, right: 16, bottom: 30, left: 64 };
 
 function niceTicks(min: number, max: number, count = 4): number[] {
@@ -183,12 +183,7 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
         {limited ? (
           <div>
             <p className={styles.limitedNote}>
-              Each store has been checked once so far
-              {points[0] && points[points.length - 1]
-                ? ` (${formatDateTime(points[0].observation.observedAt)} to ${formatDateTime(points[points.length - 1]!.observation.observedAt)})`
-                : ""}
-              . A trend chart with date ranges appears once stores have been checked again. Prices from different stores are never
-              joined into one line.
+              One price per store so far, so there's no trend yet.
             </p>
             <ul role="list" className={styles.strip} aria-label={`Prices seen per store, ${groupLabel}`}>
               {strip.map(row => {
@@ -224,7 +219,7 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
           <>
             <div className={styles.head}>
               <p className={styles.sub}>
-                {groupLabel} · item prices PriceLens recorded at each store. Hollow dots were out of stock.
+                Item prices by store. Hollow dots: out of stock.
               </p>
               <div className={styles.ranges} role="group" aria-label="Date range">
                 {RANGES.map(r => (
@@ -245,48 +240,10 @@ export function PriceHistoryChart({ cardId, compatibility }: Props) {
             </div>
 
             {stats && (
-              <dl className={styles.stats}>
-                <div>
-                  <dt>Latest recorded</dt>
-                  <dd>
-                    <span className="num">{fmt(stats.latest.priceCents)}</span>
-                    <span className={styles.statNote}>
-                      {stats.latest.observation.retailerName} · {formatDateTime(stats.latest.observation.observedAt)}
-                    </span>
-                  </dd>
-                </div>
-                <div>
-                  <dt>Low in range</dt>
-                  <dd>
-                    <span className="num">{fmt(stats.lowCents)}</span>
-                    <span className={styles.statNote}>{formatDateTime(stats.lowPoint.observation.observedAt)}</span>
-                  </dd>
-                </div>
-                <div>
-                  <dt>High in range</dt>
-                  <dd>
-                    <span className="num">{fmt(stats.highCents)}</span>
-                    <span className={styles.statNote}>{formatDateTime(stats.highPoint.observation.observedAt)}</span>
-                  </dd>
-                </div>
-                <div>
-                  <dt>Observations</dt>
-                  <dd>
-                    <span className="num">{stats.observationCount}</span>
-                    <span className={styles.statNote}>
-                      {complete && points[0]
-                        ? `First in range ${formatDateTime(points[0].observation.observedAt)}`
-                        : "Most recent loaded"}
-                    </span>
-                  </dd>
-                </div>
-              </dl>
-            )}
-            {stats && (
               <p className={styles.coverage}>
-                {complete
-                  ? `Based on all ${plural(stats.observationCount, "observation")} in this range.`
-                  : `Based on the ${plural(stats.observationCount, "most recent loaded observation")}; older observations in this range were not loaded, so the low and high may not cover the full range.`}
+                Low <span className="num">{fmt(stats.lowCents)}</span> · High <span className="num">{fmt(stats.highCents)}</span> · Latest{" "}
+                <span className="num">{fmt(stats.latest.priceCents)}</span> at {stats.latest.observation.retailerName}
+                {!complete && ` · most recent ${plural(stats.observationCount, "price")} only`}
               </p>
             )}
 

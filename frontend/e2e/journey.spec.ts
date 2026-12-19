@@ -21,19 +21,20 @@ test("complete search-to-retailer journey", async ({ page }) => {
   await result.getByRole("link").first().click();
   await expect(page).toHaveURL(/\/cards\/152168/);
 
-  const panel = page.getByRole("region", { name: /Lowest item price · Near Mint/ });
-  await expect(panel).toContainText("$48.00");
-  await expect(panel).not.toContainText(/cheapest|guarantee/i);
-  const buy = panel.getByRole("link", { name: /^Visit .* \(opens in a new tab\)/ });
+  const offers = page.getByRole("list", { name: /Store offers, Near Mint/ });
+  const best = offers.getByRole("listitem").first();
+  await expect(best).toContainText("$48.00");
+  await expect(best).toContainText("Lowest price");
+  await expect(offers).not.toContainText(/cheapest|guarantee/i);
+  const buy = best.getByRole("link", { name: /^Visit store at .* \(opens in a new tab\)/ });
   await expect(buy).toHaveAttribute("href", /^https?:\/\//);
   await expect(buy).toHaveAttribute("target", "_blank");
   await expect(buy).toHaveAttribute("rel", /noopener/);
 
-  // Stale offers are collapsed under "Not compared" and never shown as current or lowest.
-  const table = page.getByRole("table", { name: /Store offers for Lapras, Near Mint/ });
-  await expect(table).not.toContainText("$19.99");
-  await page.getByRole("button", { name: /Not compared \(2\)/ }).click();
-  await expect(page.getByText("Not checked in the last 24 hours")).toBeVisible();
+  // Stale offers are collapsed and never shown as current or lowest.
+  await expect(offers).not.toContainText("$19.99");
+  await page.getByRole("button", { name: "2 unavailable offers" }).click();
+  await expect(page.getByText("Not checked in the last 24 hours", { exact: false })).toBeVisible();
 });
 
 test("filters stay in the URL and survive reload and back navigation", async ({ page, isMobile }) => {
@@ -61,7 +62,7 @@ test("homepage game tiles and the under-$30 row open real searches and cards", a
   const row = page.getByRole("region", { name: "Pokémon singles under $30" });
   await row.getByRole("article").filter({ hasText: "Lapras" }).getByRole("link").click();
   await expect(page).toHaveURL(/\/cards\/152168/);
-  await expect(page.getByRole("region", { name: /Lowest item price · Near Mint/ })).toContainText("$48.00");
+  await expect(page.getByRole("list", { name: /Store offers, Near Mint/ }).getByRole("listitem").first()).toContainText("$48.00");
 });
 
 test("autocomplete shows in-stock matches that open the card", async ({ page }) => {

@@ -73,20 +73,12 @@ export function ProductCard({ card, eagerImage = false, showGame = false }: { ca
   const price = formatCents(card.lowestInStockPriceCents, card.lowestInStockCurrency);
   const sealed = card.category === "SEALED";
   const where = setLine(card);
-  const printing = [showGame ? gameLabel(card.game) : null, sealed ? "Sealed product" : null, printingLine(card)].filter(Boolean).join(" · ");
+  const printing = [showGame ? gameLabel(card.game) : null, sealed ? "Sealed" : null, printingLine(card)].filter(Boolean).join(" · ");
 
   return (
     <article className={styles.card}>
-      <Link to={cardHref(card)} className={styles.link}>
-        <span className={styles.media}>
-          <CardImage
-            src={card.imageUrl}
-            alt=""
-            eager={eagerImage}
-            tone="clear"
-            className={styles.image}
-          />
-        </span>
+      <Link to={cardHref(card)} className={styles.link} title={card.name}>
+        <CardImage src={card.imageUrl} alt="" eager={eagerImage} className={styles.image} />
         <div className={styles.body}>
           <h3 className={styles.name}>{card.name}</h3>
           {where && <span className={styles.meta}>{where}</span>}
@@ -103,13 +95,7 @@ export function ProductCard({ card, eagerImage = false, showGame = false }: { ca
               <StoreCount count={card.retailerCount} />
             </>
           ) : (
-            <span className={styles.unavailable}>
-              <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
-                <circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
-                <path d="M3.2 10.8l7.6-7.6" stroke="currentColor" strokeWidth="1.6" />
-              </svg>
-              Out of stock everywhere
-            </span>
+            <span className={styles.unavailable}>Out of stock</span>
           )}
         </span>
       </Link>

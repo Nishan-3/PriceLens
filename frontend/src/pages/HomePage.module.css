@@ -76,7 +76,7 @@
 
 .tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
   gap: var(--space-4);
 }
 
@@ -100,44 +100,59 @@
 }
 
 .tileArt {
-  display: flex;
-  justify-content: center;
-  align-items: flex-end;
-  height: 168px;
-  overflow: hidden;
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 208px;
   background: var(--color-accent-soft);
 }
 
-.tileImg {
-  width: 132px;
-  margin-bottom: -28px;
-  filter: drop-shadow(0 6px 12px rgb(23 32 51 / 0.18));
+/* Fanned hand of real cards; every card is shown whole, never cropped. */
+.fanCard {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100px;
+  transform: translate(-50%, -50%);
+  filter: drop-shadow(0 6px 10px rgb(23 32 51 / 0.2));
+  transition: transform var(--dur) var(--ease);
+}
+
+.tileArt[data-count="3"] .fanCard:nth-child(1),
+.tileArt[data-count="2"] .fanCard:nth-child(1) {
+  transform: translate(-86%, -47%) rotate(-8deg);
+}
+
+.tileArt[data-count="3"] .fanCard:nth-child(2) {
+  z-index: 1;
+}
+
+.tileArt[data-count="3"] .fanCard:nth-child(3),
+.tileArt[data-count="2"] .fanCard:nth-child(2) {
+  transform: translate(-14%, -47%) rotate(8deg);
+}
+
+.tile:hover .tileArt[data-count="3"] .fanCard:nth-child(1) {
+  transform: translate(-92%, -48%) rotate(-11deg);
+}
+
+.tile:hover .tileArt[data-count="3"] .fanCard:nth-child(3) {
+  transform: translate(-8%, -48%) rotate(11deg);
 }
 
 .tileSkeleton {
-  width: 132px;
-  height: 150px;
-  margin-bottom: -10px;
-}
-
-.tileText {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: var(--space-3) var(--space-4) var(--space-4);
+  width: 108px;
+  height: 151px;
 }
 
 .tileName {
+  padding: var(--space-3) var(--space-4);
   font-size: 1rem;
   font-weight: var(--weight-heavy);
 }
 
-.tileShown {
-  overflow: hidden;
-  color: var(--color-ink-3);
-  font-size: var(--text-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.gamesTitle {
+  margin-bottom: var(--space-4);
 }
 
 .more {
@@ -225,15 +240,23 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-3);
   }
+  .tiles {
+    display: flex;
+    gap: var(--space-3);
+    margin-inline: calc(var(--page-pad) * -1);
+    padding: 0 var(--page-pad) var(--space-2);
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+  }
+  .tiles > li {
+    flex: 0 0 62%;
+    scroll-snap-align: start;
+  }
   .tileArt {
-    height: 112px;
+    height: 168px;
   }
-  .tileImg {
-    width: 88px;
-    margin-bottom: -18px;
-  }
-  .tileShown {
-    display: none;
+  .fanCard {
+    width: 84px;
   }
   .section {
     padding-top: var(--space-10);

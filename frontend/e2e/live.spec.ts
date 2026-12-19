@@ -16,5 +16,5 @@ test("live home, search and detail render real data without mock banner", async 
   await expect(first).toContainText(/from \$\d/);
   await first.getByRole("link").first().click();
   await expect(page).toHaveURL(/\/cards\/\d+/);
-  await expect(page.getByRole("region", { name: /Lowest (item|delivered) price|No current offer/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /stores? in stock/ })).toBeVisible();
 });

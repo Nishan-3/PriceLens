@@ -40,11 +40,14 @@ test.describe("mobile layout", () => {
     }
   });
 
-  test("offers render as stacked cards", async ({ page }) => {
+  test("offers fit the screen with a full-width visit button", async ({ page }) => {
     await page.goto("/cards/152168");
-    const row = page.getByRole("table", { name: /Store offers/ }).getByRole("row").nth(1);
+    const row = page.getByRole("list", { name: /Store offers/ }).getByRole("listitem").first();
     await expect(row).toBeVisible();
     const box = await row.boundingBox();
     expect(box!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+    const visit = await row.getByRole("link", { name: /^Visit store/ }).boundingBox();
+    expect(visit!.height).toBeGreaterThanOrEqual(44);
+    expect(visit!.width).toBeGreaterThan(box!.width * 0.8);
   });
 });

@@ -61,7 +61,7 @@
 }
 
 .main {
-  min-height: 60vh;
+  min-height: calc(100vh - var(--header-h) - 170px);
   outline: none;
 }
 

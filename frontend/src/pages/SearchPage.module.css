@@ -113,11 +113,11 @@
 .layout {
   display: flex;
   align-items: flex-start;
-  gap: var(--space-6);
+  gap: var(--space-5);
 }
 
 .sidebar {
-  flex: 0 0 256px;
+  flex: 0 0 240px;
   padding: var(--space-1) var(--space-5) var(--space-2);
   background: var(--color-surface);
   border: var(--border);
@@ -131,7 +131,7 @@
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(184px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
   gap: var(--space-4);
   list-style: none;
   padding: 0;

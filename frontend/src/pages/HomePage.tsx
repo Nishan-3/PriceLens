@@ -21,27 +21,29 @@ const UNDER_MAX_CENTS = 2999;
 const UNDER: SearchState = { domain: "TCG", game: "POKEMON", category: "SINGLE", maxPriceCents: UNDER_MAX_CENTS, sort: "offers_desc" };
 
 function GameTile({ game }: { game: string }) {
-  const shelf = useSearch(tileState(game), { limit: 4, keepPrevious: false });
-  const shown = shelf.data?.cards.find(c => c.imageUrl);
+  const shelf = useSearch(tileState(game), { limit: 6, keepPrevious: false });
+  // Up to three real card images from this game, fanned like a hand of cards.
+  const shown = (shelf.data?.cards ?? []).filter(c => c.imageUrl).slice(0, 3);
+  const order = shown.length === 3 ? [shown[1]!, shown[0]!, shown[2]!] : shown;
   return (
     <li>
-      <Link to={searchHref({ domain: "TCG", game })} className={styles.tile}>
-        <span className={styles.tileArt}>
-          {shown ? (
-            <CardImage src={shown.imageUrl} alt="" size="thumb" tone="clear" className={styles.tileImg} />
+      <Link
+        to={searchHref({ domain: "TCG", game })}
+        className={styles.tile}
+        title={shown.length ? `Shown: ${shown.map(c => c.name).join(", ")}` : undefined}
+      >
+        <span className={styles.tileArt} data-count={order.length}>
+          {order.length ? (
+            order.map(c => (
+              <span key={c.id} className={styles.fanCard}>
+                <CardImage src={c.imageUrl} alt="" size="thumb" />
+              </span>
+            ))
           ) : shelf.isPending ? (
             <Skeleton className={styles.tileSkeleton} />
           ) : null}
         </span>
-        <span className={styles.tileText}>
-          <span className={styles.tileName}>{gameLabel(game)}</span>
-          {shown && (
-            <span className={styles.tileShown}>
-              Shown: {shown.name}
-              {shown.setName ? ` · ${shown.setName}` : ""}
-            </span>
-          )}
-        </span>
+        <span className={styles.tileName}>{gameLabel(game)}</span>
       </Link>
     </li>
   );
@@ -86,12 +88,9 @@ function UnderThirty() {
   return (
     <section aria-labelledby="under-title" className={styles.section}>
       <div className={styles.sectionHead}>
-        <div>
-          <h2 id="under-title" className="h2">
-            Pokémon singles under $30
-          </h2>
-          <p className={styles.sectionSub}>Stocked at the most stores first. Starting prices; condition varies by store.</p>
-        </div>
+        <h2 id="under-title" className="h2">
+          Pokémon singles under $30
+        </h2>
         <Link to={searchHref(UNDER)} className="link-more">
           See all
         </Link>
@@ -145,14 +144,9 @@ export default function HomePage() {
       </section>
 
       <section aria-labelledby="games-title" className="page">
-        <div className={styles.sectionHead}>
-          <h2 id="games-title" className="h2">
-            Browse by game
-          </h2>
-          <Link to={searchHref({ domain: "TCG" })} className="link-more">
-            All TCG cards
-          </Link>
-        </div>
+        <h2 id="games-title" className={`h2 ${styles.gamesTitle}`}>
+          Browse by game
+        </h2>
         <ul role="list" className={styles.tiles}>
           {FEATURED.map(g => (
             <GameTile key={g} game={g} />
