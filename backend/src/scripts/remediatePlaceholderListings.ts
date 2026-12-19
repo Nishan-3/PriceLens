@@ -84,6 +84,9 @@ export async function rollbackPlaceholderRemediation(
   try {
     await client.query("BEGIN");
     await client.query("SET LOCAL lock_timeout = '5s'");
+    // Restoring the prior state re-activates placeholder-priced rows, which the migration 016 guard
+    // trigger otherwise refuses. The bypass is transaction-local and used only here.
+    await client.query("SET LOCAL pricelens.allow_placeholder_activation = 'on'");
     const pending = await client.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM price_placeholder_remediations WHERE run_id = $1::uuid AND rolled_back_at IS NULL`,
       [runId],

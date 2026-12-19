@@ -1686,3 +1686,17 @@ Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33
 - *Live WAL, one 3-minute read-only sample:* about 2.5 GB/h while refreshing. Only 9 of 7,134,387 `listings` updates were HOT.
 - *Tests:* 19 backend suites passed on a disposable PostgreSQL 18 cluster with 016. That includes the new `test:paging` and the DB-backed deadline, step-down and unsupported-backoff tests. A mutation that restores the old completion formula fails the deadline test (1,440 minutes instead of about 240).
 - *Unmeasured:* live canary, post-rollout throughput, the 20 h interval in practice, and the 72-hour clean soak.
+
+### 2026-12-19 capacity analysis and placeholder guard (local commits; not deployed)
+
+- *Resources on the M1 host, during live refresh:*
+  - daemon 70.2 CPU-minutes in 21 h 53 min (5.3% of one core), 76 MB RSS;
+  - over 5 × 60 s of top samples: PostgreSQL 11.3% of one core, node 3.5%, host 80–89% idle;
+  - PostgreSQL runs on default `shared_buffers` 128 MB.
+- *Disk:* live data directory 23 GB (`pricelens_db` 11 GB, superseded rehearsal databases 11.6 GB, `pg_wal` 784 MB).
+- *Refresh throughput, from logs:* 790–1,556 requests/h; 794–1,062 requests/h in steady state, 17–19Z.
+- *`stats?market=ALL`:* exceeds the 15 s statement timeout on the full restore; `market=US` takes 286 ms.
+- *Migration 016 with the guard trigger:* 67 ms up, 52 ms down. The guard costs 4.2–5.0 µs per price-changing row and is not called on `last_checked_at` refreshes.
+- *Leak probe on the restore (30 products, 249 requests):* old code leaked on 120 endpoints; new code after remediation leaked on 0.
+- *Rehearsals:* remediation and scheduling reset rehearsed with exact rollback. 19 of 19 suites pass.
+- *2 vCPU / 12 GB / 50 GB:* judged viable for a low-traffic launch under stated conditions. The API ceiling of 12–18 mixed req/s is an **estimate** and is unmeasured in the cloud.

@@ -36,6 +36,44 @@ CREATE TABLE IF NOT EXISTS retailer_price_placeholders (
     PRIMARY KEY (retailer_id, currency, price_cents)
 );
 
+-- Database-level guarantee: no writer (ingestion, re-match scripts, repositories, manual SQL) can
+-- make a listing active at a registered placeholder price. The row is still written with the
+-- observed price; only is_active is forced to FALSE, before the AFTER rollup triggers run.
+-- Rows already active before 016 are not touched here (separately approved remediation below).
+-- The only bypass is the transaction-local setting used by the remediation rollback tool.
+CREATE OR REPLACE FUNCTION enforce_listing_price_not_placeholder() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.is_active
+       AND coalesce(current_setting('pricelens.allow_placeholder_activation', true), '') <> 'on'
+       AND EXISTS (
+           SELECT 1 FROM retailer_price_placeholders p
+           WHERE p.retailer_id = NEW.retailer_id
+             AND p.currency = NEW.latest_currency
+             AND p.price_cents = NEW.latest_price_cents) THEN
+        NEW.is_active := FALSE;
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS trg_listings_placeholder_guard_ins ON listings;
+CREATE TRIGGER trg_listings_placeholder_guard_ins
+    BEFORE INSERT ON listings
+    FOR EACH ROW WHEN (NEW.is_active)
+    EXECUTE FUNCTION enforce_listing_price_not_placeholder();
+
+-- Fires only when a row becomes active or its price identity changes, so the routine refresh
+-- update (last_checked_at only) pays nothing.
+DROP TRIGGER IF EXISTS trg_listings_placeholder_guard_upd ON listings;
+CREATE TRIGGER trg_listings_placeholder_guard_upd
+    BEFORE UPDATE ON listings
+    FOR EACH ROW WHEN (NEW.is_active AND (
+        OLD.is_active IS DISTINCT FROM NEW.is_active
+        OR OLD.latest_price_cents IS DISTINCT FROM NEW.latest_price_cents
+        OR OLD.latest_currency IS DISTINCT FROM NEW.latest_currency
+        OR OLD.retailer_id IS DISTINCT FROM NEW.retailer_id))
+    EXECUTE FUNCTION enforce_listing_price_not_placeholder();
+
 -- Ledger for the separately approved remediation of listings that were already active at a
 -- placeholder price before this migration (src/scripts/remediatePlaceholderListings.ts). Each row
 -- records the prior state so a run can be reverted exactly; price_history is never touched.

@@ -12,6 +12,9 @@ BEGIN
     END IF;
 END $$;
 DROP TABLE IF EXISTS price_placeholder_remediations;
+DROP TRIGGER IF EXISTS trg_listings_placeholder_guard_upd ON listings;
+DROP TRIGGER IF EXISTS trg_listings_placeholder_guard_ins ON listings;
+DROP FUNCTION IF EXISTS enforce_listing_price_not_placeholder();
 DROP TABLE IF EXISTS retailer_price_placeholders;
 ALTER TABLE retailers
     DROP COLUMN IF EXISTS response_size_unsupported_at,

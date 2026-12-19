@@ -10,6 +10,8 @@ dbUrl.searchParams.set("options", "-c search_path=" + schema);
 process.env.DATABASE_URL = dbUrl.href;
 
 const { pool, shutdownPool } = await import("../config/database.js");
+const { setListingActiveStatus } = await import("../repositories/listingRepository.js");
+const { applyPlaceholderRemediation, rollbackPlaceholderRemediation } = await import("./remediatePlaceholderListings.js");
 process.env.API_ALLOWED_ORIGINS = "https://frontend.example";
 process.env.API_RATE_LIMIT_PER_MINUTE = "100000";
 const { app } = await import("../app.js");
@@ -121,6 +123,9 @@ async function setupIsolatedSchema(): Promise<void> {
     CREATE TABLE ${schema}.retailer_price_placeholders (
       LIKE public.retailer_price_placeholders INCLUDING ALL,
       FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE RESTRICT
+    );
+    CREATE TABLE ${schema}.price_placeholder_remediations (
+      LIKE public.price_placeholder_remediations INCLUDING ALL
     );
     CREATE TABLE ${schema}.listings (
       LIKE public.listings INCLUDING ALL EXCLUDING INDEXES,
@@ -404,6 +409,17 @@ async function seedHistory(input: {
 
 async function runTests(): Promise<void> {
   await setupIsolatedSchema();
+  // Same guard as migration 016 (LIKE copies no triggers); the function resolves tables through
+  // this schema's search_path.
+  await pool.query(`
+    CREATE TRIGGER trg_listings_placeholder_guard_ins BEFORE INSERT ON ${schema}.listings
+      FOR EACH ROW WHEN (NEW.is_active) EXECUTE FUNCTION public.enforce_listing_price_not_placeholder();
+    CREATE TRIGGER trg_listings_placeholder_guard_upd BEFORE UPDATE ON ${schema}.listings
+      FOR EACH ROW WHEN (NEW.is_active AND (OLD.is_active IS DISTINCT FROM NEW.is_active
+        OR OLD.latest_price_cents IS DISTINCT FROM NEW.latest_price_cents
+        OR OLD.latest_currency IS DISTINCT FROM NEW.latest_currency OR OLD.retailer_id IS DISTINCT FROM NEW.retailer_id))
+      EXECUTE FUNCTION public.enforce_listing_price_not_placeholder();
+  `);
 
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -1570,6 +1586,93 @@ async function runTests(): Promise<void> {
     assert.equal(usStats.body.data?.retailers.some(r => r.slug === "sydney-cards-au"), false);
     assert.equal(usStats.body.data?.retailers.some(r => r.slug === "mystery-shop"), false);
     console.log("PASS US-market eligibility, cross-market isolation, and market-scoped stats/suggestions/history");
+
+    // ---- Registered placeholder prices never reach any public card endpoint ----
+    const PLACEHOLDER = 999_999_900;
+    const phShop = await seedRetailer("Placeholder Probe Shop", "placeholder-probe-shop");
+    const realShop = await seedRetailer("Real Probe Shop", "real-probe-shop");
+    await pool.query(
+      `INSERT INTO retailer_price_placeholders (retailer_id, currency, price_cents, reason, evidence)
+       VALUES ($1::bigint, 'USD', $2, 'probe placeholder', 'test')`, [phShop, PLACEHOLDER],
+    );
+    const probe = await seedCard({
+      domain: "TCG", game: "POKEMON", category: "SINGLE", name: "Zzprobe Placeholder Dragon",
+      setCode: "zzp", setName: "Probe Set", collectorNumber: "001/001", language: "English", finish: "Normal",
+    });
+    const probeListing = (shopId: string, key: string, priceCents: number) => seedListing({
+      retailerId: shopId, variantId: probe.variantId, offerKey: key, domain: "TCG", game: "POKEMON", category: "SINGLE",
+      title: "Zzprobe Placeholder Dragon 001/001", cardName: "Zzprobe Placeholder Dragon", setCode: "zzp", setName: "Probe Set",
+      collectorNumber: "001/001", language: "English", finish: "Normal", cardCondition: "NM",
+      priceCents, shippingCents: 0, currency: "USD", inStock: true, availableQuantity: 3, isActive: true,
+      lastCheckedAt: new Date(), lastSeenAt: new Date(), url: `https://${key}.invalid/p`,
+    });
+    // Any writer: a direct INSERT and the repository setter cannot activate a placeholder price.
+    const phListing = await probeListing(phShop, "probe-ph", PLACEHOLDER);
+    await probeListing(realShop, "probe-real", 1500);
+    const isActiveOf = async (id: string) => (await pool.query(`SELECT is_active FROM listings WHERE id=$1::bigint`, [id])).rows[0].is_active;
+    assert.equal(await isActiveOf(phListing), false, "INSERT at a placeholder is stored inactive");
+    await setListingActiveStatus(phListing, true, pool);
+    assert.equal(await isActiveOf(phListing), false, "repository activation is refused by the guard");
+    const phJob = await seedJob(phShop, "https://probe-ph.invalid/job", new Date());
+    await seedHistory({ retailerId: phShop, listingId: phListing, jobId: phJob, priceCents: PLACEHOLDER, shippingCents: 0,
+      currency: "USD", inStock: true, observedAt: new Date() });
+
+    const publicEndpoints = [
+      `/api/cards?q=${encodeURIComponent("Zzprobe")}`,
+      `/api/cards?q=${encodeURIComponent("Zzprobe")}&sort=price_desc`,
+      `/api/cards?q=${encodeURIComponent("Zzprobe")}&market=ALL`,
+      `/api/cards?q=${encodeURIComponent("Zzprobe")}&minPriceCents=${PLACEHOLDER}`,
+      `/api/cards?sort=price_desc&limit=100`,
+      `/api/cards/stats`,
+      `/api/cards/stats?market=ALL`,
+      `/api/cards/suggestions?q=${encodeURIComponent("Zzprobe")}`,
+      `/api/cards/${probe.productId}`,
+      `/api/cards/${probe.productId}/variants`,
+      `/api/cards/${probe.productId}/variants?sort=price_asc`,
+      `/api/cards?q=${encodeURIComponent("Zzprobe")}&sort=price_asc`,
+      `/api/cards?q=${encodeURIComponent("Zzprobe")}&inStockOnly=true`,
+      `/api/cards/${probe.productId}/offers`,
+      `/api/cards/${probe.productId}/offers?market=ALL`,
+      `/api/cards/${probe.productId}/price-history`,
+      `/api/cards/${probe.productId}/price-history?market=ALL`,
+    ];
+    const leaks = async () => {
+      const found: string[] = [];
+      for (const endpoint of publicEndpoints) {
+        const res = await fetch(baseUrl + endpoint);
+        const text = await res.text();
+        assert.ok(res.status === 200 || res.status === 400, `${endpoint} -> ${res.status}`);
+        if (text.includes(String(PLACEHOLDER)) || text.includes("9999999")) found.push(endpoint);
+      }
+      return found;
+    };
+    assert.deepEqual(await leaks(), [], "no public endpoint exposes a registered placeholder");
+    const realOffers = await requestJson<OffersData>(baseUrl, `/api/cards/${probe.productId}/offers`);
+    assert.ok(realOffers.body.data!.groups.flatMap(g => g.offers).some(o => o.itemPriceCents === 1500), "the real offer is still shown");
+
+    // A legacy row that was already active before 016 (simulated with the explicit bypass).
+    const legacyTx = await pool.connect();
+    try {
+      await legacyTx.query("BEGIN");
+      await legacyTx.query("SET LOCAL pricelens.allow_placeholder_activation = 'on'");
+      await legacyTx.query(`UPDATE listings SET is_active = TRUE WHERE id = $1::bigint`, [phListing]);
+      await legacyTx.query("COMMIT");
+    } finally {
+      legacyTx.release();
+    }
+    const beforeRemediation = await leaks();
+    // Card summaries embedded in every response aggregate active listings, so a legacy active row is
+    // visible until remediation: the rollout must remediate before the new API serves traffic.
+    assert.ok(beforeRemediation.length > 0, "the legacy-state probe is effective");
+    const run = await applyPlaceholderRemediation(pool, 1);
+    assert.deepEqual(await leaks(), [], "after remediation no public endpoint exposes the placeholder");
+    assert.equal(await isActiveOf(phListing), false);
+    // Rollback restores the exact prior state through the transaction-local bypass.
+    assert.deepEqual(await rollbackPlaceholderRemediation(pool, run.runId), { restored: 1, leftUnchanged: 0 });
+    assert.equal(await isActiveOf(phListing), true);
+    await applyPlaceholderRemediation(pool, 1);
+    console.log(`PASS registered placeholders reach none of ${publicEndpoints.length} public card endpoints `
+      + `after remediation (a legacy active row was visible on ${beforeRemediation.length} before it)`);
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close(err => (err ? reject(err) : resolve()));

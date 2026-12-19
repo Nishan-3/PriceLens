@@ -1,108 +1,129 @@
-# Controlled live rollout: backend reliability fixes (branch `fix/backend-reliability`)
+# Controlled live rollout: migration 016 and the reliability fixes
 
-**Status: awaiting owner approval. Nothing below has been run against the live database.** Every live step is marked ⛔ and needs explicit approval before it runs.
+**Status: awaiting owner approval. Nothing below has been run against the live database.** Steps marked ⛔ change production and each needs explicit approval. Branch `fix/backend-reliability` (local, not pushed).
 
 ## 0. What ships
 
-| Commit | Change |
+**Migration 016**, additive, with a 5 s `lock_timeout`:
+
+- `catalog_subfeed_checkpoints.scan_started_at` (per-sub-feed deadlines).
+- `retailers.max_response_page_size` and `response_size_unsupported_at` (adaptive page size).
+- `retailer_price_placeholders`, seeded with the 4 CardsHQ values.
+- `price_placeholder_remediations`, the remediation ledger.
+- **Database guard.** The BEFORE INSERT/UPDATE triggers `trg_listings_placeholder_guard_ins/_upd` call `enforce_listing_price_not_placeholder()`. They force `is_active = FALSE` whenever a listing would be active at a registered placeholder price, whatever the writer: ingestion, re-match scripts, repository setters or manual SQL. The only bypass is the transaction-local `pricelens.allow_placeholder_activation`, used solely by the remediation rollback.
+
+**Code:**
+
+- soak continuity;
+- independent sub-feed deadlines;
+- adaptive response page size and unsupported backoff;
+- placeholder filters on offers and history;
+- `remediate:placeholders` (ledgered);
+- `probe:placeholders` (read-only API gate).
+
+## 1. Rehearsal evidence (full restore of the 2026-12-19 19:03Z backup, disposable cluster)
+
+| Check | Result |
 |---|---|
-| `640c744` | The soak evaluator requires a continuous, observed 72 h window, and records monitoring gaps and outages. |
-| `2d9e534` | Migration 016 plus code: independent sub-feed deadlines, adaptive response page size, unsupported backoff, placeholder price quarantine, and the remediation tool. |
+| 016 up / down / up | 67 ms / 52 ms / OK. Re-applying is a no-op. Down refuses while a remediation run is unreverted. |
+| Integrity baseline vs. after the rollback cycle | Byte-identical: 7,316,789 listings; 7,552,530 history rows, sum 192,847,479,824; 0 duplicates, 0 orphans, 0 rollup drift |
+| Remediation | Dry run 192 (78 × $9,999,999.00, 106 × $999,999.99, 6 × $999,999.00, 2 × $99,999.99). A wrong `--expect` refuses. Apply deactivated 192; history unchanged; drift 0. |
+| Guard on real data | `UPDATE listings SET is_active = true` on a remediated row left it inactive |
+| Remediation rollback (uses the bypass) | 192 of 192 restored; integrity identical to the baseline |
+| Guard cost | 4.2–5.0 µs per price-changing row. Not called for `last_checked_at` refreshes or deactivations. |
+| Scheduling reset script | Preview listed 2 rows on the restore. A wrong count exits 3 and changes nothing. Apply moved both to `now()`. The CSV rollback restored the exact prior values. |
+| Public-API leak probe (`probe:placeholders`, 30 affected products, 249 requests) | **Old code, no remediation: 120 leaking endpoints** (offers and history). **New code after remediation: 0 leaks** (149 × 200, 100 × 404; cards whose only listings are quarantined are not market-eligible). New code before remediation: also 0 on this data, because all 192 rows are out of stock or PENDING. |
+| Test suites | 19 of 19 pass on disposable PostgreSQL 18 with 016, including an E2E test over 17 endpoints: an in-stock legacy placeholder is visible on 14 endpoints before remediation and on 0 after it. |
 
-Pre-flight evidence already gathered:
+## 2. Pre-flight (read-only, no approval needed)
 
-- **Backup.** `backend/backups/pricelens_pre_reliability_20261219T190333Z.dump`: 487,457,989 bytes, SHA-256 `251b156439b3a45f3b39bfcdd2caa708da0a5644d36d8318fb3086695573ed16`, with 171 TOC entries. It restored completely in 157.6 s.
-- **Rehearsal on that restore.**
-  - Migration 016 up took 55 ms, a re-apply was a no-op, down took 61 ms, and up again succeeded.
-  - Remediation dry run found 192 listings: 78 at $9,999,999.00, 106 at $999,999.99, 6 at $999,999.00 and 2 at $99,999.99.
-  - Apply deactivated 192 and took 8.1 s including tool start-up. `price_history` count and sum were unchanged and rollup drift was 0.
-  - Rollback restored 192. The full integrity snapshot was byte-identical to the baseline.
-  - Down-migration refused while a run was unreverted.
-- **Card 34664.** Old code returned 1 offer and a history maximum of 999,999,900¢. New code returns 0 offers and 0 history points. Raw rows are untouched.
-- **Tests.** All 19 backend suites passed on a disposable PostgreSQL 18 cluster with 016 applied, and `npm audit` found 0 vulnerabilities.
-
-## 1. Pre-flight (read-only)
-
-1. Confirm no other session is mid-deploy: `git -C <repo> status`, and check that `launchctl list | grep pricelens` shows the expected jobs.
-2. ⛔ Take a fresh verified backup immediately before migrating; the 19:03Z dump will be stale by then:
+1. Check coordination. The other session's frontend work is untouched. Confirm nobody else is deploying, and record the output of `launchctl list | grep pricelens`.
+2. Record the baseline:
+   ```
+   psql -X -At -F= -f docs/reliability/integrity_016.sql > pre.txt
+   ```
+   Drop the `active_registered_placeholder` line before 016 exists.
+3. Preview the scheduling reset (read-only):
+   ```
+   psql -v mode=preview -f docs/reliability/reset_subfeed_next_refresh.sql
+   ```
+4. ⛔ Take a fresh backup and verify it:
    ```
    pg_dump -Fc -f backups/pricelens_pre_016_<UTC>.dump "$DATABASE_URL"
    shasum -a 256 backups/pricelens_pre_016_<UTC>.dump > backups/pricelens_pre_016_<UTC>.dump.sha256
-   pg_restore -l backups/pricelens_pre_016_<UTC>.dump | wc -l   # expect ≈171 entries
+   pg_restore -l backups/pricelens_pre_016_<UTC>.dump | wc -l        # expect about 171 entries
    ```
-3. Record the baseline with `psql -X -At -F= -f docs/reliability/integrity_016.sql > pre.txt`. Before 016 is applied, drop its `active_registered_placeholder` line, which needs the new table. Record `next_refresh_at` for the 17 sub-feed retailers.
+   A dump reads only, but it loads the host for about 1 minute.
 
-## 2. Canary on a disposable restore (no approval needed; not live)
+## 3. Canary (disposable restore of that dump; not live)
 
-1. Restore the fresh dump into a disposable cluster, apply 016, then run a bounded daemon against the copy:
+1. Restore the dump, apply 016, and run `npm run remediate:placeholders -- --apply --expect <N>`.
+2. Start the API on the copy and run:
    ```
-   DATABASE_URL=<disposable> node dist/scripts/runPriceRefresh.js --execute --force --retailers stomping-grounds,rbicru7 --cycles 3
+   npm run probe:placeholders -- --base-url http://127.0.0.1:<port>
    ```
-   This makes real HTTP requests to those two retailers within their existing limits. Approval is needed only if outbound requests from a second process alongside the live daemon are a concern.
-2. Gates:
-   - **rbicru7:** `retailers.max_response_page_size` is set (≤125), `catalog_scan_checkpoints.page_size` equals it, and pages advance with no `BODY_TOO_LARGE` retry storm.
-   - **Stomping Grounds:** `__root_head__` gets a fresh `scan_started_at`. The next `next_refresh_at` equals the earliest sub-feed deadline, not completion + 24 h.
-   - **Whole copy:** duplicate offer keys, orphan history and rollup drift are all 0.
-
-## 3. Live rollout (⛔ every step needs approval)
-
-1. **Stop the daemon gracefully.** `launchctl bootout gui/$UID/com.pricelens.refresh-daemon` sends SIGTERM and lets it drain. Wait for exit. Leave the soak monitors running: their evidence must stay continuous, and the outage gets recorded as a gap.
-2. **Migrate.** `psql -v ON_ERROR_STOP=1 -f migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql`. Its lock timeout is 5 s, so on a lock timeout simply re-run it. Verify that the CardsHQ registry has 4 rows.
-3. **Deploy the code.** Merge or fast-forward the branch per the owner's Git process, then `npm ci && npm run build` in `backend/`.
-4. **Run the remediation.** First `npm run remediate:placeholders` (dry run). Check the total against the rehearsal (192, subject to live drift), then `npm run remediate:placeholders -- --apply --expect <total>`. Record the `runId`.
-5. **One-time scheduling reset.** Old code set `next_refresh_at` to "last completion + 24 h". Sub-feed retailers parked by that value would otherwise wait up to one more interval before the corrected logic takes over:
-   ```sql
-   UPDATE retailers r SET next_refresh_at = now()
-   WHERE EXISTS (SELECT 1 FROM catalog_subfeed_checkpoints s WHERE s.retailer_id = r.id)
-     AND r.next_refresh_at > now() AND r.refresh_paused_until IS NULL;
+   It must report 0 leaks.
+3. Run a bounded refresh against the copy:
    ```
-   Record the old values first (pre-flight step 3).
-6. **Refresh interval 24 h → 20 h.** Optional, but recommended: see `DEPLOYMENT_ARCHITECTURE.md` §2.
-   ```sql
-   UPDATE retailers SET refresh_interval_hours = 20 WHERE refresh_interval_hours = 24;
+   node dist/scripts/runPriceRefresh.js --execute --force --retailers stomping-grounds,rbicru7 --cycles 3
    ```
-   Record the affected IDs so the change can be reverted.
-7. **Restart the daemon** with `launchctl bootstrap gui/$UID ops/launchd/com.pricelens.refresh-daemon.plist`, after installing it with placeholders filled. Then watch the first 3 cycles:
-   - no `BODY_TOO_LARGE` storm;
-   - Stomping Grounds jobs fetch pages, not 10–40 ms empty jobs;
-   - no new `FAILED` jobs beyond baseline.
-8. **Clean soak.**
-   - Do not delete or overwrite the old soak files: the 2026-12-18 runs are the failed evidence (463- and 479-minute gaps).
-   - Arm a new clean soak with the rebuilt sampler: `--hours 72 --interval-minutes 15 --tolerance-minutes 10 --arm-at-pct 95 --arm-consecutive 3 --arm-max-hours 48`, written to a new output file.
-   - Keep the host on AC power with sleep disabled. `caffeinate -i` does not prevent low-battery sleep, which was the F1 root cause.
-   - Production readiness may be claimed only when `--summarize` reports `passed: true` with `coveredHours ≥ 72`.
+   This sends real, rate-limited requests to those 2 retailers.
+4. Gates:
+   - **rbicru7:** `max_response_page_size` is ≤125, the checkpoint `page_size` matches it, and pages advance.
+   - **Stomping Grounds:** `__root_head__` gets a fresh `scan_started_at`, and `next_refresh_at` equals the earliest sub-feed deadline.
+   - **Integrity diff:** only expected changes.
 
-## 4. Rollback (⛔)
+## 4. Live rollout (⛔ each step)
 
-Use the narrowest step that fixes the problem.
+| # | Step | Command | Gate before the next step |
+|---|---|---|---|
+| 1 | Stop the refresh daemon gracefully (SIGTERM drain). Leave the soak monitors running so the outage is recorded. | `launchctl bootout gui/$UID/com.pricelens.refresh-daemon` | Process exited; no `RUNNING` scrape jobs with a live lease |
+| 2 | Apply migration 016 | `psql -v ON_ERROR_STOP=1 -f migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql` | Exit 0. On a lock timeout, re-run. Registry has 4 rows; 2 guard triggers exist. |
+| 3 | Placeholder remediation, before any new code serves traffic | `npm run remediate:placeholders` (dry run), then `npm run remediate:placeholders -- --apply --expect <N>` | `runId` recorded; `active_registered_placeholder=0`; `rollup_drift=0`; history count and sum unchanged |
+| 4 | Scheduling reset (`next_refresh_at` only) | Save `\copy … TO next_refresh_before_<UTC>.csv` (command in the script header), then `psql -v mode=apply -v expected=<N> -f docs/reliability/reset_subfeed_next_refresh.sql` | Exit 0; CSV saved off-database |
+| 5 | Optional: refresh interval 24 h → 20 h | `\copy (SELECT id FROM retailers WHERE refresh_interval_hours=24) TO interval_ids_<UTC>.csv`, then `UPDATE retailers SET refresh_interval_hours=20 WHERE refresh_interval_hours=24` | Count matches the CSV |
+| 6 | Deploy the build | Owner's merge process, then `npm ci && npm run build` in `backend/` | `npm run typecheck` passes |
+| 7 | Restart the API and daemon | API: owner's process. Daemon: `launchctl bootstrap gui/$UID ops/launchd/com.pricelens.refresh-daemon.plist` | `/ready` OK |
+| 8 | Post-deploy gate | `npm run probe:placeholders -- --base-url <live API>` and `integrity_016.sql` diff | 0 leaks. Over the first 3 cycles: no `BODY_TOO_LARGE` storm, Stomping Grounds jobs fetch pages, no new failure classes. |
+| 9 | Clean soak | Rebuilt sampler: `--hours 72 --interval-minutes 15 --tolerance-minutes 10 --arm-at-pct 95 --arm-consecutive 3 --arm-max-hours 48`, writing to a **new** file. Keep the 2026-12-18 files as failed evidence. Host on AC power with sleep disabled. | Production readiness only when `--summarize` reports `passed: true` with `coveredHours ≥ 72` |
+
+**Why the order matters.**
+
+- 016 is safe for the old code, so the old daemon or API keep working if the deploy stalls after step 2.
+- The guard is active from step 2, so no writer can create a new active placeholder after that point.
+- Step 3 removes legacy active rows before the new API serves traffic. Search aggregates read active listings, so this step is the guarantee for those endpoints.
+
+**Registering a new placeholder value later:** insert the registry row and run the remediation in the same change window, then run `probe:placeholders`. The guard covers future writes but does not deactivate rows that are already active.
+
+## 5. Rollback (narrowest first; ⛔)
 
 | Problem | Action |
 |---|---|
-| Remediation wrong | `npm run remediate:placeholders -- --rollback <runId>`. It restores `is_active` only where the listing has not been re-observed since. |
-| Interval change unwanted | `UPDATE retailers SET refresh_interval_hours = 24 WHERE id = ANY(<recorded ids>)` |
-| Scheduling reset unwanted | Restore the recorded `next_refresh_at` values. Harmless otherwise: the new code recomputes them at the next completion. |
-| New code misbehaves | Stop the daemon, check out the previous build (`4e53fea`), `npm ci && npm run build`, and restart. Migration 016 is additive, so old code runs unchanged with it present. |
-| Schema must go | Roll back every remediation run first (the down migration refuses otherwise). Then run `migrations/rollback/016_refresh_deadlines_page_size_and_price_placeholders.down.sql`. |
-| Catastrophic | Restore the pre-016 dump into a new database, verify fingerprints, and switch `DATABASE_URL`. Restore takes about 158 s plus verification. |
+| Remediation wrong | `npm run remediate:placeholders -- --rollback <runId>`. It restores `is_active` through the bypass, only for rows not re-observed since. |
+| Scheduling reset unwanted | `CREATE TEMP TABLE prior(id bigint, next_refresh_at timestamptz); \copy prior FROM 'next_refresh_before_<UTC>.csv' CSV HEADER;` then `UPDATE retailers r SET next_refresh_at = p.next_refresh_at FROM prior p WHERE p.id = r.id;` Otherwise harmless: new code recomputes the value at each completion. |
+| Interval change unwanted | Restore 24 h for the IDs in `interval_ids_<UTC>.csv` |
+| New code misbehaves | Stop the daemon and API, deploy the previous build (`4e53fea`), restart. 016 stays: old code is compatible, and the guard keeps protecting writes. |
+| Schema must go | Roll back every remediation run first (the down migration refuses otherwise), then run `migrations/rollback/016_refresh_deadlines_page_size_and_price_placeholders.down.sql`, which drops the guard triggers, function, ledger, registry and columns. |
+| Catastrophic | Restore the pre-016 dump into a new database, verify fingerprints and switch `DATABASE_URL`. Restore takes about 158 s plus verification. |
 
-## 5. Known limits that remain after rollout
+## 6. Outstanding blockers and limits
 
-- **Flipside:** about 41.8 h per pass under existing request limits (2,507 overlapping sub-feed pages). Needs collection-overlap reduction.
-- **Constellation:** about 20.3 h per pass, which fits within 24 h but not within a 20 h interval.
-- **Stomping Grounds:** products beyond Shopify's 25,000-product depth in `mtg-singles` are not reachable by any feed. This was already known.
-- **304 responses:** do not re-evaluate `is_active`. New placeholder values are caught at the next 200 response; existing rows are handled by the remediation.
-- **Search pricing** reads active listings. It is clean once the remediation has run, and persistence keeps it clean.
+1. **Not done yet:** live rollout, post-deploy probe, and a passing uninterrupted 72 h clean soak. Live freshness was 89.92% at 2026-12-19 20:29Z on the old code.
+2. **Flipside:** about 41.8 h per pass at the unchanged per-retailer limit (2,507 overlapping sub-feed pages, 4.68% of listings), so about 2% of all listings stay stale. Needs collection-overlap reduction.
+3. **Constellation:** about 20.3 h per pass. Fits a 24 h interval, not 20 h.
+4. **`GET /api/cards/stats?market=ALL`:** exceeds the 15 s statement timeout on full data (pre-existing; the frontend does not use it). Fix or block it before a 2-vCPU deployment.
+5. **The 304 path:** does not re-evaluate `is_active`. It can only keep a row inactive, never activate one. Products beyond Shopify's 25,000-product depth remain unreachable.
+6. **Superseded rehearsal databases** on the live cluster use 11.6 GB (F6). Drop them only with separate approval.
+7. **Cloud:** provider not chosen; nothing provisioned. Sizing is in `DEPLOYMENT_ARCHITECTURE.md` §1a.
 
-## 6. Integrity queries
+## 7. Integrity queries
 
-Use them before and after every live step:
+`docs/reliability/integrity_016.sql` covers:
 
-- listings count and active count;
-- `price_history` count and `sum(price_cents)`;
-- duplicate `(retailer_id, offer_key)`;
-- orphan `price_history`;
-- active listings with a null or non-positive price;
-- active listings at a registered placeholder;
-- rollup drift: `tcg_item_market_rollups.us_active_offer_count` against a recount of active, matched US/USD TCG listings at active US retailers.
-
-The exact SQL is `docs/reliability/integrity_016.sql`, the same queries used in the rehearsal.
+- listings total and active;
+- history count and sum;
+- duplicate offer keys;
+- orphan history;
+- active invalid prices;
+- active registered placeholders;
+- rollup drift.

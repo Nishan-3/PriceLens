@@ -42,7 +42,8 @@
     "soak:freshness": "node --import tsx src/scripts/soakFreshness.ts",
     "test:soak": "node --import tsx src/scripts/testSoakFreshness.ts",
     "test:paging": "node --import tsx src/scripts/testAdaptivePaging.ts",
-    "remediate:placeholders": "node --import tsx src/scripts/remediatePlaceholderListings.ts"
+    "remediate:placeholders": "node --import tsx src/scripts/remediatePlaceholderListings.ts",
+    "probe:placeholders": "node --import tsx src/scripts/probePlaceholderLeaks.ts"
   },
   "keywords": [],
   "author": "",

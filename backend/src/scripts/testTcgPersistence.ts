@@ -772,7 +772,21 @@ try {
 
   // Pre-016 rows: a listing already active at a placeholder is quarantined only by the ledgered,
   // reversible remediation; history is untouched and the run reverts exactly.
-  await pool.query(`UPDATE listings SET is_active=TRUE, latest_price_cents=999999900 WHERE id=$1`, [quarantinedId]);
+  // The 016 guard refuses this activation from every writer...
+  await pool.query(`UPDATE listings SET latest_price_cents=999999900 WHERE id=$1`, [quarantinedId]);
+  await pool.query(`UPDATE listings SET is_active=TRUE WHERE id=$1`, [quarantinedId]);
+  assert.equal((await pool.query(`SELECT is_active FROM listings WHERE id=$1`, [quarantinedId])).rows[0].is_active, false,
+    "the database guard keeps a placeholder-priced listing inactive whatever the writer");
+  // ...so a pre-016 legacy row can only be simulated with the explicit transaction-local bypass.
+  const legacy = await pool.connect();
+  try {
+    await legacy.query("BEGIN");
+    await legacy.query("SET LOCAL pricelens.allow_placeholder_activation = 'on'");
+    await legacy.query(`UPDATE listings SET is_active=TRUE WHERE id=$1`, [quarantinedId]);
+    await legacy.query("COMMIT");
+  } finally {
+    legacy.release();
+  }
   const placeholderHistoryBefore = await findPriceHistoryByListingId(quarantinedId, pool);
   const plan = await planPlaceholderRemediation(pool);
   assert.deepEqual(plan.map(p => [p.priceCents, p.listings]), [[999_999_900, 1]]);
