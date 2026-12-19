@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Read-only clean 72-hour soak: arms only after 3 consecutive samples at >=95% freshness, then runs 72 h. caffeinate -i prevents idle sleep (not lid-close sleep). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.pricelens.freshness-soak-clean</string>
+  <key>WorkingDirectory</key><string>__BACKEND_DIR__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/caffeinate</string>
+    <string>-i</string>
+    <string>__NODE__</string>
+    <string>dist/scripts/soakFreshness.js</string>
+    <string>--hours</string><string>72</string>
+    <string>--interval-minutes</string><string>15</string>
+    <string>--out</string><string>__SOAK_OUT__</string>
+    <string>--arm-at-pct</string><string>95</string>
+    <string>--arm-consecutive</string><string>3</string>
+    <string>--arm-max-hours</string><string>48</string>
+    <string>--daemon-log</string><string>logs/refresh-daemon.out,logs/refresh-daemon.err</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>__BACKEND_DIR__/logs/freshness-soak-clean.out</string>
+  <key>StandardErrorPath</key><string>__BACKEND_DIR__/logs/freshness-soak-clean.err</string>
+</dict>
+</plist>

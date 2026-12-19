@@ -28,6 +28,7 @@
     "test:tcg": "node --import tsx src/scripts/testTcgIngestion.ts",
     "test:tcg:db": "node --import tsx src/scripts/testTcgPersistence.ts",
     "test:tcg:comparison": "node --import tsx src/scripts/testTcgComparisonIntegration.ts",
+    "test:shipping": "node --import tsx src/scripts/testShippingPolicy.ts",
     "demo:tcg": "node --import tsx src/scripts/demoTcgComparison.ts",
     "rollout:tcg": "node --import tsx src/scripts/runTcgRollout.ts",
     "benchmark:tcg": "node --import tsx src/scripts/benchmarkTcgIngestion.ts",
@@ -37,7 +38,9 @@
     "metrics:validate": "npm run metrics -- validate",
     "test:metrics": "node --import tsx --test src/scripts/testEngineeringMetrics.ts",
     "stats:tcg": "node --import tsx src/scripts/reportDbStats.ts",
-    "compare:tcg": "node --import tsx src/scripts/comparePersistedOffers.ts"
+    "compare:tcg": "node --import tsx src/scripts/comparePersistedOffers.ts",
+    "soak:freshness": "node --import tsx src/scripts/soakFreshness.ts",
+    "test:soak": "node --import tsx src/scripts/testSoakFreshness.ts"
   },
   "keywords": [],
   "author": "",

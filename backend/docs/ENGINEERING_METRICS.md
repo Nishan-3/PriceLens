@@ -1632,3 +1632,41 @@ Raw snapshots and optional benchmark samples stay under ignored .metrics/. SHA-2
 | Code coverage, comprehensive test and regression counts, total CI successes | Coverage reporter, structured case IDs and complete run history |
 | Delivered spreads and realized customer savings | Confirmed shipping and separately verified purchase outcomes |
 | Historical identity-safe events | Versioned identity on each observation |
+
+### 2026-12-18 independent audit (uncommitted)
+
+On a restored pre-cleanup dataset of 2,613,453 listings, the independent engine replay found 23,518 products with at least two eligible retailers. The final working tree passed all 20 verification scripts. Under two concurrent listing deactivations migration 012 left one active offer for a product with zero, while migration 013 reported zero under the same test. The historical dataset and benchmark conditions are detailed in the [independent audit](INDEPENDENT_AUDIT_REPORT.md).
+
+### 2026-12-18 continuation (local working tree)
+
+Read-only SQL/engine verification on the historical restore sampled 100 US/USD products, including 18 SQL positives, with zero group-count discrepancies. The corrected-single fixture verified one ledger-scoped re-match and zero price-history changes. The unbounded scheduler test emitted two cycle callbacks and retained zero cycle entries after shutdown. Production re-match yield and sustained refresh rates remain unmeasured.
+
+### 2026-12-18 hardening pass (uncommitted at time of writing)
+
+Read-only preview on the local working database scoped to the 5,525 `SEALED_SINGLE` ledger rows found 0 re-matchable listings: all 5,525 lack a source condition, 5,307 lack a finish and 2,485 lack a stored collector number. Across 16 retailers, 4,451 of these rows were re-checked within 24 hours and remained PENDING. The read-only The List diagnostic reported 255 List listings on original-printing items, 0 in the reverse direction and 3 PLST code collisions, compared with 270 and 230 on the historical restore. Migration 014 was not applied. A disposable-schema test verified that a journaled re-match followed by a guarded rollback restores the listing with zero price-history changes. The 014 down migration refuses, without changing anything, while distinct List and original items exist. A single soak sample reported 95.47% 24-hour US/USD freshness. No daemon was running, so the heartbeat age was 5,566 s. Both results come from one sample and are not a soak result.
+
+### 2026-12-18 operational stabilization (commits f1596f3, 9a54a46)
+
+Backup: a 190,927,905-byte custom-format dump took 19.8 s, with SHA-256 verified. It restored in 2 m 0 s, and live and restored fingerprints were identical. Migration 014 took 0.34 s on the full-size copy. Remediation: 255 The List listings were re-pointed to 49 new canonical List items, 255 → 0 cross-set mismatches. 75 guard-demoted listings were restored to their prior products. All 2,923,096 pre-existing price_history rows are row-hash identical. Refresh canary: 57 requests, 0 failures, 22,248 offers, 1,547 history writes, and 20,700 unchanged snapshots skipped (93.0% write avoidance). Crash recovery: 2 expired leases recovered after `kill -9`. Graceful drain: 2 s. API at concurrency 8: 400/400 OK, 90.6 req/s, p50 17.5 ms, p95 425 ms. US/USD 24-hour freshness was 86.43% at the start of the soak.
+
+### 2026-12-18 freshness throughput fix (commits db566b0, 6b85d52, 3ee8b98)
+
+Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33Z to 22:04Z (about 94k per hour, page size 20 for 41 retailers and a fixed 300 s cadence). After the fix they were 241,408 from 22:04:40Z to 22:24:13Z (about 740k per hour, page size 250, backlog-aware 60 s cadence), with 0 failed requests and 0 rate limits. 24-hour freshness went from 85.19% to 88.09%. Per 15 jobs, gamers-grove went from 14 to 13,625 refreshed listings and dragon-egg from 1,021 to 18,293. The full-database dump took 22 s and the restore 111 s. The LIST/PLIST rehearsal re-matched 3,977 listings, with 0 ambiguous, an exact rollback of 3,977/3,977 and an unchanged history fingerprint. API at concurrency 8 (400 requests) under the heavier ingestion: 35.8 and 47.9 req/s, p95 1,330 ms and 834 ms, 400/400 OK. Previously this was 90.6 req/s and p95 425 ms with lighter ingestion. Sustained ≥95% freshness and the 72-hour soak remain unmeasured.
+
+### 2026-12-18 identity repair and API optimization (commits 50e3658, 5d836f7, a5a150b)
+
+- *Identity:* LIST/PLIST remediation re-matched 3,952 listings (identity-exact, 0 ambiguous; rehearsed rollback 3,952/3,952). Dump 24 s, restore 138 s.
+- *Vacuum:* `listings` VACUUM took 10 s and cut heap fetches from 63,279 to 0.
+- *Query timings:* in-stock price_asc search 717 ms (dead tuples) → 396 ms (vacuumed) → 141 ms (cheapest-first path). Deep page 100 285 → 168 ms.
+- *Mixed API at concurrency 8, 400 requests, live ingestion:* p95 834–1,330 ms → 330–374 ms, 35.8–47.9 → 100–114 req/s, 400/400 OK.
+- *Parity:* 377 comparisons, 0 differences.
+- *Freshness:* 672,944 unique listings refreshed in 46 minutes after the scheduling fix (about 867k per hour). Freshness was 91.76% at 22:53Z. Sustained ≥95% and the 72-hour soak remain unmeasured.
+- *Conditional requests:* 9 HTTP 304s in 1,290 requests.
+
+### 2026-12-19 migration 015 and soak arming
+
+- *Migration 015:* applied live with a 5 s lock timeout after a 304,694,038-byte, checksum-verified dump (33 s). The first automatic vacuum ran 50 s later and cut `listings` dead tuples from 111,630 to 4,477.
+- *Mixed API at concurrency 8, 400 requests × 5 runs, live ingestion:* p95 335–624 ms (median 455 ms), 69–109 req/s, 2,000/2,000 HTTP 200.
+- *Conditions:* active US/USD listings were 4.11M (previously 3.05M), and the host load average was 9–12 on 8 cores.
+- *Sequential timings:* price_asc 147–179 ms, about 100 ms of which counts the 124k-item filtered set.
+- *Freshness:* rose from 86.23% (22:18Z) to 98.21% (00:03Z), and the clean 72-hour soak armed automatically at 00:03:48Z. The 72-hour result remains unmeasured.

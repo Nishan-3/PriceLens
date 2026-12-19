@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Supervised refresh worker. Install: see docs/API.md "Refresh worker supervision". -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.pricelens.refresh-daemon</string>
+  <key>WorkingDirectory</key><string>__BACKEND_DIR__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>dist/scripts/runPriceRefresh.js</string>
+    <string>--execute</string>
+    <string>--daemon</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <!-- Restart on crash or nonzero exit (e.g. consecutive-failure cap); a drained SIGTERM exit 0 stays stopped. -->
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <!-- Time allowed after SIGTERM for in-flight requests and DB writes before SIGKILL. -->
+  <key>ExitTimeOut</key><integer>120</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>__BACKEND_DIR__/logs/refresh-daemon.out</string>
+  <key>StandardErrorPath</key><string>__BACKEND_DIR__/logs/refresh-daemon.err</string>
+</dict>
+</plist>

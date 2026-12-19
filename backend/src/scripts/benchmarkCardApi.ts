@@ -2,7 +2,9 @@ import "dotenv/config";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
-import { app } from "../app.js";
+// The benchmark is one client by design; measure the query path, not the per-client limiter.
+process.env.API_RATE_LIMIT_PER_MINUTE ??= "0";
+const { app } = await import("../app.js");
 import { pool, shutdownPool } from "../config/database.js";
 
 function percentile(sorted: number[], p: number): number {
@@ -30,6 +32,35 @@ const originalPoolQuery = pool.query.bind(pool) as (...args: unknown[]) => Promi
   activeQueryCounter++;
   return originalPoolQuery(...args);
 };
+
+/**
+ * Bounded concurrent mixed workload: `total` requests over `concurrency` workers. Reports latency
+ * percentiles, non-2xx responses and achieved throughput. Opt-in via --concurrency N [--requests M].
+ */
+async function measureConcurrentMix(baseUrl: string, paths: string[], concurrency: number, total: number) {
+  const timings: number[] = [];
+  const statusCounts: Record<string, number> = {};
+  let next = 0;
+  const t0 = performance.now();
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (next < total) {
+      const path = paths[next++ % paths.length]!;
+      const start = performance.now();
+      try {
+        const res = await fetch(`${baseUrl}${path}`);
+        await res.arrayBuffer();
+        statusCounts[res.status] = (statusCounts[res.status] ?? 0) + 1;
+      } catch {
+        statusCounts["network_error"] = (statusCounts["network_error"] ?? 0) + 1;
+      }
+      timings.push(performance.now() - start);
+    }
+  }));
+  const elapsedS = (performance.now() - t0) / 1000;
+  const errors = Object.entries(statusCounts).filter(([code]) => !code.startsWith("2")).reduce((a, [, n]) => a + n, 0);
+  return { concurrency, total, ...summarize(timings), statusCounts, errorRate: Number((errors / total).toFixed(4)),
+    requestsPerSecond: Number((total / elapsedS).toFixed(2)) };
+}
 
 async function measureEndpoint(
   baseUrl: string,
@@ -69,10 +100,17 @@ async function measureEndpoint(
 }
 
 async function runExplain(label: string, sql: string, params: unknown[] = []) {
-  const { rows } = await pool.query<{ "QUERY PLAN": string }>(
-    `EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ${sql}`,
-    params,
-  );
+  // EXPLAIN ANALYZE of these hand-written approximations is diagnostic only: a
+  // statement timeout here is recorded rather than aborting the HTTP measurements.
+  let rows: { "QUERY PLAN": string }[];
+  try {
+    ({ rows } = await pool.query<{ "QUERY PLAN": string }>(
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) ${sql}`,
+      params,
+    ));
+  } catch (error) {
+    return { label, planningLine: "", executionLine: "", planPreview: [], error: (error as Error).message };
+  }
   const lines = rows.map(r => r["QUERY PLAN"]);
   const executionLine = lines.find(l => l.startsWith("Execution Time:")) ?? "";
   const planningLine = lines.find(l => l.startsWith("Planning Time:")) ?? "";
@@ -221,6 +259,22 @@ try {
     ),
   ];
 
+  const concurrencyArg = process.argv.indexOf("--concurrency");
+  const requestsArg = process.argv.indexOf("--requests");
+  const concurrency = concurrencyArg === -1 ? 0 : Math.min(32, Math.max(1, Number(process.argv[concurrencyArg + 1]) || 1));
+  const totalRequests = requestsArg === -1 ? 200 : Math.min(2000, Math.max(1, Number(process.argv[requestsArg + 1]) || 200));
+  const concurrentMix = concurrency > 0
+    ? await measureConcurrentMix(baseUrl, [
+        "/api/cards?q=charizard&game=POKEMON&limit=20&page=1",
+        "/api/cards/suggestions?q=char&limit=8",
+        `/api/cards/${popularId}`,
+        `/api/cards/${popularId}/offers`,
+        `/api/cards/${historyId}/price-history?limit=50&page=1`,
+        "/api/cards?domain=TCG&category=SINGLE&inStockOnly=true&currency=USD&sort=price_asc&limit=20&page=1",
+      ], concurrency, totalRequests)
+    : null;
+
+  // Reporting-only full-table statistics: a statement timeout is recorded, not fatal.
   const dataQualityRes = await pool.query(`
     SELECT
       pg_database_size(current_database())::bigint AS database_bytes,
@@ -243,7 +297,7 @@ try {
          GROUP BY tv.product_id
          HAVING count(DISTINCT l.retailer_id) >= 2
        ) c) AS multi_retailer_comparable_items
-  `);
+  `).catch((error: Error) => ({ rows: [{ error: error.message }] }));
 
   console.log(
     JSON.stringify(
@@ -251,6 +305,7 @@ try {
         sampledAt: new Date().toISOString(),
         sampleIds: { popularId, historyId },
         endpoints: endpointResults,
+        ...(concurrentMix ? { concurrentMix } : {}),
         explain: explainResults,
         dataQuality: dataQualityRes.rows[0],
       },

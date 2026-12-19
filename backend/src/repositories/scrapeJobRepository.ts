@@ -230,12 +230,21 @@ export async function cancelScrapeJob(jobId: ScrapeJobId, client: DatabaseExecut
   return job;
 }
 
-export async function recoverExpiredScrapeJobs(client: DatabaseExecutor = pool): Promise<ScrapeJob[]> {
+export async function recoverExpiredScrapeJobs(client: DatabaseExecutor = pool, scope: {
+  retailerId?: string | undefined;
+  retailerSlug?: string | undefined;
+  retailerSlugs?: readonly string[] | undefined;
+} = {}): Promise<ScrapeJob[]> {
   return jobs(client, `
     WITH locked AS (
       SELECT id FROM scrape_jobs WHERE status = 'RUNNING' AND lease_expires_at <= statement_timestamp()
+        AND ($1::bigint IS NULL OR retailer_id=$1)
+        AND retailer_id IN (SELECT r.id FROM retailers r WHERE ($2::text IS NULL OR r.slug=$2)
+          AND ($3::text[] IS NULL OR r.slug=ANY($3)))
       ORDER BY lease_expires_at, id FOR UPDATE SKIP LOCKED
     ), ${lockedTime}
     UPDATE scrape_jobs j SET ${failure}, error_message = 'Worker lease expired', updated_at = stamp.ts
-    FROM stamp WHERE j.id = stamp.id RETURNING ${columns}`);
+    FROM stamp WHERE j.id = stamp.id RETURNING ${columns}`,
+    [scope.retailerId ?? null, scope.retailerSlug?.trim().toLowerCase() ?? null,
+      scope.retailerSlugs?.map(slug => slug.trim().toLowerCase()) ?? null]);
 }

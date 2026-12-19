@@ -1,6 +1,6 @@
 import "dotenv/config";
 import pg from "pg";
-import { runPriceRefreshCycle } from "../services/priceRefreshScheduler.js";
+import { runAutomatedRefreshScheduler, runPriceRefreshCycle } from "../services/priceRefreshScheduler.js";
 
 const args = process.argv.slice(2);
 
@@ -10,16 +10,23 @@ function stringFlag(name: string): string | undefined {
   return raw?.trim() || undefined;
 }
 
-function intFlag(name: string, fallback: number): number {
+function intFlag(name: string, fallback: number, min = 1): number {
   const idx = args.indexOf(name);
   const raw = idx !== -1 ? args[idx + 1] : undefined;
-  const parsed = raw ? Number(raw) : fallback;
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+  const parsed = raw !== undefined ? Number(raw) : fallback;
+  return Number.isInteger(parsed) && parsed >= min ? parsed : fallback;
 }
 
 const dryRun = args.includes("--dry-run");
 const force = args.includes("--force");
 const executeLive = args.includes("--execute");
+const daemonMode = args.includes("--daemon");
+const cyclesArg = args.includes("--cycles") ? intFlag("--cycles", 1) : daemonMode ? Number.POSITIVE_INFINITY : 1;
+const intervalSeconds = intFlag("--interval-seconds", 300, 0);
+// While due retailers are still queued, wait this long instead of the full interval. Each host is
+// still paced by its own 5-minute partial-refresh delay and per-retailer request budget.
+const backlogIntervalSeconds = Math.min(intervalSeconds, intFlag("--backlog-interval-seconds", 60, 0));
+const maxRuntimeSeconds = args.includes("--max-runtime-seconds") ? intFlag("--max-runtime-seconds", 3600) : undefined;
 const retailerSlug = stringFlag("--retailer");
 const retailerSlugsRaw = stringFlag("--retailers");
 const retailerSlugs = retailerSlugsRaw
@@ -29,6 +36,13 @@ const maxRetailers = intFlag("--max-retailers", 5);
 const concurrency = Math.min(4, intFlag("--concurrency", 2));
 const maxPagesPerRetailer = intFlag("--max-pages", 5);
 const maxRequestsPerRetailer = intFlag("--max-requests", 15);
+const maxConsecutiveFailures = intFlag("--max-consecutive-failures", 3);
+// Bounds any single statement (including lock waits) so a stuck query cannot silently stall the
+// daemon; the supervisor's heartbeat alert then sees a failed cycle instead of an endless one.
+const statementTimeoutMs = Number.isInteger(Number(process.env.REFRESH_STATEMENT_TIMEOUT_MS)) &&
+  Number(process.env.REFRESH_STATEMENT_TIMEOUT_MS) >= 1000
+  ? Number(process.env.REFRESH_STATEMENT_TIMEOUT_MS)
+  : 300_000;
 
 if (!dryRun && !executeLive) {
   console.error(
@@ -56,45 +70,99 @@ process.once("SIGTERM", () => onSignal("SIGTERM"));
 const pool = new pg.Pool({
   connectionString: dbUrl,
   max: Math.max(4, concurrency + 2),
+  connectionTimeoutMillis: 5000,
+  statement_timeout: statementTimeoutMs,
+});
+// Without a listener, an idle-client error (e.g. database restart) would crash the process.
+pool.on("error", error => {
+  console.error(JSON.stringify({ event: "refresh_pool_error", at: new Date().toISOString(), message: error.message }));
 });
 
-try {
-  const summary = await runPriceRefreshCycle({
-    pool,
-    dryRun,
-    force,
-    ...(retailerSlug !== undefined ? { retailerSlug } : {}),
-    ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),
-    maxRetailers,
-    concurrency,
-    maxPagesPerRetailer,
-    defaultMaxRequestsPerRetailer: maxRequestsPerRetailer,
-    signal: controller.signal,
-  });
+if (daemonMode) {
+  // Supervisors restart crashed workers; each start is logged so restarts can be counted.
+  console.log(JSON.stringify({ event: "refresh_daemon_start", at: new Date().toISOString(), pid: process.pid }));
+}
 
-  console.log(
-    JSON.stringify(
-      {
-        dryRun: summary.dryRun,
-        aborted: summary.aborted,
-        recoveredExpiredJobs: summary.recoveredExpiredJobs,
-        plannedCount: summary.plannedCount,
-        enqueuedJobs: summary.enqueuedJobs,
-        reclaimedPendingJobs: summary.reclaimedPendingJobs,
-        duplicateJobsPrevented: summary.duplicateJobsPrevented,
-        processedJobs: summary.processedJobs,
-        succeededJobs: summary.succeededJobs,
-        rateLimitedJobs: summary.rateLimitedJobs,
-        pausedRetailers: summary.pausedRetailers,
-        retriedJobs: summary.retriedJobs,
-        failedJobs: summary.failedJobs,
-        planSample: summary.plan.slice(0, 20),
-        results: summary.results,
-      },
-      null,
-      2,
-    ),
-  );
+try {
+  if (daemonMode || args.includes("--cycles")) {
+    const report = await runAutomatedRefreshScheduler({
+      pool,
+      dryRun,
+      force,
+      cycles: cyclesArg,
+      ...(daemonMode ? { onCycleComplete: ({ summary, snapshot, cycle, durationMs, offersPerSecond, httpFailureRate }) => {
+        const sum = (pick: (r: (typeof summary.results)[number]) => number) => summary.results.reduce((acc, r) => acc + pick(r), 0);
+        const errorCodes: Record<string, number> = {};
+        for (const r of summary.results) if (r.errorCode) errorCodes[r.errorCode] = (errorCodes[r.errorCode] ?? 0) + 1;
+        console.log(JSON.stringify({
+          event: "refresh_cycle", at: new Date().toISOString(), cycle, durationMs, offersPerSecond, httpFailureRate,
+          processedJobs: summary.processedJobs, partialJobs: summary.partialJobs,
+          dueRetailers: summary.dueRetailersTotal, selectedRetailers: summary.plannedCount,
+          failedJobs: summary.failedJobs, rateLimitedJobs: summary.rateLimitedJobs, pausedRetailers: summary.pausedRetailers,
+          requestsSent: sum(r => r.requestsSent), failedRequests: sum(r => r.failedRequests), http304: sum(r => r.http304Count),
+          offersProcessed: sum(r => r.offersProcessed), priceHistoryWritten: sum(r => r.priceHistoryWritten),
+          unchangedSnapshotsSkipped: sum(r => r.unchangedSnapshotsSkipped), jobErrorCodes: errorCodes,
+          rssMb: Math.round(process.memoryUsage().rss / 1048576), cpuSeconds: Math.round(process.cpuUsage().user / 1e6),
+          ...snapshot,
+        }));
+      }, maxConsecutiveCycleFailures: maxConsecutiveFailures,
+      onCycleError: ({ cycle, consecutiveFailures, backoffMs, error }) => {
+        console.error(JSON.stringify({
+          event: "refresh_cycle_error", at: new Date().toISOString(), cycle, consecutiveFailures, backoffMs,
+          message: error instanceof Error ? error.message : String(error),
+        }));
+      } } : {}),
+      intervalSeconds,
+      ...(daemonMode ? { backlogIntervalSeconds } : {}),
+      ...(maxRuntimeSeconds !== undefined ? { maxRuntimeSeconds } : {}),
+      ...(retailerSlug !== undefined ? { retailerSlug } : {}),
+      ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),
+      maxRetailers,
+      concurrency,
+      maxPagesPerRetailer,
+      defaultMaxRequestsPerRetailer: maxRequestsPerRetailer,
+      signal: controller.signal,
+    });
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    const summary = await runPriceRefreshCycle({
+      pool,
+      dryRun,
+      force,
+      ...(retailerSlug !== undefined ? { retailerSlug } : {}),
+      ...(retailerSlugs !== undefined && retailerSlugs.length > 0 ? { retailerSlugs } : {}),
+      maxRetailers,
+      concurrency,
+      maxPagesPerRetailer,
+      defaultMaxRequestsPerRetailer: maxRequestsPerRetailer,
+      signal: controller.signal,
+    });
+
+    console.log(
+      JSON.stringify(
+        {
+          dryRun: summary.dryRun,
+          aborted: summary.aborted,
+          recoveredExpiredJobs: summary.recoveredExpiredJobs,
+          plannedCount: summary.plannedCount,
+          enqueuedJobs: summary.enqueuedJobs,
+          reclaimedPendingJobs: summary.reclaimedPendingJobs,
+          duplicateJobsPrevented: summary.duplicateJobsPrevented,
+          processedJobs: summary.processedJobs,
+          succeededJobs: summary.succeededJobs,
+          partialJobs: summary.partialJobs,
+          rateLimitedJobs: summary.rateLimitedJobs,
+          pausedRetailers: summary.pausedRetailers,
+          retriedJobs: summary.retriedJobs,
+          failedJobs: summary.failedJobs,
+          planSample: summary.plan.slice(0, 20),
+          results: summary.results,
+        },
+        null,
+        2,
+      ),
+    );
+  }
 } finally {
   await pool.end();
 }

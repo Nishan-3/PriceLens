@@ -16,8 +16,12 @@ const {
   recoverExpiredScrapeJobs,
 } = await import("../repositories/scrapeJobRepository.js");
 const {
+  collectSchedulerMonitoringSnapshot,
   computeJitteredBackoffSeconds,
   configureRetailerRefreshPolicy,
+  effectiveRefreshPageSize,
+  loadRetailerRefreshCandidates,
+  runAutomatedRefreshScheduler,
   runPriceRefreshCycle,
 } = await import("../services/priceRefreshScheduler.js");
 
@@ -96,6 +100,17 @@ async function setupIsolatedSchema(): Promise<void> {
       CONSTRAINT uq_catalog_scan_retailer UNIQUE (retailer_id),
       FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE RESTRICT
     );
+    CREATE TABLE ${schema}.catalog_checkpoint_pages (
+      LIKE public.catalog_checkpoint_pages INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (retailer_id, catalog_url, page_key),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
+    );
+    CREATE TABLE ${schema}.catalog_subfeed_checkpoints (
+      LIKE public.catalog_subfeed_checkpoints INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_catalog_subfeed_retailer_endpoint UNIQUE (retailer_id, endpoint_url),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
+    );
   `);
 }
 
@@ -120,6 +135,14 @@ async function seedRetailer(name: string, slug: string, intervalHours = 24): Pro
 }
 
 async function runTests(): Promise<void> {
+  // Only the adapter's step-down size is a learned retailer limit; operator/sitemap values are ignored.
+  assert.equal(effectiveRefreshPageSize(null, 250), 250);
+  assert.equal(effectiveRefreshPageSize(100, 250), 100);
+  assert.equal(effectiveRefreshPageSize(20, 250), 250);
+  assert.equal(effectiveRefreshPageSize(5, 250), 250);
+  assert.equal(effectiveRefreshPageSize(100, 50), 50);
+  console.log("PASS refresh page size ignores stale operator/sitemap values and keeps adaptive step-down");
+
   await setupIsolatedSchema();
 
   // 1. Verify jittered exponential backoff math
@@ -145,7 +168,7 @@ async function runTests(): Promise<void> {
     if (url.includes("mock-two.invalid") && mode === "rate_limit") {
       return new Response("Too Many Requests", {
         status: 429,
-        headers: { "retry-after": "120", "content-type": "text/plain" },
+        headers: { "retry-after": "7200", "content-type": "text/plain" },
       });
     }
     if (url.includes("mock-three.invalid") && mode === "access_denied") {
@@ -327,7 +350,7 @@ async function runTests(): Promise<void> {
   });
   assert.equal(rlRun.rateLimitedJobs, 1);
   assert.equal(rlRun.results[0]?.status, "RATE_LIMITED");
-  assert.ok((rlRun.results[0]?.retryDelaySeconds ?? 0) >= 120);
+  assert.ok((rlRun.results[0]?.retryDelaySeconds ?? 0) >= 7200);
   const r2State = await pool.query<{ retailer_lifecycle_status: string }>(
     `SELECT retailer_lifecycle_status FROM retailers WHERE id = $1::bigint`,
     [r2],
@@ -412,7 +435,8 @@ async function runTests(): Promise<void> {
     `UPDATE scrape_jobs SET started_at = now() - interval '2 hours', lease_expires_at = now() - interval '1 hour' WHERE id = $1::bigint`,
     [j1b.id],
   );
-  const recovered = await recoverExpiredScrapeJobs(pool);
+  assert.deepEqual(await recoverExpiredScrapeJobs(pool, { retailerId: r2 }), []);
+  const recovered = await recoverExpiredScrapeJobs(pool, { retailerId: r1 });
   assert.equal(recovered.length, 1);
   assert.equal(recovered[0]?.id, j1b.id);
   assert.equal(recovered[0]?.status, "PENDING");
@@ -432,6 +456,53 @@ async function runTests(): Promise<void> {
   assert.equal(cappedBudgetRun.results[0]?.requestsSent, 1);
   assert.equal(cappedBudgetRun.results[0]?.jobId, j1b.id);
   console.log("PASS pending retry reclamation, running job skip, lease recovery, and budget cap enforcement");
+
+  // A bounded page is progress. Retain the last complete check and resume the next page.
+  const previousComplete = (await pool.query("SELECT last_refreshed_at FROM retailers WHERE id=$1", [r1])).rows[0].last_refreshed_at;
+  mode = "initial";
+  const partial = await runPriceRefreshCycle({
+    pool, httpClient, retailerSlug: "mock-one", force: true, defaultPageSize: 1, maxPagesPerRetailer: 1,
+  });
+  assert.equal(partial.results[0]?.status, "PARTIAL");
+  assert.equal(partial.succeededJobs, 0);
+  assert.equal(partial.partialJobs, 1);
+  const progress = (await pool.query(
+    `SELECT last_refreshed_at, next_refresh_at, next_page FROM retailers r
+     JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id WHERE r.id=$1`, [r1],
+  )).rows[0];
+  assert.deepEqual(progress.last_refreshed_at, previousComplete);
+  assert.equal(progress.next_page, 2);
+  assert.ok(progress.next_refresh_at.getTime() < Date.now()+3600_000);
+  const resumed = await runPriceRefreshCycle({
+    pool, httpClient, retailerSlug: "mock-one", force: true, defaultPageSize: 1, maxPagesPerRetailer: 1,
+  });
+  assert.equal(resumed.results[0]?.status, "SUCCEEDED");
+  assert.equal(resumed.results[0]?.delistedCount, 0);
+  console.log("PASS partial refresh retains completion time and resumes next page");
+
+  await pool.query(
+    `UPDATE catalog_scan_checkpoints SET scan_status='INTERRUPTED', next_page=1251, page_size=20,
+     last_error='HTTP 400: HTTP' WHERE retailer_id=$1`, [r1],
+  );
+  const limitedPaused = await runPriceRefreshCycle({
+    pool,
+    retailerSlug: "mock-one",
+    dryRun: true,
+    force: true,
+    enableShopifySubfeeds: false,
+  });
+  assert.equal(limitedPaused.plan[0]?.action, "SKIP_PAUSED");
+  assert.equal(limitedPaused.plannedCount, 0);
+
+  const limitedSubfeeds = await runPriceRefreshCycle({
+    pool,
+    retailerSlug: "mock-one",
+    dryRun: true,
+    force: true,
+    enableShopifySubfeeds: true,
+  });
+  assert.equal(limitedSubfeeds.plan[0]?.action, "ENQUEUE");
+  assert.equal(limitedSubfeeds.plannedCount, 1);
 
   // Transaction rollback test
   await pool.query("BEGIN");
@@ -455,7 +526,109 @@ async function runTests(): Promise<void> {
   });
   assert.equal(abortedRun.aborted, true);
   assert.equal(abortedRun.processedJobs, 0);
-  console.log("PASS duplicate job prevention, concurrent claiming, rollback, and graceful shutdown");
+
+  // Overdue anti-starvation fairness & bounded automated scheduler loop monitoring.
+  const rSmallOverdue = await seedRetailer("Small Overdue Shop", "small-overdue", 24);
+  await pool.query(
+    `UPDATE retailers
+     SET country_code = 'US',
+         next_refresh_at = now() - interval '36 hours',
+         last_refreshed_at = now() - interval '72 hours'
+     WHERE id = $1::bigint`,
+    [rSmallOverdue],
+  );
+  const candidates = await loadRetailerRefreshCandidates(pool);
+  assert.equal(candidates[0]?.retailerId, rSmallOverdue);
+
+  const autoReport = await runAutomatedRefreshScheduler({
+    pool,
+    httpClient,
+    retailerSlug: "small-overdue",
+    dryRun: true,
+    force: false,
+    cycles: 2,
+    intervalSeconds: 0,
+    sleep: async () => {},
+  });
+  assert.equal(autoReport.cyclesExecuted, 2);
+  const stop = new AbortController();
+  const cycles: number[] = [];
+  const daemon = await runAutomatedRefreshScheduler({
+    pool, httpClient, dryRun: true, retailerSlug: "small-overdue",
+    intervalSeconds: 0, signal: stop.signal,
+    onCycleComplete: ({ cycle }) => {
+      cycles.push(cycle);
+      if (cycle === 2) stop.abort();
+    },
+  });
+  assert.deepEqual(cycles, [1, 2]);
+  assert.equal(daemon.aborted, true);
+  assert.equal(daemon.cycles.length, 0);
+
+  // Backlog-aware pacing: with due retailers left unselected, the shorter backlog pause applies;
+  // with no backlog the configured interval is kept.
+  await seedRetailer("Backlog Shop A", "backlog-a", 24);
+  await seedRetailer("Backlog Shop B", "backlog-b", 24);
+  const pauses: number[] = [];
+  const dueSeen: { due: number; planned: number }[] = [];
+  await runAutomatedRefreshScheduler({
+    pool, httpClient, dryRun: true, cycles: 2, maxRetailers: 1, intervalSeconds: 300, backlogIntervalSeconds: 7,
+    retailerSlugs: ["backlog-a", "backlog-b"],
+    onCycleComplete: ({ summary }) => dueSeen.push({ due: summary.dueRetailersTotal, planned: summary.plannedCount }),
+    sleep: async ms => { pauses.push(ms); },
+  });
+  assert.ok(dueSeen[0]!.due > dueSeen[0]!.planned, `fixture must have a backlog: ${JSON.stringify(dueSeen)}`);
+  assert.deepEqual(pauses, [7000]);
+  const noBacklogPauses: number[] = [];
+  await runAutomatedRefreshScheduler({
+    pool, httpClient, dryRun: true, cycles: 2, retailerSlug: "small-overdue", intervalSeconds: 300, backlogIntervalSeconds: 7,
+    sleep: async ms => { noBacklogPauses.push(ms); },
+  });
+  assert.deepEqual(noBacklogPauses, [300000]);
+  console.log("PASS backlog-aware pacing shortens the pause only while due retailers remain queued");
+
+  // Daemon failure tolerance: a transient DB failure is reported and retried; a persistent one
+  // is rethrown at the cap so the supervisor restarts the process.
+  let poolFailuresLeft = 0;
+  const flakyPool = new Proxy(pool, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if ((prop === "query" || prop === "connect") && typeof value === "function") {
+        return (...callArgs: unknown[]) => {
+          if (poolFailuresLeft > 0) {
+            poolFailuresLeft--;
+            return Promise.reject(new Error("simulated connection loss"));
+          }
+          return value.apply(target, callArgs);
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const cycleErrors: { cycle: number; consecutiveFailures: number; backoffMs: number }[] = [];
+  const backoffs: number[] = [];
+  poolFailuresLeft = 1;
+  const recoveredRun = await runAutomatedRefreshScheduler({
+    pool: flakyPool, httpClient, dryRun: true, retailerSlug: "small-overdue", cycles: 3, intervalSeconds: 0,
+    maxConsecutiveCycleFailures: 3,
+    onCycleError: ({ cycle, consecutiveFailures, backoffMs }) => cycleErrors.push({ cycle, consecutiveFailures, backoffMs }),
+    sleep: async ms => { backoffs.push(ms); },
+  });
+  assert.deepEqual(cycleErrors, [{ cycle: 1, consecutiveFailures: 1, backoffMs: 1000 }]);
+  assert.equal(recoveredRun.cyclesExecuted, 2);
+  assert.equal(backoffs[0], 1000);
+  poolFailuresLeft = Number.POSITIVE_INFINITY;
+  await assert.rejects(
+    runAutomatedRefreshScheduler({
+      pool: flakyPool, httpClient, dryRun: true, retailerSlug: "small-overdue", intervalSeconds: 0,
+      maxConsecutiveCycleFailures: 2, sleep: async () => {},
+    }),
+    /simulated connection loss/,
+  );
+  poolFailuresLeft = 0;
+  assert.ok(autoReport.lastSnapshot !== null);
+  assert.equal((await collectSchedulerMonitoringSnapshot(pool)).expiredRunningLeases, 0);
+  console.log("PASS duplicate job prevention, concurrent claiming, rollback, fairness, and graceful shutdown");
 
   void j2;
 }

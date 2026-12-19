@@ -222,6 +222,9 @@ export function classifyCategory(
     tags.some(t => /^event:/i.test(t)) ||
     /\b(release\s+event|prerelease\s+event|draft\s+series|mahjong\s+experience|tournament\s+entry|league\s+cup|league\s+challenge|event\s+ticket)\b/i.test(
       combined,
+    ) ||
+    /\b(funko\s*pop|youtooz|chronograph\s*watch|diver-style\s*watch|stainless\s*steel.*watch|vinyl\s*figure|gift\s*certificate|dungeon\s*crawl\s*classics|box\s*break|group\s*break|break\s*spot|headgear\s*classics|apple\s*ii|colecovision)\b/i.test(
+      combined,
     )
   ) {
     return "UNKNOWN";
@@ -235,8 +238,23 @@ export function classifyCategory(
     return "ACCESSORY";
   }
 
+  const hasStrongSingleEvidence =
+    meta.cardTypeAttr !== null ||
+    meta.table.size > 0 ||
+    /\bsingles?\b/i.test(product.product_type ?? "") ||
+    tags.some(t => /^singles?$/i.test(t) || /single$/i.test(t)) ||
+    /\b\d{1,4}\/\d{1,4}\b/.test(titleWithoutDates) ||
+    /\s\/\/\s/.test(titleWithoutDates) ||
+    /\[(?:[A-Z0-9]{2,6}-[A-Z]{0,3}\d{3,4}|[A-Z]{2,5}\d{3,4}|[A-Z]{2,5}\d{1,3}\s*-\s*[A-Z]{2,5}\d{1,3}-\d{1,4})\]/i.test(titleWithoutDates) ||
+    /\((?:[A-Z]{2,5}\d{2,4}|[A-Z0-9]{2,5}-[A-Z0-9]{2,5})\)/i.test(titleWithoutDates) ||
+    /\[(?:starter|blitz|armory|theme)\s*deck\b|\((?:[^)]*\b(?:starter|blitz|armory|theme)\s*deck\b|intro\s*pack|theme\s*deck\s+exclusive|(?:staff\s+)?prerelease(?:\s+(?:staff|promo))?)\)|\[(?:\d{4}\s+)?(?:gift|collection)\s+box\]/i.test(titleWithoutDates) ||
+    /\b(near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|rookie\s*card|\brc\b|common|uncommon|super\s+rare|ultra\s+rare|secret\s+rare|rainbow\s+foil|cold\s+foil|full\s+art|alternate\s+art|alt\s+art)\b/i.test(
+      `${variantText} ${product.title}`,
+    );
+
   if (
-    /\b(booster\s*box|booster\s*pack|booster\s*bundle|elite\s*trainer\s*box|\betb\b|scene\s*box|(?:league\s*)?battle\s*deck|starter\s*deck|structure\s*deck|theme\s*deck|commander\s*deck|challenger\s*deck|blitz\s*deck|armory\s*deck|event\s*deck|intro\s*pack|collector\s*booster|play\s*booster|draft\s*booster|prerelease(?:\s+(?:kit|pack|box))?|build\s*(?:&|and)\s*battle|collection\s*box|gift\s*box|blister|hobby\s*box|blaster\s*box|mega\s*box|value\s*box|fat\s*pack|sealed|display\s*box|case\b|tin\b)\b/i.test(
+    !hasStrongSingleEvidence &&
+    /\b(booster\s*box|booster\s*pack|booster\s*bundle|elite\s*trainer\s*box|\betb\b|scene\s*box|(?:league\s*)?battle\s*deck|starter\s*deck|structure\s*deck|theme\s*deck|commander\s*deck|challenger\s*deck|blitz\s*deck|armory\s*deck|event\s*deck|intro\s*pack|collector\s*booster|play\s*booster|draft\s*booster|prerelease\s+(?:kit|pack|box)|build\s*(?:&|and)\s*battle|collection\s*box|gift\s*box|blister|hobby\s*box|blaster\s*box|mega\s*box|value\s*box|fat\s*pack|sealed|display\s*box|(?:booster|sealed|display)\s+case\b|(?:collector|pok[eé]mon|tcg|mini|pok[eé]\s*ball)\s+tin\b)\b/i.test(
       combined,
     )
   ) {
@@ -244,16 +262,9 @@ export function classifyCategory(
   }
 
   if (
-    meta.cardTypeAttr !== null ||
-    meta.table.size > 0 ||
-    /\bsingles?\b/i.test(product.product_type ?? "") ||
-    tags.some(t => /^singles?$/i.test(t) || /single$/i.test(t)) ||
-    /\b\d{1,4}\/\d{1,4}\b/.test(titleWithoutDates) ||
+    hasStrongSingleEvidence ||
     /\b([A-Z]{2,5}\d{0,3}-\d{1,4}|[A-Z]{2,5}\d{3,4})\b/i.test(titleWithoutDates) ||
-    /(?:^|\s)#[A-Z0-9]{1,6}\b/i.test(titleWithoutDates) ||
-    /\b(near\s*mint|lightly\s*played|moderately\s*played|heavily\s*played|damaged|rookie\s*card|\brc\b)\b/i.test(
-      `${variantText} ${product.title}`,
-    )
+    /(?:^|\s)#[A-Z0-9]{1,6}\b/i.test(titleWithoutDates)
   ) {
     return "SINGLE";
   }
@@ -563,7 +574,7 @@ function parseLanguage(
 }
 
 function isBracketCollectorCode(value: string): boolean {
-  return /^(?:[A-Z]{2,6}-[A-Z]{0,3}\d{1,4}|[A-Z]{2,5}\d{3,4})$/.test(value.trim().toUpperCase());
+  return /^(?:[A-Z0-9]{2,6}-[A-Z]{0,3}\d{1,4}|[A-Z]{2,5}\d{3,4})$/.test(value.trim().toUpperCase());
 }
 
 function parseSetAndNumber(
@@ -593,9 +604,13 @@ function parseSetAndNumber(
   let collectorNumber = tableNum;
   const bracketMatches = [...product.title.matchAll(/\[([^\]]+)\]/g)].map(m => m[1]?.trim() ?? "").filter(Boolean);
   for (const bracket of bracketMatches) {
-    if (isBracketCollectorCode(bracket)) {
+    const dualMatch = bracket.match(/^([A-Z]{2,5}\d{1,3})\s*-\s*([A-Z]{2,5}\d{1,3}-\d{1,4})$/i);
+    if (dualMatch?.[1] && dualMatch[2]) {
+      if (!setCode) setCode = dualMatch[1].toUpperCase();
+      collectorNumber ??= dualMatch[2].toUpperCase();
+    } else if (isBracketCollectorCode(bracket)) {
       collectorNumber ??= bracket.toUpperCase();
-      const prefix = bracket.match(/^([A-Z]{2,6})(?:-|(?=\d))/)?.[1];
+      const prefix = bracket.match(/^(?=[A-Z0-9]*[A-Z])([A-Z0-9]{2,6})(?:-|(?=\d))/)?.[1];
       if (!setCode && prefix) setCode = prefix.toUpperCase();
     } else if (!setName) {
       setName = bracket;
@@ -605,11 +620,20 @@ function parseSetAndNumber(
   if (!setName) {
     const parens = [...product.title.matchAll(/\(([^)]+)\)/g)].map(m => m[1]?.trim() ?? "").filter(Boolean);
     for (const p of parens) {
-      if (!/^\d{1,4}(?:\/\d{1,4})?$/.test(p) && !/^[A-Z0-9]{2,6}$/.test(p) && !/^(Red|Yellow|Blue|Enchanted|Alternate Art|Showcase|Foil|Galaxy Foil)$/i.test(p)) {
+      if (
+        !/^\d{1,4}(?:\/\d{1,4})?$/.test(p) &&
+        !/^[A-Z0-9]{2,6}$/.test(p) &&
+        !/^(Red|Yellow|Blue|Enchanted|Alternate Art|Alt Art|Showcase|Borderless|Extended Art|Full Art|Foil|Galaxy Foil|Prerelease|Staff Prerelease|Prerelease Staff|Intro Pack|Theme Deck Exclusive|SP|TR|Manga|Parallel|AA|Reprint|Misprint|Unlimited Misprint|1st Edition|Unlimited|Promo|Promotional)$/i.test(p)
+      ) {
         setName = p;
         break;
       }
     }
+  }
+
+  if (!setName) {
+    const dashPromo = product.title.match(/\s-\s(WoTC Promo|Black Star Promo)\b/i);
+    if (dashPromo?.[1]) setName = dashPromo[1];
   }
 
   if (!setCode) {
@@ -670,6 +694,22 @@ function parseSetAndNumber(
     setCode = skuMeta.setCode;
   }
 
+  // Disambiguate shared reprint/era codes so DB canonical identity keys never collapse distinct sets.
+  if (setName && /^the\s+list$/i.test(setName)) {
+    setCode = "PLST";
+  } else if (setCode && /^(?:LIST|PLIST)$/i.test(setCode) && !setName) {
+    setCode = "PLST";
+    setName = "The List";
+  } else if (setName && /^mystery\s+booster$/i.test(setName)) {
+    setCode = "MB1";
+  } else if (setName && /^mystery\s+booster\s+2$/i.test(setName)) {
+    setCode = "MB2";
+  } else if (setName && /^xy\s+trainer\s+kit\b.*\blatias\b/i.test(setName)) {
+    setCode = "XY-TK-LATIAS";
+  } else if (setName && /^xy\s+trainer\s+kit\b.*\blatios\b/i.test(setName)) {
+    setCode = "XY-TK-LATIOS";
+  }
+
   const cleanedName = product.title
     .replace(/\[[^\]]*\]/g, " ")
     .replace(/\(\s*\d{1,4}(?:\/\d{1,4})?\s*\)/g, " ")
@@ -705,7 +745,7 @@ function parseUniversalAttributes(
 
   const artMatch = title.match(
     /\b(Alternate\s+Art|Alt\s+Art|Full\s+Art|Borderless|Extended\s+Art|Showcase|Enchanted|Illustration\s+Rare|Special\s+Illustration\s+Rare)\b/i,
-  );
+  ) ?? title.match(/\(\s*(SP|TR|Manga|Parallel|AA)\s*\)/i);
   const artworkVariant = artMatch?.[1] ?? null;
   const editionMatch = title.match(/\b(1st\s+Edition|Unlimited|Limited\s+Edition)\b/i);
   const edition = editionMatch?.[1] ?? null;
@@ -990,13 +1030,25 @@ export function recoverPendingListingAttributes(row: {
         ? (row.cardCondition && row.cardCondition !== "UNKNOWN" ? row.cardCondition : parseCondition(row.title))
         : null;
 
+  const effectiveSetName = row.setName ?? parsedCard.setName;
+  const disambiguatedSetCode =
+    effectiveSetName && /^the\s+list$/i.test(effectiveSetName)
+      ? "PLST"
+      : effectiveSetName && /^mystery\s+booster$/i.test(effectiveSetName)
+        ? "MB1"
+        : effectiveSetName && /^mystery\s+booster\s+2$/i.test(effectiveSetName)
+          ? "MB2"
+          : parsedCard.setCode && /^(?:PLST|MB1|MB2|XY-TK-LATIAS|XY-TK-LATIOS)$/.test(parsedCard.setCode)
+            ? parsedCard.setCode
+            : null;
+
   return {
     collectibleDomain: franchise.collectibleDomain,
     game,
     category,
     cardName: parsedCard.cardName ?? row.title,
-    setCode: row.setCode ?? parsedCard.setCode,
-    setName: row.setName ?? parsedCard.setName,
+    setCode: disambiguatedSetCode ?? row.setCode ?? parsedCard.setCode,
+    setName: effectiveSetName,
     collectorNumber: row.collectorNumber ?? parsedCard.collectorNumber,
     language,
     finish,

@@ -5,8 +5,12 @@ import {
   type PlatformType,
 } from "../ingestion/platformDetector.js";
 import type { RetailerDirectoryEntry } from "../ingestion/retailerDirectory.js";
-import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
-import { runRetailerCatalogIngestion, type CatalogRunOutcome } from "../ingestion/tcgCatalogRunner.js";
+import { SHOPIFY_STEP_DOWN_PAGE_SIZE, ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
+import {
+  runRetailerCatalogIngestion,
+  runShopifyCollectionSubfeedsIngestion,
+  type CatalogRunOutcome,
+} from "../ingestion/tcgCatalogRunner.js";
 import {
   PoliteHttpClient,
   RequestBudget,
@@ -56,6 +60,8 @@ export interface RetailerRefreshCandidate {
   consecutiveFailures: number;
   refreshMaxRequests: number | null;
   refreshMaxConcurrency: number;
+  paginationLimitReached: boolean;
+  hasDueSubfeeds: boolean;
   hasRunningJob: boolean;
   pendingJobId: string | null;
   pendingJobScheduledAt: Date | null;
@@ -98,11 +104,14 @@ export interface PriceRefreshCycleSummary {
   aborted: boolean;
   recoveredExpiredJobs: number;
   plannedCount: number;
+  /** Retailers due this cycle before the maxRetailers cut-off; above plannedCount means a backlog. */
+  dueRetailersTotal: number;
   enqueuedJobs: number;
   reclaimedPendingJobs: number;
   duplicateJobsPrevented: number;
   processedJobs: number;
   succeededJobs: number;
+  partialJobs: number;
   rateLimitedJobs: number;
   pausedRetailers: number;
   retriedJobs: number;
@@ -126,6 +135,7 @@ export interface PriceRefreshSchedulerOptions {
   defaultPageSize?: number;
   defaultRefreshIntervalHours?: number;
   defaultMaxRequestsPerRetailer?: number;
+  enableShopifySubfeeds?: boolean;
   leaseSeconds?: number;
   accessDenialPauseHours?: number;
   retryBaseSeconds?: number;
@@ -141,6 +151,16 @@ export interface RetailerRefreshPolicyUpdate {
   refreshMaxRequests?: number | null;
   refreshMaxConcurrency?: number;
   clearPause?: boolean;
+}
+
+/**
+ * Page size for a scheduled refresh. Only the adapter's step-down size is a learned retailer limit;
+ * smaller stored values came from operator flags or sitemap URL budgets and would otherwise shrink
+ * every later scan (36 Shopify retailers were stuck at 20 products per request).
+ */
+export function effectiveRefreshPageSize(storedPageSize: number | null, defaultPageSize: number): number {
+  const learned = storedPageSize === SHOPIFY_STEP_DOWN_PAGE_SIZE ? storedPageSize : null;
+  return Math.min(learned ?? defaultPageSize, defaultPageSize);
 }
 
 export function computeJitteredBackoffSeconds(
@@ -225,6 +245,9 @@ export async function loadRetailerRefreshCandidates(
     conditions.push(`r.slug = ANY($${params.length}::text[])`);
   }
 
+  const hasSubfeedsTable = Boolean(
+    (await db.query<{ ok: boolean }>(`SELECT to_regclass('catalog_subfeed_checkpoints') IS NOT NULL AS ok`)).rows[0]?.ok,
+  );
   const { rows } = await db.query<{
     retailer_id: string;
     name: string;
@@ -247,12 +270,39 @@ export async function loadRetailerRefreshCandidates(
     consecutive_failures: number;
     refresh_max_requests: number | null;
     refresh_max_concurrency: number;
+    pagination_limit_reached: boolean;
+    has_due_subfeeds: boolean;
     has_running_job: boolean;
     pending_job_id: string | null;
     pending_job_scheduled_at: Date | null;
     pending_job_next_attempt_at: Date | null;
   }>(
-    `SELECT
+    `WITH scope AS MATERIALIZED (
+       SELECT r.* FROM retailers r WHERE ${conditions.join(" AND ")}
+     ), stale AS MATERIALIZED (
+       SELECT l.retailer_id, l.variant_id, l.card_condition, l.is_graded, l.grading_company, l.grade
+       FROM listings l JOIN scope r ON r.id = l.retailer_id
+       WHERE r.country_code = 'US' AND l.listing_domain = 'TCG' AND l.is_active
+         AND l.latest_currency = 'USD' AND l.latest_in_stock AND l.latest_price_cents > 0
+         AND coalesce(l.available_quantity, 1) > 0
+         AND (l.last_checked_at IS NULL OR l.last_checked_at < now() - interval '24 hours')
+     ), overlap AS (
+       SELECT variant_id, card_condition, is_graded, grading_company, grade
+       FROM stale WHERE variant_id IS NOT NULL GROUP BY 1,2,3,4,5
+       HAVING count(DISTINCT retailer_id) > 1
+     ), demand AS (
+       SELECT s.retailer_id, count(*) stock, count(o.variant_id) competing
+       FROM stale s LEFT JOIN overlap o ON o.variant_id = s.variant_id
+         AND o.card_condition IS NOT DISTINCT FROM s.card_condition AND o.is_graded = s.is_graded
+         AND o.grading_company IS NOT DISTINCT FROM s.grading_company AND o.grade IS NOT DISTINCT FROM s.grade
+       GROUP BY s.retailer_id
+     ), changes AS (
+       SELECT retailer_id, count(*) changed FROM (
+         SELECT ph.retailer_id, ph.listing_id FROM price_history ph JOIN scope r ON r.id=ph.retailer_id
+         WHERE r.country_code='US' AND ph.currency='USD' AND ph.observed_at >= now()-interval '7 days'
+         GROUP BY ph.retailer_id, ph.listing_id HAVING min(ph.price_cents) < max(ph.price_cents)
+       ) changed_listings GROUP BY retailer_id
+     ) SELECT
        r.id::text AS retailer_id,
        r.name,
        r.slug,
@@ -265,7 +315,19 @@ export async function loadRetailerRefreshCandidates(
        r.discovery_endpoint,
        r.discovery_currency,
        r.discovery_reason,
-       r.preferred_page_size,
+       coalesce(c.page_size, r.preferred_page_size) AS preferred_page_size,
+       coalesce(c.scan_status='INTERRUPTED' AND c.next_cursor IS NULL
+         AND c.catalog_url LIKE '%products.json%' AND (c.next_page::bigint-1)*c.page_size >= 25000
+         AND c.last_error LIKE 'HTTP 400%', false) AS pagination_limit_reached,
+       ${hasSubfeedsTable
+         ? `EXISTS (
+             SELECT 1 FROM catalog_subfeed_checkpoints sf
+             WHERE sf.retailer_id = r.id
+               AND (sf.scan_status IN ('PENDING', 'IN_PROGRESS', 'CAPPED')
+                 OR (sf.scan_status = 'INTERRUPTED' AND (sf.fits_under_25k_limit OR coalesce(sf.last_error, '') NOT LIKE '%HTTP 400%'))
+                 OR (sf.scan_status IN ('EXHAUSTED', 'EMPTY') AND (sf.last_synced_at IS NULL OR sf.last_synced_at < now() - (r.refresh_interval_hours * interval '1 hour'))))
+           ) OR NOT EXISTS (SELECT 1 FROM catalog_subfeed_checkpoints sf WHERE sf.retailer_id = r.id)`
+         : "FALSE"} AS has_due_subfeeds,
        r.retailer_lifecycle_status,
        r.refresh_interval_hours,
        r.last_refreshed_at,
@@ -281,18 +343,24 @@ export async function loadRetailerRefreshCandidates(
        pj.id::text AS pending_job_id,
        pj.scheduled_at AS pending_job_scheduled_at,
        pj.next_attempt_at AS pending_job_next_attempt_at
-     FROM retailers r
+     FROM scope r
+     LEFT JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id AND c.catalog_url=r.discovery_endpoint
+     LEFT JOIN demand d ON d.retailer_id=r.id
+     LEFT JOIN changes ch ON ch.retailer_id=r.id
      LEFT JOIN LATERAL (
        SELECT j.id, j.scheduled_at, j.next_attempt_at
        FROM scrape_jobs j
        WHERE j.retailer_id = r.id
-         AND j.status = 'PENDING'
+         AND j.target_url = r.discovery_endpoint AND j.status = 'PENDING'
          AND j.attempt_count < j.max_attempts
        ORDER BY j.next_attempt_at ASC, j.id ASC
        LIMIT 1
      ) pj ON TRUE
-     WHERE ${conditions.join(" AND ")}
-     ORDER BY r.next_refresh_at ASC NULLS FIRST, r.id ASC`,
+     ORDER BY (r.country_code='US') DESC,
+       (coalesce(r.next_refresh_at, c.updated_at, r.created_at) <= now() - (r.refresh_interval_hours * interval '1 hour')) DESC,
+       date_trunc('hour', coalesce(r.next_refresh_at, c.updated_at, r.created_at)) ASC,
+       r.last_refreshed_at ASC NULLS FIRST,
+       coalesce(d.stock,0) DESC, coalesce(d.competing,0) DESC, coalesce(ch.changed,0) DESC, r.id ASC`,
     params,
   );
 
@@ -318,6 +386,8 @@ export async function loadRetailerRefreshCandidates(
     consecutiveFailures: row.consecutive_failures,
     refreshMaxRequests: row.refresh_max_requests,
     refreshMaxConcurrency: row.refresh_max_concurrency,
+    paginationLimitReached: row.pagination_limit_reached,
+    hasDueSubfeeds: row.has_due_subfeeds,
     hasRunningJob: row.has_running_job,
     pendingJobId: row.pending_job_id,
     pendingJobScheduledAt: row.pending_job_scheduled_at,
@@ -364,6 +434,7 @@ function evaluateCandidatePlan(
   candidate: RetailerRefreshCandidate,
   now: Date,
   force: boolean,
+  enableShopifySubfeeds = true,
 ): RefreshPlanEntry {
   const targetUrl = candidate.discoveryEndpoint ?? candidate.feedUrl ?? candidate.catalogUrl ?? candidate.baseUrl;
 
@@ -380,7 +451,7 @@ function evaluateCandidatePlan(
     };
   }
 
-  if (!force && candidate.refreshPausedUntil && candidate.refreshPausedUntil > now) {
+  if (candidate.refreshPausedUntil && candidate.refreshPausedUntil > now) {
     return {
       retailerId: candidate.retailerId,
       slug: candidate.slug,
@@ -393,7 +464,7 @@ function evaluateCandidatePlan(
     };
   }
 
-  if (!force && candidate.retailerLifecycleStatus === "REQUIRES_AUTHORIZED_ACCESS") {
+  if (candidate.retailerLifecycleStatus === "REQUIRES_AUTHORIZED_ACCESS") {
     return {
       retailerId: candidate.retailerId,
       slug: candidate.slug,
@@ -414,6 +485,19 @@ function evaluateCandidatePlan(
       targetUrl,
       action: "SKIP_NOT_INDEXABLE",
       reason: `Discovery status is ${candidate.discoveryStatus}`,
+      refreshIntervalHours: candidate.refreshIntervalHours,
+      nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
+    };
+  }
+
+  if (candidate.paginationLimitReached && (!enableShopifySubfeeds || !candidate.hasDueSubfeeds)) {
+    return {
+      retailerId: candidate.retailerId,
+      slug: candidate.slug,
+      name: candidate.name,
+      targetUrl,
+      action: "SKIP_PAUSED",
+      reason: "Shopify rejected this checkpoint at its pagination depth limit",
       refreshIntervalHours: candidate.refreshIntervalHours,
       nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
     };
@@ -446,7 +530,34 @@ function evaluateCandidatePlan(
       name: candidate.name,
       targetUrl: candidate.discoveryEndpoint,
       action: "RECLAIM_PENDING",
-      reason: `Reclaiming due pending job ${candidate.pendingJobId}`,
+      reason: candidate.paginationLimitReached
+        ? `Reclaiming due pending job ${candidate.pendingJobId} for Shopify sub-feeds`
+        : `Reclaiming due pending job ${candidate.pendingJobId}`,
+      refreshIntervalHours: candidate.refreshIntervalHours,
+      nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
+    };
+  }
+
+  if (candidate.paginationLimitReached) {
+    if (!force && candidate.nextRefreshAt && candidate.nextRefreshAt > now) {
+      return {
+        retailerId: candidate.retailerId,
+        slug: candidate.slug,
+        name: candidate.name,
+        targetUrl,
+        action: "SKIP_NOT_DUE",
+        reason: `Next sub-feed refresh scheduled at ${candidate.nextRefreshAt.toISOString()}`,
+        refreshIntervalHours: candidate.refreshIntervalHours,
+        nextRefreshAt: candidate.nextRefreshAt.toISOString(),
+      };
+    }
+    return {
+      retailerId: candidate.retailerId,
+      slug: candidate.slug,
+      name: candidate.name,
+      targetUrl,
+      action: "ENQUEUE",
+      reason: "Shopify 25k limit reached; discovering or resuming collection sub-feeds",
       refreshIntervalHours: candidate.refreshIntervalHours,
       nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
     };
@@ -519,8 +630,8 @@ export async function runPriceRefreshCycle(
 
   // 1. Recover expired leases safely before planning or claiming new work.
   let recoveredExpiredJobs = 0;
-  if (!dryRun) {
-    const recovered = await recoverExpiredScrapeJobs(pool);
+  if (!dryRun && !options.signal?.aborted) {
+    const recovered = await recoverExpiredScrapeJobs(pool, options);
     recoveredExpiredJobs = recovered.length;
   }
 
@@ -531,11 +642,11 @@ export async function runPriceRefreshCycle(
     retailerSlugs: options.retailerSlugs,
   });
 
+  const enableShopifySubfeeds = options.enableShopifySubfeeds !== false;
   const now = nowFn();
-  const fullPlan = candidates.map(c => evaluateCandidatePlan(c, now, force));
-  const dueEntries = fullPlan
-    .filter(p => p.action === "ENQUEUE" || p.action === "RECLAIM_PENDING")
-    .slice(0, maxRetailers);
+  const fullPlan = candidates.map(c => evaluateCandidatePlan(c, now, force, enableShopifySubfeeds));
+  const allDueEntries = fullPlan.filter(p => p.action === "ENQUEUE" || p.action === "RECLAIM_PENDING");
+  const dueEntries = allDueEntries.slice(0, maxRetailers);
   const candidateById = new Map(candidates.map(c => [c.retailerId, c]));
 
   const summary: PriceRefreshCycleSummary = {
@@ -543,11 +654,13 @@ export async function runPriceRefreshCycle(
     aborted: Boolean(options.signal?.aborted),
     recoveredExpiredJobs,
     plannedCount: dueEntries.length,
+    dueRetailersTotal: allDueEntries.length,
     enqueuedJobs: 0,
     reclaimedPendingJobs: 0,
     duplicateJobsPrevented: 0,
     processedJobs: 0,
     succeededJobs: 0,
+    partialJobs: 0,
     rateLimitedJobs: 0,
     pausedRetailers: 0,
     retriedJobs: 0,
@@ -617,8 +730,7 @@ export async function runPriceRefreshCycle(
     } catch (error) {
       if (error instanceof DuplicateScrapeJobError) {
         summary.duplicateJobsPrevented++;
-        // If a due PENDING job exists from a concurrent enqueue, claimNextScrapeJob will still safely fence it.
-        workQueue.push({ jobId: null, candidate });
+        // The enqueuing worker owns this attempt. A later cycle can reclaim a due retry.
         continue;
       }
       throw error;
@@ -704,9 +816,11 @@ export async function runPriceRefreshCycle(
         attemptCount: claim.attemptCount,
       };
       const renewIntervalMs = Math.max(5_000, Math.floor((leaseSeconds * 1000) / 3));
+      const leaseAbort = new AbortController();
+      const signal = options.signal ? AbortSignal.any([leaseAbort.signal, options.signal]) : leaseAbort.signal;
       const leaseTimer = setInterval(() => {
-        void renewScrapeJobLease({ ...ownership, leaseSeconds }, pool).catch(() => {
-          // Ownership loss or shutdown will be observed when finalizing the job.
+        void renewScrapeJobLease({ ...ownership, leaseSeconds }, pool).catch((error: unknown) => {
+          leaseAbort.abort(error);
         });
       }, renewIntervalMs);
       leaseTimer.unref();
@@ -715,29 +829,130 @@ export async function runPriceRefreshCycle(
       const scopedHttp = baseHttpClient.createScopedClient({
         maxConcurrentPerHost: Math.min(candidate.refreshMaxConcurrency, concurrency),
         requestBudget: budget,
-        ...(options.signal ? { signal: options.signal } : {}),
+        signal,
       });
 
       try {
         const shopify = new ShopifyAdapter(scopedHttp);
+
+        if (candidate.paginationLimitReached && enableShopifySubfeeds) {
+          const originUrl = candidate.baseUrl ?? candidate.discoveryEndpoint ?? entry.homepageUrl;
+          const subRes = await runShopifyCollectionSubfeedsIngestion(entry, scopedHttp, shopify, {
+            retailerId: candidate.retailerId,
+            originUrl,
+            ...(candidate.discoveryEndpoint ? { primaryEndpointUrl: candidate.discoveryEndpoint } : {}),
+            currency: candidate.discoveryCurrency,
+            pool,
+            workerId: claim.workerId,
+            pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize),
+            maxPagesPerSubfeed: maxPagesPerRetailer,
+            refreshIntervalHours: candidate.refreshIntervalHours,
+            extractedAt: nowFn().toISOString(),
+            signal,
+          });
+          const subHttp = scopedHttp.getMetrics();
+          if (subRes.blockedByAccessRestriction) {
+            const pausedUntilDate = new Date(nowFn().getTime() + accessDenialPauseHours * 3_600_000);
+            await failScrapeJobTerminal(
+              { ...ownership, errorMessage: subRes.errorMessage ?? "Access denied during sub-feed refresh" },
+              pool,
+            );
+            await pool.query(
+              `UPDATE retailers
+               SET refresh_paused_until = $2::timestamptz, next_refresh_at = $2::timestamptz,
+                   consecutive_failures = consecutive_failures + 1, last_refresh_error = $3,
+                   retailer_lifecycle_status = 'REQUIRES_AUTHORIZED_ACCESS', updated_at = clock_timestamp()
+               WHERE id = $1::bigint`,
+              [candidate.retailerId, pausedUntilDate.toISOString(), subRes.errorMessage ?? "Access denied"],
+            );
+            return {
+              retailerId: candidate.retailerId, slug: candidate.slug, jobId: claim.id,
+              status: "PAUSED_ACCESS_DENIED", pagesFetched: subRes.pagesFetched,
+              notModifiedPages: subRes.notModifiedPages, requestsSent: subHttp.requestsSent,
+              http304Count: subHttp.responses304, failedRequests: subHttp.failedRequests,
+              offersProcessed: subRes.offersProcessedCount,
+              priceHistoryWritten: subRes.persistence.priceHistoryWritten,
+              unchangedSnapshotsSkipped: subRes.persistence.unchangedSnapshotsSkipped,
+              delistedCount: 0, retryDelaySeconds: null,
+              pausedUntil: pausedUntilDate.toISOString(),
+              errorCode: subRes.errorCode, errorMessage: subRes.errorMessage,
+            };
+          }
+          if (subRes.errorCode === "RATE_LIMITED" || (subRes.retryAfterMs ?? 0) > 0) {
+            const backoffSeconds = computeJitteredBackoffSeconds(
+              claim.attemptCount, retryBaseSeconds, retryMaxSeconds, retryJitterRatio, randomFn,
+            );
+            const delaySeconds = Math.max(backoffSeconds, subRes.retryAfterMs ? Math.ceil(subRes.retryAfterMs / 1000) : 0);
+            const updatedJob = await failScrapeJobWithDelay(
+              { ...ownership, errorMessage: subRes.errorMessage ?? "HTTP 429 rate limited", retryDelaySeconds: delaySeconds },
+              pool,
+            );
+            await pool.query(
+              `UPDATE retailers
+               SET next_refresh_at = $4::timestamptz + ($2::int * interval '1 second'),
+                   consecutive_failures = consecutive_failures + 1, last_refresh_error = $3,
+                   retailer_lifecycle_status = 'RATE_LIMITED', updated_at = clock_timestamp()
+               WHERE id = $1::bigint`,
+              [candidate.retailerId, delaySeconds, subRes.errorMessage ?? "HTTP 429 rate limited", nowFn().toISOString()],
+            );
+            return {
+              retailerId: candidate.retailerId, slug: candidate.slug, jobId: claim.id,
+              status: updatedJob.status === "FAILED" ? "FAILED" : "RATE_LIMITED",
+              pagesFetched: subRes.pagesFetched, notModifiedPages: subRes.notModifiedPages,
+              requestsSent: subHttp.requestsSent, http304Count: subHttp.responses304,
+              failedRequests: subHttp.failedRequests, offersProcessed: subRes.offersProcessedCount,
+              priceHistoryWritten: subRes.persistence.priceHistoryWritten,
+              unchangedSnapshotsSkipped: subRes.persistence.unchangedSnapshotsSkipped,
+              delistedCount: 0, retryDelaySeconds: delaySeconds, pausedUntil: null,
+              errorCode: subRes.errorCode, errorMessage: subRes.errorMessage,
+            };
+          }
+
+          await completeScrapeJob(ownership, pool);
+          const intervalHours = candidate.refreshIntervalHours ?? options.defaultRefreshIntervalHours ?? DEFAULT_REFRESH_INTERVAL_HOURS;
+          const isPartial = !subRes.allSubfeedsExhausted;
+          const completedAtIso = nowFn().toISOString();
+          await pool.query(
+            `UPDATE retailers
+             SET last_refreshed_at = CASE WHEN $4 THEN last_refreshed_at ELSE $3::timestamptz END,
+                 next_refresh_at = $3::timestamptz + CASE WHEN $4 THEN interval '5 minutes' ELSE $2::int * interval '1 hour' END,
+                 refresh_paused_until = NULL, consecutive_failures = 0, last_refresh_error = NULL,
+                 retailer_lifecycle_status = CASE WHEN $4 THEN 'PARTIAL' ELSE 'COMPLETED' END,
+                 updated_at = clock_timestamp()
+             WHERE id = $1::bigint`,
+            [candidate.retailerId, intervalHours, completedAtIso, isPartial],
+          );
+          return {
+            retailerId: candidate.retailerId, slug: candidate.slug, jobId: claim.id,
+            status: isPartial ? "PARTIAL" : "SUCCEEDED",
+            pagesFetched: subRes.pagesFetched, notModifiedPages: subRes.notModifiedPages,
+            requestsSent: subHttp.requestsSent, http304Count: subHttp.responses304,
+            failedRequests: subHttp.failedRequests, offersProcessed: subRes.offersProcessedCount,
+            priceHistoryWritten: subRes.persistence.priceHistoryWritten,
+            unchangedSnapshotsSkipped: subRes.persistence.unchangedSnapshotsSkipped,
+            delistedCount: 0, retryDelaySeconds: null, pausedUntil: null,
+            errorCode: subRes.errorCode, errorMessage: subRes.errorMessage,
+          };
+        }
 
         const outcome = await runRetailerCatalogIngestion(entry, scopedHttp, shopify, {
           retailerId: candidate.retailerId,
           cachedDiscovery: toCachedDiscovery(candidate),
           skipDiscoveryIfCached: true,
           maxPages: maxPagesPerRetailer,
-          pageSize: Math.min(candidate.preferredPageSize ?? defaultPageSize, defaultPageSize),
+          pageSize: effectiveRefreshPageSize(candidate.preferredPageSize, defaultPageSize),
+          preserveExistingInventory: true,
           collectOffers: false,
           extractedAt: nowFn().toISOString(),
           pool,
           workerId: claim.workerId,
-          ...(options.signal ? { signal: options.signal } : {}),
+          signal,
         });
 
         const httpMetrics = scopedHttp.getMetrics();
         const requestsSent = httpMetrics.requestsSent;
         const http304Count = httpMetrics.responses304;
-        const failedRequests = httpMetrics.blockedErrors + httpMetrics.transientErrors;
+        const failedRequests = httpMetrics.failedRequests;
 
         const errorCode = outcome.errorCode ?? null;
         if (isAccessDenialOutcome(outcome)) {
@@ -781,7 +996,7 @@ export async function runPriceRefreshCycle(
           };
         }
 
-        if (errorCode === "RATE_LIMITED") {
+        if (errorCode === "RATE_LIMITED" || (outcome.retryAfterMs ?? 0) > 0) {
           const backoffSeconds = computeJitteredBackoffSeconds(
             claim.attemptCount,
             retryBaseSeconds,
@@ -892,22 +1107,22 @@ export async function runPriceRefreshCycle(
         }
 
         await completeScrapeJob(ownership, pool);
-        const intervalHours =
-          options.defaultRefreshIntervalHours ?? candidate.refreshIntervalHours ?? DEFAULT_REFRESH_INTERVAL_HOURS;
+        const intervalHours = candidate.refreshIntervalHours ?? options.defaultRefreshIntervalHours ?? DEFAULT_REFRESH_INTERVAL_HOURS;
+        const isPartial = outcome.paginationStatus === "CAPPED" || errorCode === "BUDGET_EXCEEDED";
         const completedAtIso = nowFn().toISOString();
         await pool.query(
           `UPDATE retailers
-           SET last_refreshed_at = $3::timestamptz,
-               next_refresh_at = $3::timestamptz + ($2::int * interval '1 hour'),
+           SET last_refreshed_at = CASE WHEN $4 THEN last_refreshed_at ELSE $3::timestamptz END,
+               next_refresh_at = $3::timestamptz + CASE WHEN $4 THEN interval '5 minutes' ELSE $2::int * interval '1 hour' END,
                refresh_paused_until = NULL,
                consecutive_failures = 0,
                last_refresh_error = NULL,
                updated_at = clock_timestamp()
            WHERE id = $1::bigint`,
-          [candidate.retailerId, intervalHours, completedAtIso],
+          [candidate.retailerId, intervalHours, completedAtIso, isPartial],
         );
 
-        const isPartial = outcome.paginationStatus === "CAPPED" || errorCode === "BUDGET_EXCEEDED";
+
         return {
           retailerId: candidate.retailerId,
           slug: candidate.slug,
@@ -936,15 +1151,15 @@ export async function runPriceRefreshCycle(
           retryJitterRatio,
           randomFn,
         );
-        await failScrapeJobWithDelay(
+        const failedJob = await failScrapeJobWithDelay(
           {
             ...ownership,
             errorMessage: message,
             retryDelaySeconds: delaySeconds,
           },
           pool,
-        ).catch(() => {});
-        await pool.query(
+        ).catch(() => null);
+        if (failedJob) await pool.query(
           `UPDATE retailers
            SET consecutive_failures = consecutive_failures + 1,
                last_refresh_error = $2,
@@ -953,17 +1168,17 @@ export async function runPriceRefreshCycle(
            WHERE id = $1::bigint`,
           [candidate.retailerId, message, delaySeconds],
         ).catch(() => {});
-          const catchHttp = scopedHttp.getMetrics();
+        const catchHttp = scopedHttp.getMetrics();
         return {
           retailerId: candidate.retailerId,
           slug: candidate.slug,
           jobId: claim.id,
-          status: "RETRY_SCHEDULED",
+          status: failedJob?.status === "PENDING" ? "RETRY_SCHEDULED" : "FAILED",
           pagesFetched: 0,
           notModifiedPages: 0,
           requestsSent: catchHttp.requestsSent,
           http304Count: catchHttp.responses304,
-          failedRequests: catchHttp.blockedErrors + catchHttp.transientErrors,
+          failedRequests: catchHttp.failedRequests,
           offersProcessed: 0,
           priceHistoryWritten: 0,
           unchangedSnapshotsSkipped: 0,
@@ -983,7 +1198,8 @@ export async function runPriceRefreshCycle(
     if (!res) continue;
     summary.results.push(res);
     summary.processedJobs++;
-    if (res.status === "SUCCEEDED" || res.status === "PARTIAL") summary.succeededJobs++;
+    if (res.status === "SUCCEEDED") summary.succeededJobs++;
+    else if (res.status === "PARTIAL") summary.partialJobs++;
     else if (res.status === "RATE_LIMITED") summary.rateLimitedJobs++;
     else if (res.status === "PAUSED_ACCESS_DENIED") summary.pausedRetailers++;
     else if (res.status === "RETRY_SCHEDULED") summary.retriedJobs++;
@@ -991,6 +1207,231 @@ export async function runPriceRefreshCycle(
   }
 
   return summary;
+}
+
+export interface SchedulerMonitoringSnapshot {
+  sampledAt: string;
+  activeUsRetailers: number;
+  overdueUsRetailers: number;
+  activeUsUsdListings: number;
+  fresh24hListings: number;
+  fresh24hPct: number;
+  expiredRunningLeases: number;
+}
+
+export interface AutomatedRefreshOptions extends PriceRefreshSchedulerOptions {
+  cycles?: number;
+  intervalSeconds?: number;
+  /**
+   * Pause used instead of intervalSeconds while due retailers were left unselected by the last
+   * cycle. Per-host pacing is unaffected: a partially refreshed retailer is not due again for
+   * 5 minutes, and per-retailer request budgets still apply. Unset keeps a fixed interval.
+   */
+  backlogIntervalSeconds?: number;
+  maxRuntimeSeconds?: number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onCycleComplete?: (entry: {
+    cycle: number;
+    durationMs: number;
+    offersPerSecond: number;
+    httpFailureRate: number;
+    summary: PriceRefreshCycleSummary;
+    snapshot: SchedulerMonitoringSnapshot;
+  }) => void;
+  /**
+   * When set, a cycle that throws (e.g. a transient database outage) is reported through
+   * onCycleError and retried after a linear backoff instead of ending the run. The error is
+   * rethrown once this many consecutive cycles have failed, so a supervisor can restart the
+   * process. Unset keeps the original fail-fast behaviour.
+   */
+  maxConsecutiveCycleFailures?: number;
+  onCycleError?: (info: { cycle: number; consecutiveFailures: number; backoffMs: number; error: unknown }) => void;
+}
+
+/** Longest pause between retries of a failing daemon cycle. */
+export const MAX_CYCLE_FAILURE_BACKOFF_MS = 15 * 60_000;
+
+export interface AutomatedRefreshReport {
+  aborted: boolean;
+  cyclesExecuted: number;
+  totalDurationMs: number;
+  totalOffersProcessed: number;
+  totalRequestsSent: number;
+  totalFailedRequests: number;
+  lastSnapshot: SchedulerMonitoringSnapshot | null;
+  cycles: Array<{
+    cycle: number;
+    durationMs: number;
+    offersPerSecond: number;
+    httpFailureRate: number;
+    summary: PriceRefreshCycleSummary;
+    snapshot: SchedulerMonitoringSnapshot;
+  }>;
+}
+
+export async function collectSchedulerMonitoringSnapshot(
+  db: QueryExecutor,
+): Promise<SchedulerMonitoringSnapshot> {
+  const { rows } = await db.query<{
+    active_us_retailers: number;
+    overdue_us_retailers: number;
+    active_us_usd_listings: number;
+    fresh_24h_listings: number;
+    expired_running_leases: number;
+  }>(`
+    SELECT
+      (SELECT count(*)::int FROM retailers WHERE is_active = TRUE AND country_code = 'US') AS active_us_retailers,
+      (
+        SELECT count(*)::int
+        FROM retailers
+        WHERE is_active = TRUE
+          AND country_code = 'US'
+          AND discovery_endpoint IS NOT NULL
+          AND (refresh_paused_until IS NULL OR refresh_paused_until <= now())
+          AND COALESCE(next_refresh_at, created_at) <= now() - (refresh_interval_hours * interval '1 hour')
+      ) AS overdue_us_retailers,
+      (
+        SELECT count(*)::int
+        FROM listings l
+        JOIN retailers r ON r.id = l.retailer_id
+        WHERE l.is_active = TRUE AND r.is_active = TRUE AND r.country_code = 'US' AND l.latest_currency = 'USD'
+      ) AS active_us_usd_listings,
+      (
+        SELECT count(*)::int
+        FROM listings l
+        JOIN retailers r ON r.id = l.retailer_id
+        WHERE l.is_active = TRUE AND r.is_active = TRUE AND r.country_code = 'US' AND l.latest_currency = 'USD'
+          AND l.last_checked_at IS NOT NULL
+          AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
+      ) AS fresh_24h_listings,
+      (
+        SELECT count(*)::int
+        FROM scrape_jobs
+        WHERE status = 'RUNNING' AND lease_expires_at <= now()
+      ) AS expired_running_leases
+  `);
+  const row = rows[0]!;
+  const fresh24hPct =
+    row.active_us_usd_listings > 0
+      ? Number(((row.fresh_24h_listings * 100) / row.active_us_usd_listings).toFixed(2))
+      : 100;
+  return {
+    sampledAt: new Date().toISOString(),
+    activeUsRetailers: row.active_us_retailers,
+    overdueUsRetailers: row.overdue_us_retailers,
+    activeUsUsdListings: row.active_us_usd_listings,
+    fresh24hListings: row.fresh_24h_listings,
+    fresh24hPct,
+    expiredRunningLeases: row.expired_running_leases,
+  };
+}
+
+function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Runs bounded recurring refresh cycles with per-cycle freshness/fairness monitoring.
+ */
+export async function runAutomatedRefreshScheduler(
+  options: AutomatedRefreshOptions,
+): Promise<AutomatedRefreshReport> {
+  const startMs = Date.now();
+  const maxCycles = options.cycles ?? Number.POSITIVE_INFINITY;
+  const intervalMs = Math.max(0, Math.floor((options.intervalSeconds ?? 300) * 1000));
+  const maxRuntimeMs =
+    options.maxRuntimeSeconds !== undefined ? Math.max(1000, Math.floor(options.maxRuntimeSeconds * 1000)) : null;
+  const sleep = options.sleep ?? defaultAbortableSleep;
+
+  const report: AutomatedRefreshReport = {
+    aborted: false,
+    cyclesExecuted: 0,
+    totalDurationMs: 0,
+    totalOffersProcessed: 0,
+    totalRequestsSent: 0,
+    totalFailedRequests: 0,
+    lastSnapshot: null,
+    cycles: [],
+  };
+
+  let consecutiveFailures = 0;
+  for (let cycle = 1; cycle <= maxCycles; cycle++) {
+    if (options.signal?.aborted) {
+      report.aborted = true;
+      break;
+    }
+    if (maxRuntimeMs !== null && Date.now() - startMs >= maxRuntimeMs) {
+      break;
+    }
+
+    const cycleStart = Date.now();
+    let summary: PriceRefreshCycleSummary;
+    let snapshot: SchedulerMonitoringSnapshot;
+    try {
+      summary = await runPriceRefreshCycle(options);
+      snapshot = await collectSchedulerMonitoringSnapshot(options.pool);
+      consecutiveFailures = 0;
+    } catch (error) {
+      consecutiveFailures++;
+      const limit = options.maxConsecutiveCycleFailures;
+      if (limit === undefined || consecutiveFailures >= limit || options.signal?.aborted) throw error;
+      const backoffMs = Math.min(MAX_CYCLE_FAILURE_BACKOFF_MS, Math.max(intervalMs, 1000) * consecutiveFailures);
+      options.onCycleError?.({ cycle, consecutiveFailures, backoffMs, error });
+      if (cycle >= maxCycles) throw error;
+      await sleep(backoffMs, options.signal);
+      continue;
+    }
+    const durationMs = Math.max(1, Date.now() - cycleStart);
+    const cycleOffers = summary.results.reduce((acc, r) => acc + r.offersProcessed, 0);
+    const cycleRequests = summary.results.reduce((acc, r) => acc + r.requestsSent, 0);
+    const cycleFailures = summary.results.reduce((acc, r) => acc + r.failedRequests, 0);
+
+    const entry = {
+      cycle,
+      durationMs,
+      offersPerSecond: Number((cycleOffers / (durationMs / 1000)).toFixed(2)),
+      httpFailureRate: cycleRequests > 0 ? Number((cycleFailures / cycleRequests).toFixed(4)) : 0,
+      summary,
+      snapshot,
+    };
+
+    report.cyclesExecuted++;
+    report.totalOffersProcessed += cycleOffers;
+    report.totalRequestsSent += cycleRequests;
+    report.totalFailedRequests += cycleFailures;
+    report.lastSnapshot = snapshot;
+    if (Number.isFinite(maxCycles)) report.cycles.push(entry);
+    options.onCycleComplete?.(entry);
+
+    if (summary.aborted || options.signal?.aborted) {
+      report.aborted = true;
+      break;
+    }
+    if (cycle >= maxCycles) break;
+    const hasBacklog = summary.dueRetailersTotal > summary.plannedCount;
+    const pauseMs = hasBacklog && options.backlogIntervalSeconds !== undefined
+      ? Math.max(0, Math.floor(options.backlogIntervalSeconds * 1000))
+      : intervalMs;
+    if (maxRuntimeMs !== null && Date.now() - startMs + pauseMs >= maxRuntimeMs) {
+      break;
+    }
+
+    await sleep(pauseMs, options.signal);
+  }
+
+  report.totalDurationMs = Date.now() - startMs;
+  return report;
 }
 
 // Keep unused adapter references clear for tree-shaking / documentation.

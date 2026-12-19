@@ -31,10 +31,18 @@ async function testValidation(): Promise<void> {
 }
 
 async function testTransactions(): Promise<void> {
-  const input = { name: "Baytone Audio", slug: "baytone-audio", baseUrl: "http://example.invalid" };
+  const input = { name: "Baytone Audio", slug: "baytone-audio", baseUrl: "http://baytone.example.invalid" };
   await inRollbackTransaction(async client => {
     const created = await createRetailer(input, client);
     await assert.rejects(createRetailer({ ...input, slug: " BAYTONE-AUDIO " }, client), DuplicateRetailerError);
+    await assert.rejects(
+      createRetailer({ name: "Baytone Mirror", slug: "baytone-mirror", baseUrl: "https://www.baytone.example.invalid/catalog" }, client),
+      DuplicateRetailerError,
+    );
+    assert.deepEqual(
+      await getOrCreateRetailer({ name: "Baytone Alias", slug: "baytone-alias", baseUrl: "https://www.baytone.example.invalid" }, client),
+      created,
+    );
     assert.deepEqual(await findRetailerById(created.id, client), created);
     const inactive = await setRetailerActiveStatus(created.id, false, client);
     assert.equal(inactive?.isActive, false);

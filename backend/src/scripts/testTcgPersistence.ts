@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { importRetailerDirectoryToDb, loadRetailerDirectory } from "../ingestion/retailerDirectory.js";
 import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
-import { runRetailerCatalogIngestion } from "../ingestion/tcgCatalogRunner.js";
+import { runRetailerCatalogIngestion, runShopifyCollectionSubfeedsIngestion } from "../ingestion/tcgCatalogRunner.js";
 import { PoliteHttpClient } from "../ingestion/tcgHttpClient.js";
 import { normalizeShopifyProduct, type ShopifyProductInput } from "../normalizers/tcgNormalizer.js";
 import { findLatestPricesByListingIds, findPriceHistoryByListingId } from "../repositories/priceHistoryRepository.js";
@@ -19,8 +19,14 @@ import {
   finalizeScrapeJob,
   initOrValidateCatalogCheckpoint,
   loadAllCatalogCheckpoints,
+  updateCatalogSubfeedCheckpointInTransaction,
   persistTcgOfferInTransaction,
+  isCandidateTcgItemCompatible,
+  isEligibleTcgCollectionFeed,
+  loadCatalogSubfeeds,
   persistTcgOfferBatchInTransaction,
+  upsertCatalogSubfeeds,
+  selectCompatibleTcgItem,
 } from "../services/tcgPersistenceService.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -49,7 +55,7 @@ function applySqlFile(psql: string, base: URL, schema: string, relPath: string):
     encoding: "utf8",
     env: {
       ...process.env,
-      PGHOST: base.hostname || "localhost",
+      PGHOST: base.searchParams.get("host") || base.hostname || "localhost",
       PGPORT: base.port || "5432",
       PGUSER: decodeURIComponent(base.username),
       PGPASSWORD: decodeURIComponent(base.password),
@@ -125,6 +131,12 @@ try {
   applySqlFile(psql, baseUrl, schema, "tests/database/test_multi_tcg_schema.sql");
   applySqlFile(psql, baseUrl, schema, "tests/database/test_ingestion_optimization.sql");
   applySqlFile(psql, baseUrl, schema, "tests/database/test_universal_catalog.sql");
+
+  applySqlFile(psql, baseUrl, schema, "migrations/010_retailer_country_market.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/011_shipping_policies.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/012_checkpoint_pages_subfeeds_and_safeguards.sql");
+
+  applySqlFile(psql, baseUrl, schema, "migrations/013_serialize_market_rollup_refresh.sql");
 
   const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
     `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
@@ -388,10 +400,10 @@ try {
       return Response.json({ products: [] });
     }
     if (scenario === "PHASE3_UNCHANGED_304") {
-      if (limit === "2" && headers.get("if-none-match") === '"full-v1"') {
+      if (limit === "2" && page === "1" && headers.get("if-none-match") === '"full-v1"') {
         return new Response(null, { status: 304, headers: { ETag: '"full-v1"' } });
       }
-      if (limit === "2") {
+      if (limit === "2" && page === "1") {
         return Response.json(
           { products: [page1CardA, page2CardB, page2CardC] },
           { headers: { ETag: '"full-v1"' } },
@@ -537,10 +549,170 @@ try {
     }, guard);
     const row = await guard.query("SELECT variant_id, match_status, finish FROM listings WHERE id=$1", [listingA.id]);
     assert.deepEqual(row.rows[0], { variant_id: null, match_status: "PENDING", finish: null });
+
+    // Cross-scope subfeed scan starting at scanGeneration=1 must still refresh newer observations.
+    await guard.query(`UPDATE listings SET last_scan_id = 3 WHERE id = $1`, [listingA.id]);
+    const crossScopeLater = "2026-12-16T11:05:00Z";
+    const crossScopeRes = await persistTcgOfferBatchInTransaction({
+      retailerId: baxterRetailer.id,
+      scrapeJobId: unrelatedJob.id,
+      catalogScope: `${endpointUrl}/subfeed`,
+      scanGeneration: 1,
+      checkedAt: crossScopeLater,
+      offers: [{ ...latest, extractedAt: crossScopeLater, finish: null }],
+    }, guard);
+    assert.equal(crossScopeRes.listingsUpserted, 1);
+    assert.equal(crossScopeRes.priceHistoryWritten, 0);
+    assert.equal(crossScopeRes.unchangedSnapshotsSkipped, 1);
+    const zeroAt = "2026-12-16T11:06:00Z";
+    await persistTcgOfferBatchInTransaction({
+      ...base, checkedAt: zeroAt, offers: [{ ...latest, extractedAt: zeroAt, priceCents: 0 }],
+    }, guard);
+    assert.equal((await guard.query("SELECT is_active FROM listings WHERE id=$1", [listingA.id])).rows[0].is_active, false);
   } finally {
     try { await guard.query("ROLLBACK"); } finally { guard.release(true); }
   }
-  console.log("PASS stale and tied batches, stale 304 responses and unresolved identity reset");
+  console.log("PASS stale and tied batches, stale 304 responses, cross-scope subfeed updates, and unresolved identity reset");
+
+  const sub = await pool.query(
+    "INSERT INTO catalog_subfeed_checkpoints (retailer_id,endpoint_url) VALUES ($1,$2) RETURNING id",
+    [baxterRetailer.id, endpointUrl],
+  );
+  const checkpointUpdate = {
+    subfeedId: sub.rows[0].id, retailerId: baxterRetailer.id, endpointUrl,
+    scanStatus: "CAPPED" as const, nextPage: 2, pageSize: 1, nextCursor: null,
+    pagesFetchedDelta: 1, rawProductsDelta: 1, uniqueOffersDelta: 1,
+    boundaryProductIds: [], lastError: null,
+  };
+  const winner = await pool.connect();
+  const late = await pool.connect();
+  try {
+    await winner.query("BEGIN");
+    await winner.query("UPDATE catalog_subfeed_checkpoints SET scan_generation=2 WHERE id=$1", [checkpointUpdate.subfeedId]);
+    await updateCatalogSubfeedCheckpointInTransaction({ ...checkpointUpdate, scanGeneration: 2 }, winner);
+    const rejected = assert.rejects(updateCatalogSubfeedCheckpointInTransaction({
+      ...checkpointUpdate, scanGeneration: 1, nextPage: 1,
+    }, late), /superseded/);
+    await winner.query("COMMIT");
+    await rejected;
+    const cursor = await late.query("SELECT next_page, pages_fetched FROM catalog_subfeed_checkpoints WHERE id=$1", [checkpointUpdate.subfeedId]);
+    assert.deepEqual(cursor.rows[0], { next_page: 2, pages_fetched: 1 });
+  } finally {
+    winner.release(true);
+    late.release(true);
+  }
+  console.log("PASS concurrent subfeed takeover fences late checkpoint updates");
+
+  scenario = "PHASE1_CAP";
+  const forwardOnlyOptions = {
+    retailerId: baxterRetailer.id,
+    preferredEndpointUrl: endpointUrl,
+    preferredCurrency: "USD",
+    skipDiscoveryIfCached: true,
+    preserveExistingInventory: true,
+    pageSize: 1,
+    pool,
+  };
+  const firstSlice = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    ...forwardOnlyOptions, maxPages: 1, extractedAt: "2026-12-16T11:20:00Z",
+  });
+  assert.equal(firstSlice.paginationStatus, "CAPPED");
+  assert.equal(firstSlice.nextPage, 2);
+  const inventoryBeforeResume = await findListingsByRetailerId(baxterRetailer.id, pool);
+  const retained = inventoryBeforeResume.find(l => l.offerKey === "shopify:50002:500021")!;
+  const retainedHistory = await findPriceHistoryByListingId(retained.id, pool);
+
+  scenario = "PHASE2_RESUME_SHIFTED";
+  const continued = await runRetailerCatalogIngestion(baxterEntry, simHttp, simAdapter, {
+    ...forwardOnlyOptions, maxPages: 5, extractedAt: "2026-12-16T11:30:00Z",
+  });
+  assert.equal(continued.resumedFromPage, 2);
+  assert.equal(continued.paginationStatus, "EXHAUSTED");
+  assert.equal(continued.reconciliationRan, true);
+  assert.equal(continued.persistence.delistedCount, 0);
+  const retainedAfter = (await findListingsByRetailerId(baxterRetailer.id, pool)).find(l => l.id === retained.id);
+  assert.equal(retainedAfter?.isActive, true);
+  assert.deepEqual(await findPriceHistoryByListingId(retained.id, pool), retainedHistory);
+  console.log("PASS continuation completes from the saved page and preserves earlier inventory and price history");
+
+  const concurrentJobs = await Promise.all([1, 2].map(n => createScrapeJob({
+    retailerId: baxterRetailer.id, targetUrl: endpointUrl, scheduledAt: new Date(1700000000000 + n),
+  }, pool)));
+  const firstWriter = await pool.connect();
+  const secondWriter = await pool.connect();
+  try {
+    const write = (index: 0 | 1, at: string) => persistTcgOfferBatchInTransaction({
+      retailerId: baxterRetailer.id, scrapeJobId: concurrentJobs[index]!.id,
+      catalogScope: endpointUrl + (index === 0 ? "/root" : "/collection"), scanGeneration: 5-index,
+      checkedAt: at, offers: [{ ...latest, extractedAt: at, priceCents: 4321 }],
+    }, index === 0 ? firstWriter : secondWriter);
+    await firstWriter.query("BEGIN");
+    await secondWriter.query("BEGIN");
+    assert.equal((await write(0, "2026-12-16T12:00:00Z")).priceHistoryWritten, 1);
+    const pid = (await secondWriter.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    const competingWrite = write(1, "2026-12-16T12:01:00Z");
+    try {
+      const deadline = Date.now() + 5000;
+      while (!(await pool.query("SELECT cardinality(pg_blocking_pids($1)) AS n", [pid])).rows[0].n) {
+        assert.ok(Date.now() < deadline, "overlapping catalog scopes must contend for the listing");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await firstWriter.query("COMMIT");
+    } finally {
+      await firstWriter.query("ROLLBACK");
+    }
+    const refreshed = await competingWrite;
+    assert.equal(refreshed.listingsUpserted, 1);
+    assert.equal(refreshed.priceHistoryWritten, 0);
+    const older = await write(1, "2026-12-16T11:59:00Z");
+    assert.equal(older.listingsUpserted, 0);
+    await secondWriter.query("COMMIT");
+  } finally {
+    firstWriter.release(true);
+    secondWriter.release(true);
+  }
+  console.log("PASS overlapping root and collection observations write one price change and reject an older response");
+
+  // Two independent listing updates can target the same product rollup.
+  await pool.query("UPDATE retailers SET country_code='US' WHERE id=$1", [baxterRetailer.id]);
+  const clone = await pool.query(
+    `INSERT INTO listings OVERRIDING USER VALUE SELECT (jsonb_populate_record(NULL::listings, to_jsonb(l)
+        || jsonb_build_object('offer_key','audit-second-copy','url',l.url || '&copy=2'))).*
+     FROM listings l WHERE id=$1 RETURNING id`, [listingA.id],
+  );
+  const updater = await pool.connect();
+  const other = await pool.connect();
+  try {
+    await updater.query("BEGIN");
+    await updater.query("UPDATE listings SET is_active=false WHERE id=$1", [listingA.id]);
+    const otherPid = (await other.query("SELECT pg_backend_pid() pid")).rows[0].pid;
+    const secondWrite = other.query("UPDATE listings SET is_active=false WHERE id=$1", [clone.rows[0].id]);
+    try {
+      const deadline = Date.now() + 5000;
+      while (!(await pool.query("SELECT cardinality(pg_blocking_pids($1)) AS n", [otherPid])).rows[0].n) {
+        assert.ok(Date.now() < deadline, "second writer must overlap the first transaction");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await updater.query("COMMIT");
+    } finally {
+      await updater.query("ROLLBACK");
+      await secondWrite;
+    }
+    const rollup = await pool.query(
+      `SELECT coalesce(m.us_active_offer_count,0) AS actual,
+              (SELECT count(*)::int FROM listings l JOIN retailers r ON r.id=l.retailer_id
+               JOIN tcg_item_variants v ON v.variant_id=l.variant_id WHERE v.product_id=t.product_id
+               AND r.country_code='US' AND r.is_active AND l.is_active AND l.match_status='MATCH'
+               AND l.latest_currency='USD' AND l.listing_domain='TCG') AS expected
+       FROM listings src JOIN tcg_item_variants t ON t.variant_id=src.variant_id
+       LEFT JOIN tcg_item_market_rollups m ON m.product_id=t.product_id WHERE src.id=$1`, [listingA.id],
+    );
+    assert.equal(rollup.rows[0].actual, rollup.rows[0].expected);
+  } finally {
+    updater.release(true);
+    other.release(true);
+  }
+  console.log("PASS two overlapping listing transactions preserve the product rollup");
 
   // 5. Conditional ETags must clear when the target scope has 0 listings in DB.
   const allCheckpoints = await loadAllCatalogCheckpoints(pool);
@@ -552,7 +724,300 @@ try {
     pool,
   );
   assert.deepEqual(revalidated.pageEtags, {});
-  console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, and safe delisting");
+
+  // 6. Collection subfeed page-size changes invalidate partial page cursor safely & interleaved validators remain scoped.
+  await pool.query(
+    `INSERT INTO catalog_subfeed_checkpoints (retailer_id, endpoint_url, scan_status, next_page, page_size, scan_generation)
+     VALUES ($1::bigint, $2, 'CAPPED', 4, 20, 1)
+     ON CONFLICT (retailer_id, endpoint_url) DO UPDATE SET scan_status='CAPPED', next_page=4, page_size=20`,
+    [baxterRetailer.id, `${endpointUrl}/subfeed-resize`],
+  );
+  await pool.query(
+    `INSERT INTO catalog_checkpoint_pages (retailer_id, catalog_url, page_key, etag)
+     VALUES ($1::bigint, $2, 'page=1', '"old-subfeed-etag"'),
+            ($1::bigint, $3, 'page=1', '"primary-root-etag"')
+     ON CONFLICT (retailer_id, catalog_url, page_key) DO UPDATE SET etag = EXCLUDED.etag`,
+    [baxterRetailer.id, `${endpointUrl}/subfeed-resize`, endpointUrl],
+  );
+  const fetchedUrls: string[] = [];
+  const resizeHttp = new PoliteHttpClient({
+    minHostDelayMs: 0,
+    fetcher: async input => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (u.includes("robots.txt")) return new Response("User-agent: *\nAllow: /", { status: 200 });
+      fetchedUrls.push(u);
+      return Response.json({ products: [] });
+    },
+  });
+  await runShopifyCollectionSubfeedsIngestion(
+    baxterEntry,
+    resizeHttp,
+    new ShopifyAdapter(resizeHttp),
+    {
+      retailerId: baxterRetailer.id,
+      originUrl: `https://${baxterEntry.normalizedDomain}`,
+      currency: "USD",
+      pool,
+      workerId: "test-subfeed-resize",
+      pageSize: 50,
+      maxPagesPerSubfeed: 1,
+      refreshIntervalHours: 24,
+    },
+  );
+  assert.ok(fetchedUrls.some(u => u.includes("/subfeed-resize") && u.includes("page=1")));
+  assert.equal(fetchedUrls.some(u => u.includes("/subfeed-resize") && u.includes("page=4")), false);
+  const primaryValidatorRow = await pool.query<{ etag: string }>(
+    `SELECT etag FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2 AND page_key = 'page=1'`,
+    [baxterRetailer.id, endpointUrl],
+  );
+  assert.equal(primaryValidatorRow.rows[0]?.etag, '"primary-root-etag"');
+
+  // 7. Set-collision guard: pre-014 prevents false match (routes to PENDING); post-014 allows separate canonical items.
+  await createScrapeJob(
+    { retailerId: baxterRetailer.id, targetUrl: `${endpointUrl}/set-collision`, scheduledAt: new Date("2026-12-18T12:00:00Z") },
+    pool,
+  );
+  const collisionClaim = await claimNextScrapeJob({ workerId: "test-collision", retailerId: baxterRetailer.id }, pool);
+  assert.ok(collisionClaim);
+  const baseMadRatter = {
+    retailerSlug: baxterEntry.slug,
+    retailerName: baxterEntry.name,
+    offerKey: "shopify:mad-ratter-eld:1",
+    externalProductId: "9901",
+    externalVariantId: "99011",
+    sku: null,
+    title: "Mad Ratter (130/269) [Throne of Eldraine]",
+    collectibleDomain: "TCG" as const,
+    category: "SINGLE" as const,
+    game: "MTG" as const,
+    cardName: "Mad Ratter",
+    setName: "Throne of Eldraine",
+    setCode: "ELD",
+    collectorNumber: "130/269",
+    language: "English",
+    finish: "Normal",
+    isGraded: false,
+    condition: "NM" as const,
+    gradingCompany: null,
+    grade: null,
+    certNumber: null,
+    series: null,
+    edition: null,
+    rarity: null,
+    artworkVariant: null,
+    isPromo: false,
+    barcode: null,
+    availableQuantity: 2,
+    sport: null,
+    league: null,
+    playerName: null,
+    team: null,
+    releaseYear: null,
+    parallelName: null,
+    serialNumbered: null,
+    isRookie: false,
+    isAutograph: false,
+    isMemorabilia: false,
+    packCount: null,
+    cardsPerPack: null,
+    priceCents: 50,
+    currency: "USD",
+    shippingCents: null,
+    inStock: true,
+    productUrl: "https://baxtersrealm.com/products/mad-ratter-eld",
+    variantUrl: null,
+    imageUrl: null,
+    extractedAt: "2026-12-18T12:00:00Z",
+  };
+  const pre014Batch = await persistTcgOfferBatchInTransaction(
+    {
+      retailerId: baxterRetailer.id,
+      scrapeJobId: collisionClaim.id,
+      catalogScope: `${endpointUrl}/set-collision`,
+      scanGeneration: 1,
+      checkedAt: "2026-12-18T12:00:00Z",
+      offers: [
+        baseMadRatter,
+        {
+          ...baseMadRatter,
+          offerKey: "shopify:mad-ratter-list:1",
+          externalProductId: "9902",
+          externalVariantId: "99021",
+          title: "Mad Ratter [The List]",
+          setName: "The List",
+          setCode: "ELD",
+          productUrl: "https://baxtersrealm.com/products/mad-ratter-list",
+        },
+      ],
+    },
+    pool,
+  );
+  assert.equal(pre014Batch.saved, 1);
+  assert.equal(pre014Batch.pending, 1);
+  assert.equal(pre014Batch.pendingReasons["ambiguous_set_identity_collision"], 1);
+
+  applySqlFile(psql, baseUrl, schema, "migrations/014_prevent_tcg_set_collisions.sql");
+
+  // 015 only sets listings autovacuum storage parameters; down resets them; up re-applies.
+  const listingsOptions = async () => (await pool.query<{ opts: string[] | null }>(
+    `SELECT c.reloptions AS opts FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relname = 'listings' AND n.nspname = current_schema()`,
+  )).rows[0]?.opts ?? null;
+  applySqlFile(psql, baseUrl, schema, "migrations/015_listings_autovacuum.sql");
+  assert.ok((await listingsOptions())?.includes("autovacuum_vacuum_scale_factor=0.02"));
+  applySqlFile(psql, baseUrl, schema, "migrations/rollback/015_listings_autovacuum.down.sql");
+  assert.equal(await listingsOptions(), null);
+  applySqlFile(psql, baseUrl, schema, "migrations/015_listings_autovacuum.sql");
+  assert.ok((await listingsOptions())?.includes("autovacuum_vacuum_threshold=10000"));
+  console.log("PASS migration 015 sets, resets and re-applies listings autovacuum thresholds");
+
+  const post014Batch = await persistTcgOfferBatchInTransaction(
+    {
+      retailerId: baxterRetailer.id,
+      scrapeJobId: collisionClaim.id,
+      catalogScope: `${endpointUrl}/set-collision`,
+      scanGeneration: 1,
+      checkedAt: "2026-12-18T12:01:00Z",
+      offers: [
+        {
+          ...baseMadRatter,
+          offerKey: "shopify:mad-ratter-list:1",
+          externalProductId: "9902",
+          externalVariantId: "99021",
+          title: "Mad Ratter [The List]",
+          setName: "The List",
+          setCode: "ELD",
+          productUrl: "https://baxtersrealm.com/products/mad-ratter-list",
+          extractedAt: "2026-12-18T12:01:00Z",
+        },
+      ],
+    },
+    pool,
+  );
+  assert.equal(post014Batch.saved, 1);
+  assert.equal(post014Batch.pending, 0);
+  await finalizeScrapeJob(collisionClaim, pool);
+  const distinctCanonical = await pool.query<{ cnt: number }>(
+    `SELECT count(*)::int AS cnt FROM tcg_items WHERE game = 'MTG' AND normalized_name = 'mad ratter'`,
+  );
+  assert.equal(distinctCanonical.rows[0]?.cnt, 2);
+  // Identity guard follows migration 014: a shared specific code identifies the set across name spellings,
+  // reprint collections and generic era codes still need compatible names, and duplicates resolve only
+  // to the single candidate carrying the offer's own canonical key.
+  assert.equal(isCandidateTcgItemCompatible("STA", "Strixhaven: Mystical Archive", "STA", "Strixhaven: School of Mages Mystical Archive"), true);
+  assert.equal(isCandidateTcgItemCompatible("ELD", "The List", "ELD", "Throne of Eldraine"), false);
+  assert.equal(isCandidateTcgItemCompatible("XY", "Flashfire", "XY", "Furious Fists"), false);
+  assert.equal(isCandidateTcgItemCompatible("STX", "Strixhaven", "STA", "Strixhaven: Mystical Archive"), false);
+  const dupes = [
+    { productId: "1", setCode: null, setName: "Battle for Zendikar" },
+    { productId: "2", setCode: "BFZ", setName: "Battle for Zendikar" },
+  ];
+  assert.deepEqual(selectCompatibleTcgItem("BFZ", "Battle for Zendikar", dupes), { productId: "2", ambiguous: false });
+  assert.deepEqual(selectCompatibleTcgItem(null, "Battle for Zendikar", dupes), { productId: "1", ambiguous: false });
+  assert.deepEqual(selectCompatibleTcgItem("BFZ", "Battle for Zendikar", [dupes[1]!, { ...dupes[1]!, productId: "3" }]), { ambiguous: true });
+  assert.deepEqual(selectCompatibleTcgItem("BFZ", "Battle for Zendikar", []), { ambiguous: false });
+
+  await createScrapeJob(
+    { retailerId: baxterRetailer.id, targetUrl: `${endpointUrl}/set-alias`, scheduledAt: new Date("2026-12-18T12:05:00Z") },
+    pool,
+  );
+  const aliasClaim = await claimNextScrapeJob({ workerId: "test-alias", retailerId: baxterRetailer.id }, pool);
+  assert.ok(aliasClaim);
+  const duressBase = {
+    ...baseMadRatter, offerKey: "shopify:duress-sta-a:1", externalProductId: "9911", externalVariantId: "99111",
+    title: "Duress [Strixhaven: School of Mages Mystical Archive]", cardName: "Duress", setCode: "STA",
+    setName: "Strixhaven: School of Mages Mystical Archive", collectorNumber: "29",
+    productUrl: "https://baxtersrealm.com/products/duress-sta-a", extractedAt: "2026-12-18T12:05:00Z",
+  };
+  const aliasBatch = await persistTcgOfferBatchInTransaction({
+    retailerId: baxterRetailer.id, scrapeJobId: aliasClaim.id, catalogScope: `${endpointUrl}/set-alias`, scanGeneration: 1,
+    checkedAt: "2026-12-18T12:05:00Z",
+    offers: [duressBase, {
+      ...duressBase, offerKey: "shopify:duress-sta-b:1", externalProductId: "9912", externalVariantId: "99121",
+      title: "Duress [Strixhaven: Mystical Archive]", setName: "Strixhaven: Mystical Archive",
+      productUrl: "https://baxtersrealm.com/products/duress-sta-b",
+    }],
+  }, pool);
+  assert.equal(aliasBatch.pending, 0, JSON.stringify(aliasBatch.pendingReasons));
+  assert.equal(aliasBatch.saved, 2);
+  const duressItems = await pool.query<{ cnt: number }>(
+    `SELECT count(*)::int AS cnt FROM tcg_items WHERE game = 'MTG' AND normalized_name = 'duress'`,
+  );
+  assert.equal(duressItems.rows[0]?.cnt, 1, "set-name alias under the same code reuses one canonical item");
+  await finalizeScrapeJob(aliasClaim, pool);
+  console.log("PASS same-code set-name aliases match one canonical item; duplicates resolve by canonical key");
+
+  // Sub-feeds: merchandise collections are ineligible, and never-synced feeds run largest first.
+  for (const handle of ["toys", "plush-1", "puzzles", "fidget-toys", "lego", "scents", "springbok", "word-games"]) {
+    assert.equal(isEligibleTcgCollectionFeed(handle, handle), false, handle);
+  }
+  for (const handle of ["mtg-singles-instock", "pokemon-sealed", "one-piece-single", "yu-gi-oh", "lorcana-singles"]) {
+    assert.equal(isEligibleTcgCollectionFeed(handle, handle), true, handle);
+  }
+  await upsertCatalogSubfeeds(baxterRetailer.id, [5, 4000, null, 600].map((count, i) => ({
+    handle: `order-test-${i}`, title: `Order test ${i}`, endpointUrl: `${endpointUrl}/collections/order-test-${i}/products.json`,
+    productsCount: count, fitsUnder25kLimit: true,
+  })), pool);
+  const ordered = (await loadCatalogSubfeeds(baxterRetailer.id, pool))
+    .filter(sf => sf.collectionHandle?.startsWith("order-test-"))
+    .map(sf => sf.collectionHandle);
+  assert.deepEqual(ordered, ["order-test-1", "order-test-3", "order-test-0", "order-test-2"]);
+  console.log("PASS sub-feed eligibility excludes merchandise and never-synced feeds run largest first");
+
+  // The 014 down migration refuses (atomically) while distinct List/original items would collide.
+  assert.throws(() => applySqlFile(psql, baseUrl, schema, "migrations/rollback/014_prevent_tcg_set_collisions.down.sql"));
+  const indexDef = await pool.query<{ def: string }>(
+    `SELECT pg_get_indexdef(indexrelid) AS def FROM pg_index WHERE indexrelid = to_regclass('uq_tcg_items_single_identity')`,
+  );
+  assert.match(indexDef.rows[0]?.def ?? "", /tcg_canonical_set_identity/);
+  const pending = await pool.query(
+    `UPDATE listings SET variant_id=NULL, match_status='PENDING' WHERE offer_key=$1 RETURNING id::text`,
+    [baseMadRatter.offerKey],
+  );
+  const correctedId = pending.rows[0].id;
+  const ledger = path.join(tempDir, "corrected-singles.jsonl");
+  writeFileSync(ledger, JSON.stringify({ id: correctedId, action: "SEALED_SINGLE" }) + "\n");
+  const historyBefore = await findPriceHistoryByListingId(correctedId, pool);
+  const journal = path.join(tempDir, "recovery-journal.jsonl");
+  const runRecovery = (...extra: string[]) => spawnSync(process.execPath, [
+    "--import", "tsx", "src/scripts/recoverPendingOffers.ts", "--only-recoverable", "--ledger", ledger, ...extra,
+  ], { cwd: backendRoot, env: { ...process.env, DATABASE_URL: testUrl.href }, encoding: "utf8" });
+  const listingState = async () =>
+    (await pool.query("SELECT match_status, variant_id::text AS variant_id FROM listings WHERE id=$1", [correctedId])).rows[0];
+  // --execute without a journal is refused.
+  assert.notEqual(runRecovery("--execute").status, 0);
+  for (const [mode, expected] of [[[], "PENDING"], [["--simulate"], "PENDING"], [["--execute", "--backup", journal], "MATCH"]] as const) {
+    const result = runRecovery(...mode);
+    assert.equal(result.status, 0, result.stderr);
+    if (mode[0] === "--simulate") assert.match(result.stdout, /simulatedMatches: 1/);
+    assert.equal((await listingState()).match_status, expected);
+  }
+  const journalLines = readFileSync(journal, "utf8").trim().split("\n");
+  assert.equal(journalLines.length, 2);
+  assert.equal(JSON.parse(journalLines[1]!).action, "MATCH");
+  // An existing journal is never overwritten.
+  assert.notEqual(runRecovery("--execute", "--backup", journal).status, 0);
+  const matchedState = await listingState();
+  // --include-matched is ledger-only and re-match-only; on an already-correct MATCH row it changes nothing.
+  assert.notEqual(spawnSync(process.execPath, ["--import", "tsx", "src/scripts/recoverPendingOffers.ts", "--include-matched", "--ledger", ledger],
+    { cwd: backendRoot, env: { ...process.env, DATABASE_URL: testUrl.href }, encoding: "utf8" }).status, 0);
+  const idempotent = runRecovery("--include-matched", "--simulate");
+  assert.equal(idempotent.status, 0, idempotent.stderr);
+  assert.match(idempotent.stdout, /variantChanged: 0/);
+  assert.match(idempotent.stdout, /simulatedMatches: 1/);
+  assert.deepEqual(await listingState(), matchedState);
+  const previewRollback = runRecovery("--rollback", journal);
+  assert.match(previewRollback.stdout, /restored: 1/);
+  assert.deepEqual(await listingState(), matchedState);
+  const rollback = runRecovery("--rollback", journal, "--execute");
+  assert.equal(rollback.status, 0, rollback.stderr);
+  assert.match(rollback.stdout, /restored: 1, conflicts: 0/);
+  assert.deepEqual(await listingState(), { match_status: "PENDING", variant_id: null });
+  // A second rollback sees the row no longer in the journaled "after" state and leaves it alone.
+  assert.match(runRecovery("--rollback", journal, "--execute").stdout, /restored: 0, conflicts: 1/);
+  assert.deepEqual(await findPriceHistoryByListingId(correctedId, pool), historyBefore);
+  console.log("PASS scoped corrected single preview, simulation, journaled re-match and guarded rollback preserve price history");
+  console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, safe delisting, and set-collision prevention");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);

@@ -10,7 +10,46 @@ dbUrl.searchParams.set("options", "-c search_path=" + schema);
 process.env.DATABASE_URL = dbUrl.href;
 
 const { pool, shutdownPool } = await import("../config/database.js");
+process.env.API_ALLOWED_ORIGINS = "https://frontend.example";
+process.env.API_RATE_LIMIT_PER_MINUTE = "100000";
 const { app } = await import("../app.js");
+const { createRateLimiter, rateLimitPerMinuteFromEnv } = await import("../middleware/rateLimit.js");
+
+// Rate limiter unit checks (fake clock, fake request/response).
+{
+  let clock = 1_000_000;
+  const limiter = createRateLimiter({ limit: 2, windowMs: 60_000, maxTrackedClients: 2, now: () => clock });
+  const call = (ip: string) => {
+    const headers: Record<string, string> = {};
+    const out = { status: 200, nextCalled: false, headers };
+    const res = {
+      set(k: string, v: string) { headers[k] = v; return res; },
+      status(code: number) { out.status = code; return res; },
+      json() { return res; },
+    };
+    limiter({ ip, socket: {} } as never, res as never, () => { out.nextCalled = true; });
+    return out;
+  };
+  assert.equal(call("10.0.0.1").nextCalled, true);
+  assert.equal(call("10.0.0.1").nextCalled, true);
+  const limited = call("10.0.0.1");
+  assert.equal(limited.status, 429);
+  assert.equal(limited.nextCalled, false);
+  assert.equal(limited.headers["Retry-After"], "60");
+  assert.equal(call("10.0.0.2").nextCalled, true, "other clients are unaffected");
+  assert.equal(call("10.0.0.3").status, 429, "tracking table is bounded");
+  clock += 60_000;
+  assert.equal(call("10.0.0.1").nextCalled, true, "window resets");
+  const off = createRateLimiter({ limit: 0, windowMs: 60_000 });
+  let passed = 0;
+  for (let i = 0; i < 1000; i++) off({ ip: "x", socket: {} } as never, {} as never, () => { passed++; });
+  assert.equal(passed, 1000);
+  assert.equal(rateLimitPerMinuteFromEnv(undefined), 600);
+  assert.equal(rateLimitPerMinuteFromEnv("0"), 0);
+  assert.equal(rateLimitPerMinuteFromEnv("-5"), 600);
+  assert.equal(rateLimitPerMinuteFromEnv("abc"), 600);
+  console.log("PASS API rate limiter: per-client cap, 429 + Retry-After, bounded table, window reset, disable switch");
+}
 
 interface ApiEnvelope<T = unknown> {
   success: boolean;
@@ -102,6 +141,12 @@ async function setupIsolatedSchema(): Promise<void> {
       CONSTRAINT fk_ph_job_retailer FOREIGN KEY (scrape_job_id, retailer_id)
         REFERENCES ${schema}.scrape_jobs(id, retailer_id) ON DELETE RESTRICT,
       CONSTRAINT uq_price_history_listing_job UNIQUE (listing_id, scrape_job_id)
+    );
+    CREATE TABLE ${schema}.retailer_shipping_policies (
+      LIKE public.retailer_shipping_policies INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      CONSTRAINT uq_retailer_shipping_policy UNIQUE (retailer_id, country_code, currency),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
     );
   `);
 
@@ -362,6 +407,18 @@ async function runTests(): Promise<void> {
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
+    const ready = await fetch(baseUrl + "/ready");
+    assert.equal(ready.status, 200);
+    assert.equal(ready.headers.get("x-powered-by"), null);
+    const allowed = await fetch(baseUrl + "/api/cards", { method: "OPTIONS", headers: { Origin: "https://frontend.example" } });
+    assert.equal(allowed.status, 204);
+    assert.equal(allowed.headers.get("access-control-allow-origin"), "https://frontend.example");
+    const denied = await fetch(baseUrl + "/health", { headers: { Origin: "https://other.example" } });
+    assert.equal(denied.headers.get("access-control-allow-origin"), null);
+    const oversized = await fetch(baseUrl + "/api/cards", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify("x".repeat(103_000)),
+    });
+    assert.equal(oversized.status, 413);
     const now = new Date();
     const freshTime = new Date(now.getTime() - 2 * 3600_000); // 2h ago
     const staleTime = new Date(now.getTime() - 30 * 3600_000); // 30h ago (>24h)
@@ -710,6 +767,14 @@ async function runTests(): Promise<void> {
       url: "https://gamma-games.invalid/anime-pack",
     });
 
+    await pool.query(
+      `INSERT INTO retailer_shipping_policies (
+         retailer_id, country_code, currency, policy_status,
+         flat_rate_cents, free_shipping_threshold_cents, source_url, verified_at
+       ) VALUES ($1::bigint, 'US', 'USD', 'CONDITIONAL_FREE', 500, 5000, 'https://gamma-games.invalid/policies/shipping-policy', $2)`,
+      [storeGamma, freshTime],
+    );
+
     // Seed historical observations for Charizard (Alpha listing)
     const t1 = new Date("2026-12-01T10:00:00.000Z");
     const t2 = new Date("2026-12-05T10:00:00.000Z");
@@ -807,6 +872,25 @@ async function runTests(): Promise<void> {
     assert.equal(p3.body.data?.length, 0);
     assert.equal(p3.body.pagination?.total, 4);
     console.log("PASS GET /api/cards multi-domain search, filters, sorting, and pagination");
+
+    // price_asc cheapest-first path must equal the full aggregate for every page and scan size,
+    // including scans too small to prove the page (which must fall back, not truncate).
+    {
+      const { searchCards } = await import("../repositories/cardRepository.js");
+      const { cardSearchQuerySchema } = await import("../schemas/cardQuerySchema.js");
+      let compared = 0;
+      for (const shape of ["inStockOnly=true&currency=USD&sort=price_asc", "sort=price_asc", "domain=TCG&sort=price_asc"]) {
+        for (const [page, limit] of [[1, 1], [1, 2], [2, 2], [1, 10], [3, 1]] as const) {
+          const q = cardSearchQuerySchema.parse({ ...Object.fromEntries(new URLSearchParams(shape)), page: String(page), limit: String(limit) });
+          const full = await searchCards(q, pool, { cheapestFirst: false });
+          for (const scan of [1, 2, 3, 1000]) {
+            assert.deepEqual(await searchCards(q, pool, { cheapestFirstScanListings: scan }), full, `${shape} p${page} l${limit} k${scan}`);
+            compared++;
+          }
+        }
+      }
+      console.log(`PASS price_asc cheapest-first ranking equals the full aggregate (${compared} comparisons incl. forced fallbacks)`);
+    }
 
     // 2. Test SQL injection & literal wildcard safety
     const literalWildcard = await requestJson<Array<{ id: string }>>(
@@ -938,6 +1022,27 @@ async function runTests(): Promise<void> {
     const psa10Group = offersData.groups.find(g => g.compatibility.isGraded && g.compatibility.grade === "10");
     assert.ok(psa10Group);
     assert.equal(psa10Group.summary.lowestDeliveredPriceCents, 56000);
+
+    // Verify policy-estimated shipping remains cleanly separated from exact delivered shipping.
+    const policyOffersRes = await requestJson<{
+      groups: Array<{
+        offers: Array<{
+          shippingStatus: string;
+          shippingBasis: string;
+          deliveredPriceCents: number | null;
+          estimatedShippingCents: number | null;
+          estimatedDeliveredPriceCents: number | null;
+        }>;
+      }>;
+    }>(baseUrl, `/api/cards/${nonSportsCard.productId}/offers?market=ALL`);
+    assert.equal(policyOffersRes.status, 200);
+    const gammaPolicyOffer = policyOffersRes.body.data?.groups[0]?.offers[0];
+    assert.ok(gammaPolicyOffer);
+    assert.equal(gammaPolicyOffer.shippingStatus, "UNKNOWN");
+    assert.equal(gammaPolicyOffer.shippingBasis, "ESTIMATED");
+    assert.equal(gammaPolicyOffer.deliveredPriceCents, null);
+    assert.equal(gammaPolicyOffer.estimatedShippingCents, 500);
+    assert.equal(gammaPolicyOffer.estimatedDeliveredPriceCents, 1200);
     console.log("PASS GET /api/cards/:id/offers compatible grouping, shipping, stale, zero-price, and inactive exclusion");
 
     // 5. Test Historical Price API

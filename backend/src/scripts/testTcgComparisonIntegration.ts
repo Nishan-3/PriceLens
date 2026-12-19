@@ -34,7 +34,7 @@ function applySqlFile(psql: string, base: URL, schema: string, relPath: string):
     encoding: "utf8",
     env: {
       ...process.env,
-      PGHOST: base.hostname || "localhost",
+      PGHOST: base.searchParams.get("host") || base.hostname || "localhost",
       PGPORT: base.port || "5432",
       PGUSER: decodeURIComponent(base.username),
       PGPASSWORD: decodeURIComponent(base.password),

@@ -9,8 +9,9 @@ import {
   discoverRetailerBatchFiles,
   loadRetailerDirectory,
 } from "../ingestion/retailerDirectory.js";
-import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
-import { PoliteHttpClient, runWithBoundedConcurrency } from "../ingestion/tcgHttpClient.js";
+import { discoverShopifyCollectionFeeds, ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
+import { PassThrough } from "node:stream";
+import { PoliteHttpClient, TcgHttpError, incomingMessageToResponse, isUnsafeIpAddress, runWithBoundedConcurrency } from "../ingestion/tcgHttpClient.js";
 import { WooCommerceAdapter } from "../ingestion/woocommerceAdapter.js";
 import {
   normalizeGenericCatalogProduct,
@@ -297,6 +298,15 @@ assert.equal(cmp.rejectedOffers.length, 5);
 assert.ok(cmp.rejectedOffers.some(r => r.reasons.includes("ACCESSORY_EXCLUDED")));
 assert.equal(cmp.uncertainOffers.length, 1);
 assert.deepEqual(cmp.uncertainOffers[0]?.reasons, ["MISSING_LANGUAGE"]);
+const setCodeCmp = compareTcgOffers(reference, [
+  { ...cheaperMatching, setName: "SV03: Obsidian Flames" },
+  { ...cheaperMatching, setCode: "PAL", setName: reference.setName },
+  { ...cheaperMatching, setName: "Scarlet & Violet: Base Set" },
+]);
+assert.equal(setCodeCmp.matchedOffers.length, 1);
+assert.equal(setCodeCmp.rejectedOffers.length, 2);
+assert.deepEqual(setCodeCmp.rejectedOffers[0]?.reasons, ["SET_MISMATCH"]);
+assert.deepEqual(setCodeCmp.rejectedOffers[1]?.reasons, ["SET_MISMATCH"]);
 console.log("PASS strict comparison excludes accessories, unresolved identity, and UNKNOWN currency");
 
 // 5. Mocked HTTP client, platform detector, and Shopify pagination + anti-bot block detection.
@@ -455,7 +465,7 @@ const [listCard] = normalizeShopifyProduct(
   },
   { retailerSlug: "tabletop", retailerName: "Tabletop", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
 );
-assert.equal(listCard?.setCode, "MH2");
+assert.equal(listCard?.setCode, "PLST");
 assert.equal(listCard?.collectorNumber, "214/303");
 
 const [psaSlab] = normalizeShopifyProduct(
@@ -489,6 +499,144 @@ const [gradedEventPromo] = normalizeShopifyProduct(
 assert.equal(gradedEventPromo?.category, "SINGLE");
 assert.equal(gradedEventPromo?.isGraded, true);
 assert.equal(gradedEventPromo?.gradingCompany, "PSA");
+
+// Phase 4 regressions: set-code guard for The List, One Piece (SP), single vs sealed false-positives, non-TCG exclusion.
+const mh2Original = {
+  ...listCard!,
+  setName: "Modern Horizons 2",
+  setCode: "MH2",
+};
+assert.equal(compareTcgOffers(mh2Original, [listCard!]).rejectedOffers[0]?.reasons.includes("SET_MISMATCH"), true);
+
+const [opBase] = normalizeShopifyProduct(
+  {
+    id: 9107,
+    title: "Edward.Newgate [OP02-004]",
+    handle: "edward-base",
+    product_type: "One Piece Singles",
+    variants: [{ id: 91071, title: "Near Mint", price: "0.58", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [opSp] = normalizeShopifyProduct(
+  {
+    id: 9108,
+    title: "Edward.Newgate (SP) [OP04 - OP02-004]",
+    handle: "edward-sp",
+    product_type: "One Piece Singles",
+    variants: [{ id: 91081, title: "Near Mint", price: "109.00", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(opSp?.artworkVariant, "SP");
+assert.notEqual(opBase?.artworkVariant, "SP");
+assert.equal(compareTcgOffers(opBase!, [opSp!]).rejectedOffers.length, 1);
+
+const [mkCaseSingle] = normalizeShopifyProduct(
+  {
+    id: 9109,
+    title: "Case of the Trampled Garden [Murders at Karlov Manor]",
+    handle: "case-of-the-trampled-garden",
+    product_type: "MTG Single",
+    variants: [{ id: 91091, title: "Near Mint", price: "0.35", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [ygoStarterSingle] = normalizeShopifyProduct(
+  {
+    id: 9110,
+    title: "Blue-Eyes White Dragon [SDK-001]",
+    handle: "sdk-001",
+    product_type: "Yu-Gi-Oh! Singles",
+    variants: [{ id: 91101, title: "Near Mint", price: "25.00", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [funkoNonTcg] = normalizeShopifyProduct(
+  {
+    id: 9111,
+    title: "Funko Pop! Games: Pokemon - Pikachu #353",
+    handle: "funko-pikachu",
+    product_type: "Collectibles",
+    variants: [{ id: 91111, title: "Default Title", price: "14.99", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(mkCaseSingle?.category, "SINGLE");
+assert.equal(ygoStarterSingle?.category, "SINGLE");
+assert.equal(funkoNonTcg?.category, "UNKNOWN");
+
+// Audit §3 regressions: Yu-Gi-Oh! starter code, bracketed deck/box tags, split card //, prerelease paren, XY kits.
+const [heavyStorm] = normalizeShopifyProduct(
+  {
+    id: 9112,
+    title: "Heavy Storm [YSD-EN027] Common",
+    handle: "heavy-storm-ysd-en027",
+    variants: [{ id: 91121, title: "Near Mint", price: "0.75", available: true }],
+  },
+  { retailerSlug: "eclipse", retailerName: "Eclipse", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [chakaDeckSingle] = normalizeShopifyProduct(
+  {
+    id: 9113,
+    title: "Chaka & Pell [Starter Deck: The Desert Princess and the Pirates]",
+    handle: "chaka-starter",
+    variants: [{ id: 91131, title: "Near Mint", price: "0.25", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [giftBoxSingle] = normalizeShopifyProduct(
+  {
+    id: 9114,
+    title: "General Veers - Prepared (2) (2) [2026 Gift Box]",
+    handle: "general-veers-gift-box",
+    variants: [{ id: 91141, title: "Near Mint", price: "0.50", available: true }],
+  },
+  { retailerSlug: "magic", retailerName: "Magic", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [splitCardSingle] = normalizeShopifyProduct(
+  {
+    id: 9115,
+    title: "Preserve Tradition // Inner Chi [ZEN025] (Part the Mistveil Zen Blitz Deck)",
+    handle: "preserve-tradition-zen025",
+    variants: [{ id: 91151, title: "Near Mint", price: "0.50", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [mistyPrerelease] = normalizeShopifyProduct(
+  {
+    id: 9116,
+    title: "Misty's Seadra (Prerelease) - WoTC Promo - 009/132",
+    handle: "mistys-seadra",
+    variants: [{ id: 91161, title: "Near Mint", price: "12.00", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [xyLatias] = normalizeShopifyProduct(
+  {
+    id: 9117,
+    title: "Potion (17/30) [XY Trainer Kit: Latias]",
+    handle: "potion-latias",
+    variants: [{ id: 91171, title: "Near Mint", price: "0.25", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+const [xyLatios] = normalizeShopifyProduct(
+  {
+    id: 9118,
+    title: "Potion (17/30) [XY Trainer Kit: Latios]",
+    handle: "potion-latios",
+    variants: [{ id: 91181, title: "Near Mint", price: "0.25", available: true }],
+  },
+  { retailerSlug: "iron", retailerName: "Iron", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(heavyStorm?.category, "SINGLE");
+assert.equal(chakaDeckSingle?.category, "SINGLE");
+assert.equal(giftBoxSingle?.category, "SINGLE");
+assert.equal(splitCardSingle?.category, "SINGLE");
+assert.equal(mistyPrerelease?.category, "SINGLE");
+assert.equal(mistyPrerelease?.setName, "WoTC Promo");
+assert.notEqual(xyLatias?.setCode, xyLatios?.setCode);
 console.log("PASS normalizer precision: events, sealed decks, BinderPOS SKU priority, and PSA slabs");
 
 // 7. Link: rel=\"next\" continuation tokens, repeated-page detection, conditional 304, 429 Retry-After, and shared selective enrichment.
@@ -508,6 +656,10 @@ const optHttp = new PoliteHttpClient({
     if (u.startsWith("https://cursor.example/products.json")) {
       const parsed = new URL(u);
       const cursor = parsed.searchParams.get("page_info");
+      const page = parsed.searchParams.get("page") ?? "1";
+      if (!cursor && page !== "1") {
+        return Response.json({ products: [] }, { headers: { ETag: '"etag-c3"' } });
+      }
       if (!cursor) {
         return Response.json(
           { products: [charizardProduct] },
@@ -610,7 +762,7 @@ const repeatRes = await optAdapter.ingestFeed(repeatEntry, {
   extractedAt,
 });
 assert.equal(repeatRes.repeatedPagesDetected, 1);
-assert.equal(repeatRes.paginationStatus, "EXHAUSTED");
+assert.equal(repeatRes.paginationStatus, "INTERRUPTED");
 assert.equal(repeatRes.offers.length, 5);
 
 const conditional304 = await optAdapter.ingestFeed(repeatEntry, {
@@ -626,6 +778,13 @@ const conditional304 = await optAdapter.ingestFeed(repeatEntry, {
 assert.equal(conditional304.notModifiedPages, 1);
 assert.equal(conditional304.paginationStatus, "EXHAUSTED");
 assert.equal(conditional304.offers.length, 0);
+
+const unchangedFilteredPage = await optAdapter.ingestFeed(repeatEntry, {
+  endpointUrl: "https://repeat.example/products.json", currency: "USD", maxPages: 1, pageSize: 1,
+  existingPageEtags: { "page:1": { etag: '"etag-r1"', lastModified: null, isLastPage: false, offerKeys: [] } },
+});
+assert.equal(unchangedFilteredPage.paginationStatus, "CAPPED");
+assert.equal(unchangedFilteredPage.nextPage, 2);
 
 const rateEntry = { ...shopEntry, normalizedDomain: "ratelimit.example", homepageUrl: "https://ratelimit.example/" };
 const rateRes = await optAdapter.ingestFeed(rateEntry, {
@@ -819,5 +978,242 @@ const ldRes = await new JsonLdSitemapAdapter(multiHttp).ingestFeed(ldEntry, {
 assert.equal(ldRes.offers.length, 1);
 assert.equal(ldRes.offers[0]?.setCode, "SPG");
 assert.equal(ldRes.offers[0]?.priceCents, 18999);
+
+const sitemapEndpoint = "https://ld.example/continuation.xml";
+const sitemapPages = [
+  "https://ld.example/products/dead-card",
+  "https://ld.example/products/live-card",
+  "https://ld.example/shop/a-live-card",
+  "https://ld.example/shop/z-last-card",
+];
+const sitemapHttp = new PoliteHttpClient({
+  minHostDelayMs: 0,
+  maxRetries: 0,
+  fetcher: async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) return new Response("User-agent: *\nAllow: /");
+    if (url === sitemapEndpoint) {
+      return new Response(`<urlset>${sitemapPages.map(page => `<url><loc>${page}</loc></url>`).join("")}</urlset>`);
+    }
+    if (url.includes("/dead-card")) return new Response("Not Found", { status: 404 });
+    if (url.endsWith("/products/live-card.json") || url.endsWith("/shop/a-live-card")) {
+      assert.equal(new Headers(init?.headers).get("if-none-match"), '"existing"');
+      return new Response(null, { status: 304 });
+    }
+    return new Response("<html></html>");
+  },
+});
+const sitemap = new JsonLdSitemapAdapter(sitemapHttp);
+const sitemapOptions = {
+  endpointUrl: sitemapEndpoint,
+  currency: "USD",
+  pageSize: 5,
+  extractedAt,
+  existingPageEtags: Object.fromEntries(sitemapPages.map(page => [
+    `sitemap:${page}`, { etag: '"existing"', lastModified: null },
+  ])),
+};
+const unchangedSitemap = await sitemap.ingestFeed(ldEntry, { ...sitemapOptions, startPage: 2, maxPages: 2 });
+assert.equal(unchangedSitemap.notModifiedPages, 2);
+assert.equal(unchangedSitemap.paginationStatus, "CAPPED");
+assert.equal(unchangedSitemap.nextPage, 4);
+
+const staleSitemap = await sitemap.ingestFeed(ldEntry, { ...sitemapOptions, maxPages: 1 });
+assert.equal(staleSitemap.paginationStatus, "CAPPED");
+assert.equal(staleSitemap.nextPage, 2);
+assert.equal(staleSitemap.pageEtags[`sitemap:${sitemapPages[0]}`], undefined);
+
+const exhaustedSitemap = await sitemap.ingestFeed(ldEntry, { ...sitemapOptions, startPage: 4, maxPages: 1 });
+assert.equal(exhaustedSitemap.paginationStatus, "EXHAUSTED");
+assert.equal(exhaustedSitemap.nextPage, 5);
+console.log("PASS sitemap continuation advances across missing products and unchanged pages");
+
+const colHttp = new PoliteHttpClient({
+  minHostDelayMs: 0,
+  maxRetries: 0,
+  fetcher: async input => {
+    const u = String(input);
+    if (u.endsWith("/robots.txt")) return new Response("User-agent: *\nAllow: /");
+    if (u.includes("/collections.json")) {
+      return Response.json({
+        collections: [
+          { handle: "all", title: "All", products_count: 60000 },
+          { handle: "mtg-singles", title: "MTG Singles", products_count: 18000 },
+          { handle: "mtg-singles", title: "Duplicate", products_count: 18000 },
+          { handle: "empty-col", title: "Empty", products_count: 0 },
+          { handle: "huge-col", title: "Huge", products_count: 32000 },
+        ],
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  },
+});
+const subfeeds = await discoverShopifyCollectionFeeds(colHttp, "https://bigstore.example/products.json");
+assert.equal(subfeeds.length, 2);
+assert.equal(subfeeds[0]?.handle, "mtg-singles");
+assert.equal(subfeeds[0]?.fitsUnder25kLimit, true);
+assert.equal(subfeeds[1]?.handle, "huge-col");
+assert.equal(subfeeds[1]?.fitsUnder25kLimit, false);
+console.log("PASS Shopify collection sub-feed discovery deduplicates and flags 25k limit");
+
+// 7. SSRF, DNS pinning, redirect hardening, normalizer collector/set fixes, and honest unknown shipping.
+for (const unsafeIp of [
+  "127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254",
+  "100.64.0.1", "0.0.0.0", "224.0.0.1", "198.18.0.1", "::1", "::",
+  "fe80::1", "fc00::1", "fd12:3456::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+  "::ffff:7f00:1", "64:ff9b::10.0.0.1", "2001:db8::1",
+]) {
+  assert.equal(isUnsafeIpAddress(unsafeIp), true, `Expected unsafe IP: ${unsafeIp}`);
+}
+for (const publicIp of ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"]) {
+  assert.equal(isUnsafeIpAddress(publicIp), false, `Expected safe public IP: ${publicIp}`);
+}
+
+// Pinned-socket responses: malformed status lines become TcgHttpError instead of crashing the process.
+function fakeIncoming(statusCode: number, statusMessage: string, body = "") {
+  const stream = Object.assign(new PassThrough(), {
+    statusCode, statusMessage, headers: { "content-type": "text/plain", "set-cookie": ["a=1", "b=2"] },
+  });
+  stream.end(body);
+  return stream;
+}
+for (const [status, message] of [[999, "Weird"], [101, "Switching"], [200, "Bad\u0100Text"]] as const) {
+  const res = fakeIncoming(status, message, "x");
+  if (status === 200) {
+    const ok = incomingMessageToResponse(res, "https://example.com/");
+    assert.equal(ok.statusText, "");
+    assert.equal(await ok.text(), "x");
+  } else {
+    assert.throws(() => incomingMessageToResponse(res, "https://example.com/"), (e: unknown) => e instanceof TcgHttpError && e.code === "NETWORK");
+  }
+}
+const converted = incomingMessageToResponse(fakeIncoming(200, "OK", "body"), "https://example.com/");
+assert.equal(converted.headers.get("content-type"), "text/plain");
+assert.equal(await converted.text(), "body");
+assert.equal(incomingMessageToResponse(fakeIncoming(301, "Moved"), "https://example.com/").body, null);
+
+let ssrfFetchCalls = 0;
+const ssrfHttp = new PoliteHttpClient({
+  minHostDelayMs: 0,
+  maxRetries: 0,
+  respectRobots: false,
+  dnsLookup: async host => {
+    if (host === "rebind.example") return [{ address: "169.254.169.254", family: 4 }];
+    if (host === "mixed.example") return [{ address: "93.184.216.34", family: 4 }, { address: "10.0.0.2", family: 4 }];
+    if (host === "cdn.safe.example") return [{ address: "127.0.0.1", family: 4 }];
+    return [{ address: "93.184.216.34", family: 4 }];
+  },
+  fetcher: async input => {
+    ssrfFetchCalls++;
+    const u = String(input);
+    if (u === "https://safe.example/redirect-evil") {
+      return new Response(null, { status: 302, headers: { Location: "https://evil.example/steal" } });
+    }
+    if (u === "https://safe.example/redirect-private-dns") {
+      return new Response(null, { status: 302, headers: { Location: "https://cdn.safe.example/secret" } });
+    }
+    if (u === "https://safe.example/loop-a") {
+      return new Response(null, { status: 302, headers: { Location: "https://safe.example/loop-b" } });
+    }
+    if (u === "https://safe.example/loop-b") {
+      return new Response(null, { status: 302, headers: { Location: "https://safe.example/loop-a" } });
+    }
+    if (u === "https://safe.example/redirect-sub") {
+      return new Response(null, { status: 302, headers: { Location: "https://sub.safe.example/ok" } });
+    }
+    if (u === "https://sub.safe.example/ok") {
+      return Response.json({ ok: true });
+    }
+    return new Response("ok", { status: 200 });
+  },
+});
+
+for (const badUrl of [
+  "http://safe.example/products.json",
+  "https://user:pass@safe.example/products.json",
+  "https://safe.example:8443/products.json",
+  "https://localhost/products.json",
+  "https://metadata.google.internal/computeMetadata/v1/",
+  "https://redis/info",
+  "https://[::ffff:127.0.0.1]/admin",
+  "https://rebind.example/products.json",
+  "https://mixed.example/products.json",
+]) {
+  await assert.rejects(
+    ssrfHttp.fetchText(badUrl),
+    err => err instanceof TcgHttpError && (err.code === "INVALID_URL" || err.code === "DISALLOWED_HOST"),
+    `Expected SSRF block for ${badUrl}`,
+  );
+}
+assert.equal(ssrfFetchCalls, 0, "DNS/URL SSRF blocks must prevent fetcher invocation");
+
+await assert.rejects(
+  ssrfHttp.fetchText("https://safe.example/redirect-evil"),
+  err => err instanceof TcgHttpError && err.code === "DISALLOWED_HOST",
+);
+await assert.rejects(
+  ssrfHttp.fetchText("https://safe.example/redirect-private-dns"),
+  err => err instanceof TcgHttpError && err.code === "DISALLOWED_HOST",
+);
+await assert.rejects(
+  ssrfHttp.fetchText("https://safe.example/loop-a"),
+  err => err instanceof TcgHttpError && err.code === "REDIRECT_LOOP",
+);
+const subRedirected = await ssrfHttp.fetchJson<{ ok: boolean }>("https://safe.example/redirect-sub");
+assert.equal(subRedirected.data.ok, true);
+
+// Normalizer regressions: numeric-prefix bracket codes, misprint/reprint parens, LIST/PLIST -> PLST
+const [ygoNumericPrefix] = normalizeShopifyProduct(
+  {
+    id: 9201,
+    title: "A Case for K9 (Secret Rare) [26LP-EN011] Secret Rare",
+    handle: "a-case-for-k9",
+    product_type: "Yu-Gi-Oh! Singles",
+    variants: [{ id: 92011, title: "Near Mint", price: "2.00", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.equal(ygoNumericPrefix?.collectorNumber, "26LP-EN011");
+assert.equal(ygoNumericPrefix?.setCode, "26LP");
+
+const [misprintSingle] = normalizeShopifyProduct(
+  {
+    id: 9202,
+    title: "Trade-In (Unlimited Misprint) [SDWD-EN025] Common",
+    handle: "trade-in-sdwd",
+    product_type: "Yu-Gi-Oh! Singles",
+    variants: [{ id: 92021, title: "Near Mint", price: "1.00", available: true }],
+  },
+  { retailerSlug: "dapper", retailerName: "Dapper", baseUrl: "https://shop.example/", currency: "USD", extractedAt },
+);
+assert.notEqual(misprintSingle?.setName, "Unlimited Misprint");
+assert.equal(misprintSingle?.collectorNumber, "SDWD-EN025");
+
+const recoveredList = recoverPendingListingAttributes({
+  title: "Arasta of the Endless Web [The List]",
+  url: "https://shop.example/products/arasta-the-list",
+  game: "MTG",
+  productCategory: "SINGLE",
+  setCode: "PLIST",
+  setName: "The List",
+  collectorNumber: "205",
+  language: "English",
+  finish: "Normal",
+  isGraded: false,
+  cardCondition: "NM",
+  gradingCompany: null,
+  grade: null,
+});
+assert.equal(recoveredList.setCode, "PLST");
+
+// Honest shipping in compareTcgOffers: unknown shipping on an active competitor withholds cheapest delivered winner.
+const partialShipCmp = compareTcgOffers(reference, [
+  { ...reference, priceCents: 9000, shippingCents: 500 },
+  { ...cheaperMatching, priceCents: 8000, shippingCents: null },
+]);
+assert.equal(partialShipCmp.lowestTotalCents, null);
+assert.equal(partialShipCmp.cheapestOffers.length, 0);
+console.log("PASS SSRF/DNS/redirect hardening, normalizer collector fixes, and honest unknown shipping");
+
 console.log("PASS universal franchises (TCG/Sports/Non-Sports), subdomain redirects, WooCommerce, JSON-LD Sitemap, and pending recovery");
 console.log("All offline TCG ingestion tests passed.");

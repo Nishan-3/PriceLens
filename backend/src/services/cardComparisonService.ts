@@ -6,6 +6,7 @@ import { FRESHNESS_POLICY_HOURS, normalizeCardText } from "../repositories/cardR
 import type { CardOffersQuery } from "../schemas/cardQuerySchema.js";
 import type { TcgOffer } from "../types/tcgListing.js";
 import { compareTcgOffers, matchTcgOffers, type TcgExclusionReason, type TcgMatchReason } from "./tcgComparison.js";
+import { evaluateOfferShipping, type OfferShippingBasis } from "./shippingPolicyService.js";
 
 export type OfferEligibilityReason =
   | TcgMatchReason
@@ -30,7 +31,12 @@ export interface ComparableOfferView {
   itemPriceCents: number | null;
   shippingCents: number | null;
   shippingStatus: "KNOWN" | "UNKNOWN";
+  shippingBasis: OfferShippingBasis;
   deliveredPriceCents: number | null;
+  estimatedShippingCents: number | null;
+  estimatedDeliveredPriceCents: number | null;
+  shippingPolicySourceUrl: string | null;
+  shippingPolicyVerifiedAt: string | null;
   inStock: boolean | null;
   availableQuantity: number | null;
   language: string | null;
@@ -95,6 +101,7 @@ export interface CardOffersComparisonResult {
   summary: {
     totalActiveCandidates: number;
     comparableGroupCount: number;
+    totalGroupCount: number;
     availableOfferCount: number;
     deliveredComparableCount: number;
     excludedOfferCount: number;
@@ -217,12 +224,14 @@ function toOfferView(
   eligibleForDelivered: boolean,
   exclusionReasons: OfferEligibilityReason[],
 ): ComparableOfferView {
-  const deliveredPriceCents =
-    row.priceCents !== null &&
-    row.shippingCents !== null &&
-    Number.isSafeInteger(row.priceCents + row.shippingCents)
-      ? row.priceCents + row.shippingCents
-      : null;
+  const evaluatedShipping = evaluateOfferShipping({
+    itemPriceCents: row.priceCents,
+    listingShippingCents: row.shippingCents,
+    currency: row.currency,
+    productCategory: row.productCategory,
+    isGraded: row.isGraded,
+    policy: row.shippingPolicy,
+  });
 
   return {
     listingId: row.listingId,
@@ -240,7 +249,12 @@ function toOfferView(
     itemPriceCents: row.priceCents,
     shippingCents: row.shippingCents,
     shippingStatus: row.shippingCents === null ? "UNKNOWN" : "KNOWN",
-    deliveredPriceCents,
+    shippingBasis: evaluatedShipping.shippingBasis,
+    deliveredPriceCents: evaluatedShipping.exactDeliveredPriceCents,
+    estimatedShippingCents: evaluatedShipping.shippingCents,
+    estimatedDeliveredPriceCents: evaluatedShipping.estimatedDeliveredPriceCents,
+    shippingPolicySourceUrl: evaluatedShipping.policySourceUrl,
+    shippingPolicyVerifiedAt: evaluatedShipping.policyVerifiedAt,
     inStock: row.inStock,
     availableQuantity: row.availableQuantity,
     language: row.language,
@@ -486,7 +500,8 @@ export function buildCardOffersComparison(
     freshnessPolicyHours: FRESHNESS_POLICY_HOURS,
     summary: {
       totalActiveCandidates: candidates.length,
-      comparableGroupCount: groups.length,
+      comparableGroupCount: groups.filter(g => g.summary.retailerCount >= 2).length,
+      totalGroupCount: groups.length,
       availableOfferCount: totalAvailableOffers,
       deliveredComparableCount: totalDeliveredComparable,
       excludedOfferCount: totalExcludedOffers,

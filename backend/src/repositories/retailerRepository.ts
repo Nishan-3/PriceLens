@@ -70,24 +70,65 @@ function validateCreate(input: CreateRetailerInput) {
   };
 }
 
+function normalizeRetailerDomain(baseUrl: string): string {
+  return new URL(baseUrl).hostname.trim().toLowerCase().replace(/^www\./, "");
+}
+
 async function insert(input: ReturnType<typeof validateCreate>, db: QueryExecutor) {
-  const { rows } = await db.query<Retailer>(
-    `INSERT INTO retailers (name, slug, base_url, is_active)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT ON CONSTRAINT uq_retailers_slug DO NOTHING
-     RETURNING ${columns}`,
-    [input.name, input.slug, input.baseUrl, input.isActive],
-  );
-  return rows[0] ?? null;
+  try {
+    const { rows } = await db.query<Retailer>(
+      `INSERT INTO retailers (name, slug, base_url, is_active)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT ON CONSTRAINT uq_retailers_slug DO NOTHING
+       RETURNING ${columns}`,
+      [input.name, input.slug, input.baseUrl, input.isActive],
+    );
+    return rows[0] ?? null;
+  } catch (error) {
+    const pgCode =
+      typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code: unknown }).code)
+        : "";
+    if (pgCode === "23505") {
+      throw new DuplicateRetailerError("Retailer domain or slug already exists");
+    }
+    throw error;
+  }
 }
 
 export async function createRetailer(
   input: CreateRetailerInput,
   client: DatabaseExecutor = pool,
 ): Promise<Retailer> {
-  const row = await insert(validateCreate(input), client);
+  const data = validateCreate(input);
+  if (data.baseUrl) {
+    const existingByDomain = await findRetailerByNormalizedDomain(normalizeRetailerDomain(data.baseUrl), client);
+    if (existingByDomain) {
+      throw new DuplicateRetailerError(`Retailer domain ${normalizeRetailerDomain(data.baseUrl)} already exists`);
+    }
+  }
+  const row = await insert(data, client);
   if (!row) throw new DuplicateRetailerError("Retailer slug already exists");
   return row;
+}
+
+export async function findRetailerByNormalizedDomain(
+  domain: string,
+  client: DatabaseExecutor = pool,
+): Promise<Retailer | null> {
+  const norm = domain.trim().toLowerCase().replace(/^www\./, "");
+  if (!norm) return null;
+  const db: QueryExecutor = client;
+  const { rows } = await db.query<Retailer>(
+    `SELECT ${columns}
+     FROM retailers
+     WHERE base_url IS NOT NULL
+       AND regexp_replace(lower(base_url), '^https?://(www\\.)?([^/]+).*$', '\\2') = $1
+     ORDER BY id ASC
+     LIMIT 1`,
+    [norm],
+  );
+  return rows[0] ?? null;
 }
 
 export async function findRetailerById(
@@ -132,6 +173,10 @@ export async function getOrCreateRetailer(
   const data = validateCreate(input);
   const existing = await lookup(data.slug, client);
   if (existing) return existing;
+  if (data.baseUrl) {
+    const existingDomain = await findRetailerByNormalizedDomain(normalizeRetailerDomain(data.baseUrl), client);
+    if (existingDomain) return existingDomain;
+  }
 
   // A concurrent winner may disappear before the next READ COMMITTED snapshot.
   for (let attempt = 0; attempt < 3; attempt++) {

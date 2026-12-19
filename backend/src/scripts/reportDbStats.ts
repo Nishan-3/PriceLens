@@ -58,24 +58,49 @@ try {
     ),
     cmp_stats AS (
       SELECT
-        ti.collectible_domain AS domain,
-        ti.game,
-        ti.product_category AS category,
+        grp.domain,
+        grp.game,
+        grp.category,
         count(*)::int AS cross_retailer_comparisons
       FROM (
         SELECT
-          l.variant_id, l.is_graded, l.card_condition, l.grading_company, l.grade, l.latest_currency
+          COALESCE(l.collectible_domain, ti.collectible_domain) AS domain,
+          COALESCE(l.game, ti.game) AS game,
+          COALESCE(l.product_category, ti.product_category) AS category,
+          l.variant_id,
+          l.is_graded,
+          CASE WHEN l.is_graded THEN NULL ELSE l.card_condition END AS eff_condition,
+          CASE WHEN l.is_graded THEN l.grading_company ELSE NULL END AS eff_grading_company,
+          CASE WHEN l.is_graded THEN lower(COALESCE(l.grade, '')) ELSE NULL END AS eff_grade,
+          lower(COALESCE(l.edition, ti.edition, '')) AS eff_edition,
+          lower(COALESCE(l.artwork_variant, '')) AS eff_artwork,
+          lower(COALESCE(l.series, ti.series, '')) AS eff_series,
+          lower(COALESCE(l.rarity, ti.rarity, '')) AS eff_rarity,
+          ti.is_promo,
+          ti.pack_count,
+          ti.cards_per_pack,
+          l.latest_currency
         FROM listings l
+        JOIN retailers r ON r.id = l.retailer_id
+        JOIN tcg_item_variants tv ON tv.variant_id = l.variant_id
+        JOIN tcg_items ti ON ti.product_id = tv.product_id
         WHERE l.listing_domain = 'TCG'
           AND l.is_active = TRUE
+          AND r.is_active = TRUE
           AND l.match_status = 'MATCH'
           AND l.latest_in_stock = TRUE
+          AND l.latest_price_cents > 0
+          AND COALESCE(l.available_quantity, 1) > 0
+          AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()
           AND l.latest_currency <> 'UNKNOWN'
-        GROUP BY 1, 2, 3, 4, 5, 6
+          AND COALESCE(l.language, tv.language) IS NOT NULL
+          AND (
+            (ti.product_category = 'SINGLE' AND ti.collector_number IS NOT NULL AND COALESCE(l.finish, tv.finish) IS NOT NULL AND (l.is_graded = TRUE OR l.card_condition IN ('NM','LP','MP','HP','DMG')))
+            OR (ti.product_category = 'SEALED' AND l.card_condition = 'SEALED')
+          )
+        GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
         HAVING count(DISTINCT l.retailer_id) >= 2
       ) grp
-      JOIN tcg_item_variants tv ON tv.variant_id = grp.variant_id
-      JOIN tcg_items ti ON ti.product_id = tv.product_id
       GROUP BY 1, 2, 3
     )
     SELECT

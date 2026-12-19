@@ -4,6 +4,11 @@ import type { QueryExecutor } from "../repositories/productRepository.js";
 import { recordPriceObservation } from "../repositories/priceHistoryRepository.js";
 import { completeScrapeJob, type ScrapeJob } from "../repositories/scrapeJobRepository.js";
 import type { TcgOffer } from "../types/tcgListing.js";
+import {
+  areSetNamesCompatible,
+  DISTINCT_REPRINT_COLLECTIONS,
+  GENERIC_ERA_SET_CODES,
+} from "./tcgComparison.js";
 
 export type TcgPersistenceOutcome =
   | {
@@ -80,18 +85,58 @@ export interface PersistBatchInput {
 
 export interface UpdateCheckpointInput {
   retailerId: string;
+  catalogUrl?: string;
   scanStatus: CatalogScanStatus;
   nextPage: number;
   nextCursor: string | null;
   pagesFetchedDelta: number;
   rawProductsDelta: number;
   uniqueOffersDelta: number;
-  pageEtags: Record<string, PageEtagEntry>;
+  pageEtags?: Record<string, PageEtagEntry>;
+  updatedPage?: {
+    pageKey: string;
+    etag: string | null;
+    lastModified: string | null;
+    isLastPage: boolean;
+    nextCursor: string | null;
+    offerKeys: string[];
+    notModified?: boolean;
+  };
   boundaryProductIds: readonly string[];
   lastError: string | null;
   resumedMidScan?: boolean;
   resumeStartPage?: number | null;
   completed?: boolean;
+}
+
+export type SubfeedScanStatus =
+  | "PENDING"
+  | "IN_PROGRESS"
+  | "EXHAUSTED"
+  | "CAPPED"
+  | "INTERRUPTED"
+  | "BLOCKED"
+  | "EMPTY";
+
+export interface CatalogSubfeedCheckpoint {
+  id: string;
+  retailerId: string;
+  endpointUrl: string;
+  collectionHandle: string | null;
+  collectionTitle: string | null;
+  reportedProductsCount: number | null;
+  fitsUnder25kLimit: boolean;
+  scanGeneration: number;
+  scanStatus: SubfeedScanStatus;
+  nextPage: number;
+  pageSize: number;
+  nextCursor: string | null;
+  pagesFetched: number;
+  rawProductsSeen: number;
+  uniqueOffersSeen: number;
+  boundaryProductIds: string[];
+  lastError: string | null;
+  lastSyncedAt: Date | null;
 }
 
 export interface CachedRetailerDiscovery {
@@ -108,6 +153,36 @@ function normKey(value: string): string {
   return value.trim().toLowerCase().replace(/[\u2010\u2011]/g, "-").replace(/\s+/g, " ");
 }
 
+/**
+ * JS mirror of SQL tcg_canonical_set_identity() (migration 014): the set code is the identity,
+ * except reprint collections (The List, Mystery Booster...) and generic era codes (XY, EX...),
+ * which are scoped by code and name together.
+ */
+export function canonicalSetKey(normSetCode: string | null, normSetName: string | null): string {
+  const useScoped =
+    (normSetName !== null && DISTINCT_REPRINT_COLLECTIONS.has(normSetName)) ||
+    (normSetCode !== null && GENERIC_ERA_SET_CODES.has(normSetCode));
+  return useScoped ? `${normSetCode ?? ""}|${normSetName ?? ""}` : (normSetCode ?? normSetName ?? "");
+}
+
+/**
+ * Picks the canonical single for an offer among same-name, same-number candidates.
+ * Several compatible candidates are only resolved when exactly one carries the offer's own
+ * canonical set key (the row the unique index assigns); otherwise the offer stays ambiguous.
+ */
+export function selectCompatibleTcgItem<T extends { productId: string; setCode: string | null; setName: string | null }>(
+  offerSetCode: string | null,
+  offerSetName: string | null,
+  candidates: T[],
+): { productId?: string; ambiguous: boolean } {
+  const compatible = candidates.filter(c => isCandidateTcgItemCompatible(offerSetCode, offerSetName, c.setCode, c.setName));
+  if (compatible.length <= 1) return { ...(compatible[0] ? { productId: compatible[0].productId } : {}), ambiguous: false };
+  const offerKey = canonicalSetKey(offerSetCode ? normKey(offerSetCode) : null, offerSetName ? normKey(offerSetName) : null);
+  const exact = compatible.filter(c =>
+    canonicalSetKey(c.setCode ? normKey(c.setCode) : null, c.setName ? normKey(c.setName) : null) === offerKey);
+  return exact.length === 1 ? { productId: exact[0]!.productId, ambiguous: false } : { ambiguous: true };
+}
+
 function getCanonicalItemKey(offer: TcgOffer): string {
   const isSingle = offer.category === "SINGLE";
   const itemName = (isSingle ? offer.cardName : offer.title) ?? offer.title;
@@ -115,9 +190,41 @@ function getCanonicalItemKey(offer: TcgOffer): string {
   if (!isSingle) {
     return `SEALED|${offer.game}|${normName}`;
   }
-  const setKey = normKey((offer.setCode ?? offer.setName) || "");
+  const normSetCode = offer.setCode ? normKey(offer.setCode) : null;
+  const normSetName = offer.setName ? normKey(offer.setName) : null;
+  const setKey = canonicalSetKey(normSetCode, normSetName);
   const normNum = normKey(offer.collectorNumber ?? "").replace(/^#/, "");
   return `SINGLE|${offer.game}|${setKey}|${normNum}|${normName}`;
+}
+
+export function isCandidateTcgItemCompatible(
+  offerSetCode: string | null,
+  offerSetName: string | null,
+  dbSetCode: string | null,
+  dbSetName: string | null,
+): boolean {
+  const leftName = offerSetName ? normKey(offerSetName) : "";
+  const rightName = dbSetName ? normKey(dbSetName) : "";
+  const normDbCode = dbSetCode ? normKey(dbSetCode) : "";
+  if (rightName && DISTINCT_REPRINT_COLLECTIONS.has(rightName) && !leftName && normDbCode !== "plst") {
+    return false;
+  }
+  if (!leftName || !rightName) return true;
+  // Same specific set code on both sides identifies the set; only the name spelling differs
+  // ("Strixhaven: Mystical Archive" vs "Strixhaven: School of Mages Mystical Archive"). Reprint
+  // collections and generic era codes still require compatible names, matching migration 014.
+  const normOfferCode = offerSetCode ? normKey(offerSetCode) : "";
+  if (
+    normOfferCode &&
+    normOfferCode === normDbCode &&
+    !GENERIC_ERA_SET_CODES.has(normOfferCode) &&
+    !DISTINCT_REPRINT_COLLECTIONS.has(leftName) &&
+    !DISTINCT_REPRINT_COLLECTIONS.has(rightName)
+  ) {
+    return true;
+  }
+  const code = normKey(offerSetCode ?? dbSetCode ?? "");
+  return areSetNamesCompatible(code, leftName, rightName);
 }
 
 function getCanonicalVariantKey(productId: string, offer: TcgOffer): string {
@@ -164,7 +271,7 @@ function resolveCardConditionForDb(offer: TcgOffer): TcgOffer["condition"] {
 async function getOrCreateTcgItemAndVariant(
   offer: TcgOffer,
   db: QueryExecutor,
-): Promise<{ productId: string; variantId: string }> {
+): Promise<{ productId: string; variantId: string } | null> {
   const isSingle = offer.category === "SINGLE";
   const itemName = (isSingle ? offer.cardName : offer.title) ?? offer.title;
   const normName = normKey(itemName);
@@ -175,19 +282,29 @@ async function getOrCreateTcgItemAndVariant(
   const collectorNumber = isSingle ? (offer.collectorNumber ?? null) : null;
   const normNumber = collectorNumber ? normKey(collectorNumber).replace(/^#/, "") : null;
 
-  let productId: string | undefined;
-  if (isSingle) {
-    const existing = await db.query<{ productId: string }>(
-      `SELECT product_id::text AS "productId"
+  const findCompatibleSingle = async (): Promise<{ productId?: string | undefined; ambiguous: boolean }> => {
+    const existing = await db.query<{ productId: string; setCode: string | null; setName: string | null }>(
+      `SELECT product_id::text AS "productId", set_code AS "setCode", set_name AS "setName"
        FROM tcg_items
        WHERE product_category = 'SINGLE'
          AND game = $1
-         AND COALESCE(normalized_set_code, normalized_set_name) = $2
+         AND (
+           COALESCE(normalized_set_code, normalized_set_name) = $2
+           OR ($5::text IS NOT NULL AND normalized_set_name = $5
+               AND ($6::text IS NULL OR normalized_set_code IS NULL OR normalized_set_code = $6))
+         )
          AND normalized_collector_number = $3
          AND normalized_name = $4`,
-      [offer.game, normSetCode ?? normSetName, normNumber, normName],
+      [offer.game, normSetCode ?? normSetName, normNumber, normName, normSetName, normSetCode],
     );
-    productId = existing.rows[0]?.productId;
+    return selectCompatibleTcgItem(setCode, setName, existing.rows);
+  };
+
+  let productId: string | undefined;
+  if (isSingle) {
+    const found = await findCompatibleSingle();
+    if (found.ambiguous) return null;
+    productId = found.productId;
   } else {
     const existing = await db.query<{ productId: string }>(
       `SELECT product_id::text AS "productId"
@@ -238,17 +355,9 @@ async function getOrCreateTcgItemAndVariant(
     } else {
       await db.query("DELETE FROM products WHERE id = $1::bigint", [createdProductId]);
       if (isSingle) {
-        const reread = await db.query<{ productId: string }>(
-          `SELECT product_id::text AS "productId"
-           FROM tcg_items
-           WHERE product_category = 'SINGLE'
-             AND game = $1
-             AND COALESCE(normalized_set_code, normalized_set_name) = $2
-             AND normalized_collector_number = $3
-             AND normalized_name = $4`,
-          [offer.game, normSetCode ?? normSetName, normNumber, normName],
-        );
-        productId = reread.rows[0]?.productId;
+        const found = await findCompatibleSingle();
+        if (found.ambiguous || !found.productId) return null;
+        productId = found.productId;
       } else {
         const reread = await db.query<{ productId: string }>(
           `SELECT product_id::text AS "productId"
@@ -259,8 +368,8 @@ async function getOrCreateTcgItemAndVariant(
           [offer.game, normName],
         );
         productId = reread.rows[0]?.productId;
+        if (!productId) throw new Error("Failed to resolve tcg_items row");
       }
-      if (!productId) throw new Error("Failed to resolve tcg_items row");
     }
   }
 
@@ -327,14 +436,16 @@ export async function persistTcgOfferInTransaction(
   const canMatch = !isAccessoryOrUnknown && unresolvedReasons.length === 0;
 
   let resolved: { productId: string; variantId: string } | null = null;
+  let identityCollision = false;
   if (canMatch) {
     resolved = await getOrCreateTcgItemAndVariant(offer, db);
+    if (!resolved) identityCollision = true;
   }
 
   const directUrl = offer.variantUrl ?? offer.productUrl;
   const cardCondition = resolveCardConditionForDb(offer);
-  const isActive = !isAccessoryOrUnknown;
-  const matchStatus = canMatch ? "MATCH" : "PENDING";
+  const isActive = !isAccessoryOrUnknown && offer.priceCents > 0;
+  const matchStatus = canMatch && resolved ? "MATCH" : "PENDING";
 
   const { rows: listingRows } = await db.query<{ id: string }>(
     `INSERT INTO listings (
@@ -440,7 +551,7 @@ export async function persistTcgOfferInTransaction(
     status: "PENDING",
     listingId,
     priceObservationId: observation.id,
-    reasons: unresolvedReasons,
+    reasons: identityCollision ? [...unresolvedReasons, "ambiguous_set_identity_collision"] : unresolvedReasons,
   };
 }
 
@@ -500,6 +611,112 @@ export async function loadRetailerDiscoveryCache(
   return new Map(rows.map(row => [row.slug, row]));
 }
 
+async function hasOptionalTable(tableName: string, db: QueryExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ exists: boolean }>(
+    `SELECT to_regclass($1) IS NOT NULL AS exists`,
+    [tableName],
+  );
+  return Boolean(rows[0]?.exists);
+}
+
+export async function loadCheckpointPageEtags(
+  retailerId: string,
+  catalogUrl: string,
+  db: QueryExecutor,
+  legacyJsonb?: Record<string, PageEtagEntry>,
+): Promise<Record<string, PageEtagEntry>> {
+  const hasPagesTable = await hasOptionalTable("catalog_checkpoint_pages", db);
+  if (!hasPagesTable) {
+    return legacyJsonb ?? {};
+  }
+  const { rows } = await db.query<{
+    pageKey: string;
+    etag: string | null;
+    lastModified: string | null;
+    isLastPage: boolean;
+    nextCursor: string | null;
+    offerKeys: string[];
+  }>(
+    `SELECT page_key AS "pageKey",
+            etag,
+            last_modified AS "lastModified",
+            is_last_page AS "isLastPage",
+            next_cursor AS "nextCursor",
+            offer_keys AS "offerKeys"
+     FROM catalog_checkpoint_pages
+     WHERE retailer_id = $1::bigint
+       AND catalog_url = $2`,
+    [retailerId, catalogUrl],
+  );
+  if (rows.length === 0 && legacyJsonb && Object.keys(legacyJsonb).length > 0) {
+    return legacyJsonb;
+  }
+  const out: Record<string, PageEtagEntry> = {};
+  for (const row of rows) {
+    out[row.pageKey] = {
+      etag: row.etag,
+      lastModified: row.lastModified,
+      isLastPage: row.isLastPage,
+      nextCursor: row.nextCursor,
+      offerKeys: row.offerKeys ?? [],
+    };
+  }
+  return out;
+}
+
+export async function upsertCheckpointPageInTransaction(
+  input: {
+    retailerId: string;
+    catalogUrl: string;
+    pageKey: string;
+    etag: string | null;
+    lastModified: string | null;
+    isLastPage: boolean;
+    nextCursor: string | null;
+    offerKeys: readonly string[];
+    notModified?: boolean;
+  },
+  db: QueryExecutor,
+): Promise<void> {
+  if (!(await hasOptionalTable("catalog_checkpoint_pages", db))) return;
+  if (input.notModified) {
+    await db.query(
+      `UPDATE catalog_checkpoint_pages
+       SET is_last_page = $4,
+           next_cursor = COALESCE($5, next_cursor),
+           updated_at = clock_timestamp()
+       WHERE retailer_id = $1::bigint
+         AND catalog_url = $2
+         AND page_key = $3
+         AND (is_last_page IS DISTINCT FROM $4 OR next_cursor IS DISTINCT FROM COALESCE($5, next_cursor))`,
+      [input.retailerId, input.catalogUrl, input.pageKey, input.isLastPage, input.nextCursor],
+    );
+    return;
+  }
+  await db.query(
+    `INSERT INTO catalog_checkpoint_pages (
+       retailer_id, catalog_url, page_key, etag, last_modified, is_last_page, next_cursor, offer_keys, updated_at
+     ) VALUES ($1::bigint, $2, $3, $4, $5, $6, $7, $8::text[], clock_timestamp())
+     ON CONFLICT (retailer_id, catalog_url, page_key) DO UPDATE SET
+       etag = EXCLUDED.etag,
+       last_modified = EXCLUDED.last_modified,
+       is_last_page = EXCLUDED.is_last_page,
+       next_cursor = EXCLUDED.next_cursor,
+       offer_keys = EXCLUDED.offer_keys,
+       updated_at = clock_timestamp()`,
+    [
+      input.retailerId,
+      input.catalogUrl,
+      input.pageKey,
+      input.etag,
+      input.lastModified,
+      input.isLastPage,
+      input.nextCursor,
+      [...input.offerKeys],
+    ],
+  );
+}
+
 export async function loadAllCatalogCheckpoints(
   db: QueryExecutor,
 ): Promise<Map<string, CatalogScanCheckpoint>> {
@@ -522,6 +739,9 @@ export async function loadAllCatalogCheckpoints(
             last_error AS "lastError"
      FROM catalog_scan_checkpoints`,
   );
+  for (const row of rows) {
+    row.pageEtags = await loadCheckpointPageEtags(row.retailerId, row.catalogUrl, db, row.pageEtags);
+  }
   return new Map(rows.map(row => [row.retailerId, row]));
 }
 
@@ -589,6 +809,12 @@ export async function initOrValidateCatalogCheckpoint(
     existing.pageSize !== input.pageSize;
 
   if (invalidated) {
+    if (await hasOptionalTable("catalog_checkpoint_pages", db)) {
+      await db.query(
+        `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+        [input.retailerId, existing.catalogUrl],
+      );
+    }
     const { rows: reset } = await db.query<CatalogScanCheckpoint>(
       `UPDATE catalog_scan_checkpoints
        SET catalog_url = $2,
@@ -664,7 +890,9 @@ export async function initOrValidateCatalogCheckpoint(
                  last_error AS "lastError"`,
       [input.retailerId, resumeMid, resumeStartPage],
     );
-    return { ...resumed[0]!, invalidated: false };
+    const cp = resumed[0]!;
+    cp.pageEtags = await loadCheckpointPageEtags(input.retailerId, cp.catalogUrl, db, cp.pageEtags);
+    return { ...cp, invalidated: false };
   }
 
   // Starting a routine refresh pass after EXHAUSTED / EMPTY:
@@ -678,6 +906,12 @@ export async function initOrValidateCatalogCheckpoint(
     [input.retailerId, input.catalogUrl],
   );
   const hasPersistedListings = Number(persistedScopeRows[0]?.count ?? "0") > 0;
+  if (!hasPersistedListings && (await hasOptionalTable("catalog_checkpoint_pages", db))) {
+    await db.query(
+      `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+      [input.retailerId, input.catalogUrl],
+    );
+  }
   const { rows: refreshed } = await db.query<CatalogScanCheckpoint>(
     `UPDATE catalog_scan_checkpoints
      SET scan_generation = scan_generation + 1,
@@ -714,13 +948,36 @@ export async function initOrValidateCatalogCheckpoint(
                last_error AS "lastError"`,
     [input.retailerId, hasPersistedListings],
   );
-  return { ...refreshed[0]!, invalidated: false };
+  const refreshedCp = refreshed[0]!;
+  refreshedCp.pageEtags = hasPersistedListings
+    ? await loadCheckpointPageEtags(input.retailerId, refreshedCp.catalogUrl, db, refreshedCp.pageEtags)
+    : {};
+  return { ...refreshedCp, invalidated: false };
 }
 
 export async function updateCatalogCheckpointInTransaction(
   input: UpdateCheckpointInput,
   db: QueryExecutor,
 ): Promise<void> {
+  const hasPagesTable = await hasOptionalTable("catalog_checkpoint_pages", db);
+  if (hasPagesTable && input.updatedPage && input.catalogUrl) {
+    await upsertCheckpointPageInTransaction(
+      {
+        retailerId: input.retailerId,
+        catalogUrl: input.catalogUrl,
+        ...input.updatedPage,
+      },
+      db,
+    );
+  }
+
+  const pageEtagsJson =
+    hasPagesTable
+      ? null
+      : input.pageEtags !== undefined
+        ? JSON.stringify(input.pageEtags)
+        : null;
+
   await db.query(
     `UPDATE catalog_scan_checkpoints
      SET scan_status = $2,
@@ -729,7 +986,7 @@ export async function updateCatalogCheckpointInTransaction(
          pages_fetched = pages_fetched + $5::int,
          raw_products_seen = raw_products_seen + $6::int,
          unique_offers_seen = unique_offers_seen + $7::int,
-         page_etags = $8::jsonb,
+         page_etags = COALESCE($8::jsonb, page_etags),
          boundary_product_ids = $9::jsonb,
          last_error = $10,
          resumed_mid_scan = COALESCE($11, resumed_mid_scan),
@@ -745,7 +1002,7 @@ export async function updateCatalogCheckpointInTransaction(
       input.pagesFetchedDelta,
       input.rawProductsDelta,
       input.uniqueOffersDelta,
-      JSON.stringify(input.pageEtags),
+      pageEtagsJson,
       JSON.stringify(input.boundaryProductIds),
       input.lastError,
       input.resumedMidScan ?? null,
@@ -753,6 +1010,199 @@ export async function updateCatalogCheckpointInTransaction(
       Boolean(input.completed),
     ],
   );
+}
+
+const EXCLUDED_COLLECTION_HANDLE_PATTERN =
+  /^(all|frontpage|new-arrivals|sale|featured-products|on-special|events|gift-cards?|jewelry)$|\b(shirt|shirts|hoodie|hoodies|apparel|clothing|paint|paints|glue|basing|miniatures|warhammer|board-?games?|role-?playing|rpg|dice|sleeves?|deck-?box|playmats?|binders?|folios?|supplies|accessories|toploader|toys?|plush(?:ies)?|puzzles?|lego|fidget|scents?|candles?|springbok|ravensburger|word-?games?)\b/i;
+
+export function isEligibleTcgCollectionFeed(handle: string, title: string): boolean {
+  const combined = `${handle} ${title}`;
+  return !EXCLUDED_COLLECTION_HANDLE_PATTERN.test(handle) && !EXCLUDED_COLLECTION_HANDLE_PATTERN.test(combined);
+}
+
+export async function upsertCatalogSubfeeds(
+  retailerId: string,
+  feeds: readonly {
+    handle: string;
+    title: string;
+    endpointUrl: string;
+    productsCount: number | null;
+    fitsUnder25kLimit: boolean;
+  }[],
+  db: QueryExecutor,
+): Promise<CatalogSubfeedCheckpoint[]> {
+  if (!(await hasOptionalTable("catalog_subfeed_checkpoints", db)) || feeds.length === 0) {
+    return [];
+  }
+  const payload = JSON.stringify(
+    feeds.map(f => ({
+      endpointUrl: f.endpointUrl,
+      collectionHandle: f.handle,
+      collectionTitle: f.title,
+      reportedProductsCount: f.productsCount,
+      fitsUnder25kLimit: f.fitsUnder25kLimit,
+    })),
+  );
+  const { rows } = await db.query<CatalogSubfeedCheckpoint>(
+    `INSERT INTO catalog_subfeed_checkpoints (
+       retailer_id, endpoint_url, collection_handle, collection_title,
+       reported_products_count, fits_under_25k_limit
+     )
+     SELECT $1::bigint, x."endpointUrl", x."collectionHandle", x."collectionTitle",
+            x."reportedProductsCount", x."fitsUnder25kLimit"
+     FROM jsonb_to_recordset($2::jsonb) AS x(
+       "endpointUrl" text, "collectionHandle" text, "collectionTitle" text,
+       "reportedProductsCount" int, "fitsUnder25kLimit" boolean
+     )
+     ON CONFLICT ON CONSTRAINT uq_catalog_subfeed_retailer_endpoint DO UPDATE SET
+       collection_handle = COALESCE(EXCLUDED.collection_handle, catalog_subfeed_checkpoints.collection_handle),
+       collection_title = COALESCE(EXCLUDED.collection_title, catalog_subfeed_checkpoints.collection_title),
+       reported_products_count = COALESCE(EXCLUDED.reported_products_count, catalog_subfeed_checkpoints.reported_products_count),
+       fits_under_25k_limit = EXCLUDED.fits_under_25k_limit,
+       updated_at = clock_timestamp()
+     RETURNING id::text AS id,
+               retailer_id::text AS "retailerId",
+               endpoint_url AS "endpointUrl",
+               collection_handle AS "collectionHandle",
+               collection_title AS "collectionTitle",
+               reported_products_count AS "reportedProductsCount",
+               fits_under_25k_limit AS "fitsUnder25kLimit",
+               scan_generation::int AS "scanGeneration",
+               scan_status AS "scanStatus",
+               next_page::int AS "nextPage",
+               page_size AS "pageSize",
+               next_cursor AS "nextCursor",
+               pages_fetched::int AS "pagesFetched",
+               raw_products_seen::int AS "rawProductsSeen",
+               unique_offers_seen::int AS "uniqueOffersSeen",
+               boundary_product_ids AS "boundaryProductIds",
+               last_error AS "lastError",
+               last_synced_at AS "lastSyncedAt"`,
+    [retailerId, payload],
+  );
+  return rows;
+}
+
+export async function loadCatalogSubfeeds(
+  retailerId: string,
+  db: QueryExecutor,
+): Promise<CatalogSubfeedCheckpoint[]> {
+  if (!(await hasOptionalTable("catalog_subfeed_checkpoints", db))) {
+    return [];
+  }
+  const { rows } = await db.query<CatalogSubfeedCheckpoint>(
+    `SELECT id::text AS id,
+            retailer_id::text AS "retailerId",
+            endpoint_url AS "endpointUrl",
+            collection_handle AS "collectionHandle",
+            collection_title AS "collectionTitle",
+            reported_products_count AS "reportedProductsCount",
+            fits_under_25k_limit AS "fitsUnder25kLimit",
+            scan_generation::int AS "scanGeneration",
+            scan_status AS "scanStatus",
+            next_page::int AS "nextPage",
+            page_size AS "pageSize",
+            next_cursor AS "nextCursor",
+            pages_fetched::int AS "pagesFetched",
+            raw_products_seen::int AS "rawProductsSeen",
+            unique_offers_seen::int AS "uniqueOffersSeen",
+            boundary_product_ids AS "boundaryProductIds",
+            last_error AS "lastError",
+            last_synced_at AS "lastSyncedAt"
+     FROM catalog_subfeed_checkpoints
+     WHERE retailer_id = $1::bigint
+     ORDER BY CASE
+                WHEN collection_handle = '__root_head__' AND scan_status <> 'EXHAUSTED' THEN 0
+                WHEN collection_handle = '__root_head__' THEN 1
+                ELSE 2
+              END ASC,
+              fits_under_25k_limit DESC,
+              CASE scan_status
+                WHEN 'IN_PROGRESS' THEN 0
+                WHEN 'CAPPED' THEN 1
+                WHEN 'PENDING' THEN 2
+                WHEN 'INTERRUPTED' THEN 3
+                ELSE 4
+              END ASC,
+              last_synced_at ASC NULLS FIRST,
+              -- Largest collections first: one full 250-product page covers far more unique
+              -- inventory than page 1 of a small, overlapping collection.
+              reported_products_count DESC NULLS LAST,
+              id ASC`,
+    [retailerId],
+  );
+  return rows;
+}
+
+export async function updateCatalogSubfeedCheckpointInTransaction(
+  input: {
+    subfeedId: string;
+    scanGeneration: number;
+    retailerId: string;
+    endpointUrl: string;
+    scanStatus: SubfeedScanStatus;
+    nextPage: number;
+    pageSize: number;
+    nextCursor: string | null;
+    pagesFetchedDelta: number;
+    rawProductsDelta: number;
+    uniqueOffersDelta: number;
+    boundaryProductIds: readonly string[];
+    lastError: string | null;
+    completed?: boolean;
+    updatedPage?: {
+      pageKey: string;
+      etag: string | null;
+      lastModified: string | null;
+      isLastPage: boolean;
+      nextCursor: string | null;
+      offerKeys: string[];
+      notModified?: boolean;
+    };
+  },
+  db: QueryExecutor,
+): Promise<void> {
+  const updated = await db.query(
+    `UPDATE catalog_subfeed_checkpoints
+     SET scan_status = $2,
+         next_page = $3::int,
+         page_size = $4::int,
+         next_cursor = $5,
+         pages_fetched = pages_fetched + $6::int,
+         raw_products_seen = raw_products_seen + $7::int,
+         unique_offers_seen = unique_offers_seen + $8::int,
+         boundary_product_ids = $9::jsonb,
+         last_error = $10,
+         last_synced_at = CASE WHEN $11 THEN clock_timestamp() ELSE last_synced_at END,
+         updated_at = clock_timestamp()
+     WHERE id = $1::bigint AND scan_generation = $12::bigint
+     RETURNING id`,
+    [
+      input.subfeedId,
+      input.scanStatus,
+      input.nextPage,
+      input.pageSize,
+      input.nextCursor,
+      input.pagesFetchedDelta,
+      input.rawProductsDelta,
+      input.uniqueOffersDelta,
+      JSON.stringify(input.boundaryProductIds),
+      input.lastError,
+      Boolean(input.completed),
+      input.scanGeneration,
+    ],
+  );
+  if (!updated.rows.length) throw new Error("Subfeed scan superseded");
+  if (input.updatedPage) {
+    await upsertCheckpointPageInTransaction(
+      {
+        retailerId: input.retailerId,
+        catalogUrl: input.endpointUrl,
+        ...input.updatedPage,
+      },
+      db,
+    );
+  }
 }
 
 /**
@@ -880,36 +1330,70 @@ async function batchResolveTcgItemsAndVariants(
   }
 
   const itemPayload = JSON.stringify([...uniqueItems.values()]);
+  const ambiguousItemKeys = new Set<string>();
 
-  // Lookup existing items in 1 set-based query.
+  // Lookup existing items in 1 set-based query, returning set metadata to reject collisions.
   const lookupSql = `
     WITH input AS (
       SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
-        "itemKey" text, game text, category text, "normName" text, "setKey" text, "normNumber" text
+        "itemKey" text, game text, category text, "normName" text,
+        "setKey" text, "normSetCode" text, "normSetName" text, "normNumber" text
       )
     )
-    SELECT i."itemKey", t.product_id::text AS "productId"
+    SELECT i."itemKey", t.product_id::text AS "productId", t.set_code AS "setCode", t.set_name AS "setName"
     FROM input i
     JOIN tcg_items t
       ON t.game = i.game
      AND t.product_category = i.category
      AND (
        (i.category = 'SINGLE'
-         AND COALESCE(t.normalized_set_code, t.normalized_set_name) = i."setKey"
+         AND (
+           COALESCE(t.normalized_set_code, t.normalized_set_name) = COALESCE(i."normSetCode", i."normSetName")
+           OR (i."normSetName" IS NOT NULL AND t.normalized_set_name = i."normSetName"
+               AND (i."normSetCode" IS NULL OR t.normalized_set_code IS NULL OR t.normalized_set_code = i."normSetCode"))
+         )
          AND t.normalized_collector_number = i."normNumber"
          AND t.normalized_name = i."normName")
        OR
        (i.category = 'SEALED' AND t.normalized_name = i."normName")
      )`;
 
-  const existingItems = await db.query<{ itemKey: string; productId: string }>(lookupSql, [itemPayload]);
+  const applyItemLookupRows = (
+    rows: Array<{ itemKey: string; productId: string; setCode: string | null; setName: string | null }>,
+  ) => {
+    const byKey = new Map<string, Array<{ productId: string; setCode: string | null; setName: string | null }>>();
+    for (const row of rows) {
+      const list = byKey.get(row.itemKey) ?? [];
+      list.push(row);
+      byKey.set(row.itemKey, list);
+    }
+    for (const [itemKey, candidates] of byKey.entries()) {
+      const item = uniqueItems.get(itemKey);
+      if (!item) continue;
+      if (item.category === "SEALED") {
+        if (candidates[0]) itemIds.set(itemKey, candidates[0].productId);
+        continue;
+      }
+      const selected = selectCompatibleTcgItem(item.setCode, item.setName, candidates);
+      if (selected.productId) {
+        itemIds.set(itemKey, selected.productId);
+      } else if (selected.ambiguous) {
+        ambiguousItemKeys.add(itemKey);
+      }
+    }
+  };
+
+  const existingItems = await db.query<{
+    itemKey: string;
+    productId: string;
+    setCode: string | null;
+    setName: string | null;
+  }>(lookupSql, [itemPayload]);
   statements++;
-  for (const row of existingItems.rows) {
-    itemIds.set(row.itemKey, row.productId);
-  }
+  applyItemLookupRows(existingItems.rows);
 
   const missingItems = [...uniqueItems.values()]
-    .filter(i => !itemIds.has(i.itemKey))
+    .filter(i => !itemIds.has(i.itemKey) && !ambiguousItemKeys.has(i.itemKey))
     .sort((a, b) => a.itemKey.localeCompare(b.itemKey));
   if (missingItems.length > 0) {
     const insertRes = await db.query<{ itemKey: string; productId: string; inserted: boolean }>(
@@ -972,13 +1456,16 @@ async function batchResolveTcgItemsAndVariants(
       await db.query(`DELETE FROM products WHERE id = ANY($1::bigint[])`, [unusedProductIds]);
       statements++;
       const stillMissing = missingItems.filter(i => !itemIds.has(i.itemKey));
-      const reread = await db.query<{ itemKey: string; productId: string }>(lookupSql, [
+      const reread = await db.query<{
+        itemKey: string;
+        productId: string;
+        setCode: string | null;
+        setName: string | null;
+      }>(lookupSql, [
         JSON.stringify(stillMissing),
       ]);
       statements++;
-      for (const row of reread.rows) {
-        itemIds.set(row.itemKey, row.productId);
-      }
+      applyItemLookupRows(reread.rows);
     }
   }
 
@@ -1120,15 +1607,19 @@ export async function persistTcgOfferBatchInTransaction(
       `UPDATE listings
        SET last_checked_at = $3::timestamptz,
            last_seen_at = GREATEST(last_seen_at, $3::timestamptz),
-           last_scan_id = $4::bigint,
+           last_scan_id = CASE
+             WHEN catalog_scope IS NOT DISTINCT FROM $5::text
+               THEN GREATEST(COALESCE(last_scan_id, 0), $4::bigint)
+             ELSE $4::bigint
+           END,
+           catalog_scope = $5::text,
            updated_at = clock_timestamp()
        WHERE retailer_id = $1::bigint
          AND listing_domain = 'TCG'
          AND offer_key = ANY($2::text[])
          AND GREATEST(last_seen_at, last_checked_at) < $3::timestamptz
-         AND (last_scan_id IS NULL OR last_scan_id <= $4::bigint)
        RETURNING id::text AS id`,
-      [input.retailerId, [...input.notModifiedOfferKeys], input.checkedAt, input.scanGeneration],
+      [input.retailerId, [...input.notModifiedOfferKeys], input.checkedAt, input.scanGeneration, input.catalogScope],
     );
     summary.dbStatements++;
     summary.freshnessRefreshedOnly += res.rows.length;
@@ -1156,28 +1647,6 @@ export async function persistTcgOfferBatchInTransaction(
   const { itemIds, variantIds, statements } = await batchResolveTcgItemsAndVariants(matchableOffers, db);
   summary.dbStatements += statements;
 
-  // Read prior latest snapshots for offer_keys in 1 batch query so we avoid duplicate price_history rows.
-  const offerKeys = uniqueOffers.map(o => o.offerKey);
-  const { rows: priorRows } = await db.query<{
-    offerKey: string;
-    latestPriceCents: string | null;
-    latestShippingCents: string | null;
-    latestCurrency: string | null;
-    latestInStock: boolean | null;
-  }>(
-    `SELECT offer_key AS "offerKey",
-            latest_price_cents::text AS "latestPriceCents",
-            latest_shipping_cents::text AS "latestShippingCents",
-            latest_currency AS "latestCurrency",
-            latest_in_stock AS "latestInStock"
-     FROM listings
-     WHERE retailer_id = $1::bigint
-       AND offer_key = ANY($2::text[])`,
-    [input.retailerId, offerKeys],
-  );
-  summary.dbStatements++;
-  const priorByKey = new Map(priorRows.map(r => [r.offerKey, r]));
-
   const listingRowsInput = classified.map(({ offer, isExcluded, unresolvedReasons, canMatch }) => {
     const productId = canMatch ? itemIds.get(getCanonicalItemKey(offer)) : undefined;
     const variantId =
@@ -1191,6 +1660,10 @@ export async function persistTcgOfferBatchInTransaction(
       summary.saved++;
     } else {
       summary.pending++;
+      if (canMatch && !variantId) {
+        summary.pendingReasons["ambiguous_set_identity_collision"] =
+          (summary.pendingReasons["ambiguous_set_identity_collision"] ?? 0) + 1;
+      }
       for (const r of unresolvedReasons) {
         summary.pendingReasons[r] = (summary.pendingReasons[r] ?? 0) + 1;
       }
@@ -1234,7 +1707,7 @@ export async function persistTcgOfferBatchInTransaction(
       url: offer.variantUrl ?? offer.productUrl,
       imageUrl: offer.imageUrl,
       matchStatus: canMatch && variantId ? "MATCH" : "PENDING",
-      isActive: !isExcluded,
+      isActive: !isExcluded && offer.priceCents > 0,
       extractedAt: offer.extractedAt,
       priceCents: offer.priceCents,
       shippingCents: offer.shippingCents,
@@ -1243,7 +1716,7 @@ export async function persistTcgOfferBatchInTransaction(
     };
   });
 
-  const { rows: upserted } = await db.query<{ listingId: string; offerKey: string }>(
+  const { rows: upserted } = await db.query<{ listingId: string; offerKey: string; changed: boolean }>(
     `INSERT INTO listings (
        retailer_id, variant_id, listing_domain, collectible_domain, game, product_category,
        offer_key, external_offer_id, title,
@@ -1322,7 +1795,11 @@ export async function persistTcgOfferBatchInTransaction(
        last_seen_at = GREATEST(listings.last_seen_at, EXCLUDED.last_seen_at),
        last_checked_at = GREATEST(COALESCE(listings.last_checked_at, EXCLUDED.last_checked_at), EXCLUDED.last_checked_at),
        catalog_scope = EXCLUDED.catalog_scope,
-       last_scan_id = EXCLUDED.last_scan_id,
+       last_scan_id = CASE
+         WHEN listings.catalog_scope IS NOT DISTINCT FROM EXCLUDED.catalog_scope
+           THEN GREATEST(COALESCE(listings.last_scan_id, 0), EXCLUDED.last_scan_id)
+         ELSE EXCLUDED.last_scan_id
+       END,
        latest_price_cents = EXCLUDED.latest_price_cents,
        latest_shipping_cents = EXCLUDED.latest_shipping_cents,
        latest_currency = EXCLUDED.latest_currency,
@@ -1330,8 +1807,11 @@ export async function persistTcgOfferBatchInTransaction(
        updated_at = clock_timestamp()
      WHERE listings.listing_domain = 'TCG'
        AND GREATEST(listings.last_seen_at, listings.last_checked_at) < EXCLUDED.last_seen_at
-       AND (listings.last_scan_id IS NULL OR listings.last_scan_id <= EXCLUDED.last_scan_id)
-     RETURNING id::text AS "listingId", offer_key AS "offerKey"`,
+     RETURNING new.id::text AS "listingId", new.offer_key AS "offerKey",
+       (old.id IS NULL OR
+        (old.latest_price_cents, old.latest_shipping_cents, old.latest_currency, old.latest_in_stock)
+        IS DISTINCT FROM
+        (new.latest_price_cents, new.latest_shipping_cents, new.latest_currency, new.latest_in_stock)) AS changed`,
     [
       input.retailerId,
       input.catalogScope,
@@ -1343,7 +1823,7 @@ export async function persistTcgOfferBatchInTransaction(
   summary.dbStatements++;
   summary.listingsUpserted += upserted.length;
 
-  const listingIdByKey = new Map(upserted.map(r => [r.offerKey, r.listingId]));
+  const writtenByKey = new Map(upserted.map(row => [row.offerKey, row]));
   const changedHistoryRows: Array<{
     listingId: string;
     priceCents: number;
@@ -1354,24 +1834,15 @@ export async function persistTcgOfferBatchInTransaction(
   }> = [];
 
   for (const offer of uniqueOffers) {
-    const listingId = listingIdByKey.get(offer.offerKey);
-    if (!listingId) continue;
-    const prior = priorByKey.get(offer.offerKey);
-    const unchanged =
-      prior !== undefined &&
-      prior.latestCurrency !== null &&
-      prior.latestPriceCents === String(offer.priceCents) &&
-      prior.latestShippingCents === (offer.shippingCents === null ? null : String(offer.shippingCents)) &&
-      prior.latestCurrency === offer.currency &&
-      prior.latestInStock === offer.inStock;
-
-    if (unchanged) {
+    const written = writtenByKey.get(offer.offerKey);
+    if (!written) continue;
+    if (!written.changed) {
       summary.unchangedSnapshotsSkipped++;
       continue;
     }
 
     changedHistoryRows.push({
-      listingId,
+      listingId: written.listingId,
       priceCents: offer.priceCents,
       shippingCents: offer.shippingCents,
       currency: offer.currency,

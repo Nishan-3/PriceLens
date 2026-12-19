@@ -268,6 +268,8 @@ export class JsonLdSitemapAdapter {
         }
         const productUrl = slice[i]!;
         const indexNum = startOffset + i + 1;
+        const hasMore = indexNum < productUrls.length;
+        const sliceStatus = hasMore && i + 1 === slice.length ? "CAPPED" : "EXHAUSTED";
         const pageKey = `sitemap:${productUrl}`;
         const prevCache = pageEtags[pageKey];
 
@@ -306,6 +308,7 @@ export class JsonLdSitemapAdapter {
                   });
                 }
                 nextOffset = indexNum;
+                paginationStatus = sliceStatus;
                 continue;
               }
               if (jsonRes.data?.product) {
@@ -354,13 +357,13 @@ export class JsonLdSitemapAdapter {
                 });
               }
               nextOffset = indexNum;
+              paginationStatus = sliceStatus;
               continue;
             }
             productOffers = mapJsonLdToOffers(productUrl, doc.body, retailer, options.currency, extractedAt);
           }
 
           rawProductsCount++;
-          const hasMore = startOffset + i + 1 < productUrls.length;
           pageEtags[pageKey] = {
             etag,
             lastModified,
@@ -390,11 +393,17 @@ export class JsonLdSitemapAdapter {
             for (const o of productOffers) offersByKey.set(o.offerKey, o);
           }
           nextOffset = indexNum;
-          paginationStatus = hasMore && i + 1 === slice.length ? "CAPPED" : "EXHAUSTED";
+          paginationStatus = sliceStatus;
         } catch (error) {
           if (error instanceof TcgHttpError) {
+            if (error.code === "NOT_FOUND" || error.status === 410) {
+              delete pageEtags[pageKey];
+              nextOffset = indexNum;
+              paginationStatus = sliceStatus;
+              continue;
+            }
             errorCode = error.code;
-            retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+            retryAfterMs = parseRetryAfterMs(error.retryAfter, Number.MAX_SAFE_INTEGER);
             if (isAccessRestrictionError(error.code)) {
               blockedByAccessRestriction = true;
             }
@@ -407,7 +416,7 @@ export class JsonLdSitemapAdapter {
     } catch (error) {
       if (error instanceof TcgHttpError) {
         errorCode = error.code;
-        retryAfterMs = parseRetryAfterMs(error.retryAfter, 3_600_000);
+        retryAfterMs = parseRetryAfterMs(error.retryAfter, Number.MAX_SAFE_INTEGER);
         if (isAccessRestrictionError(error.code)) {
           blockedByAccessRestriction = true;
         }
