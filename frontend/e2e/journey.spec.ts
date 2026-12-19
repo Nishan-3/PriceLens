@@ -11,7 +11,7 @@ test("complete search-to-retailer journey", async ({ page }) => {
   const box = page.getByRole("combobox", { name: "Search trading cards" });
   await box.fill("lap");
   await box.pressSequentially("ras");
-  const option = page.getByRole("option", { name: /Lapras/ });
+  const option = page.getByRole("option", { name: /Lapras.*Pokémon/ });
   await expect(option).toBeVisible();
   await box.press("ArrowDown");
   await box.press("Enter");
@@ -37,14 +37,35 @@ test("complete search-to-retailer journey", async ({ page }) => {
 
 test("filters stay in the URL and survive reload and back navigation", async ({ page, isMobile }) => {
   await page.goto("/search?domain=TCG");
+  // In stock is the default and shown as a removable filter.
+  await expect(page.getByRole("button", { name: "Remove filter In stock" })).toBeVisible();
   if (isMobile) await page.getByRole("button", { name: /^Filters/ }).click();
   const scope = isMobile ? page.getByRole("dialog", { name: "Filters" }) : page.getByRole("complementary", { name: "Filters" });
   await scope.getByRole("checkbox", { name: /In stock/ }).click();
-  await expect(page).toHaveURL(/\/search\?domain=TCG&inStockOnly=true$/);
+  await expect(page).toHaveURL(/\/search\?domain=TCG&inStockOnly=false$/);
   await page.reload();
-  await expect(page.getByRole("button", { name: "Remove filter In stock" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remove filter In stock" })).toHaveCount(0);
   await page.goBack();
   await expect(page).toHaveURL(/\/search\?domain=TCG$/);
+  await expect(page.getByRole("button", { name: "Remove filter In stock" })).toBeVisible();
+});
+
+test("homepage spotlight opens the featured comparison group", async ({ page }) => {
+  await page.goto("/");
+  const spot = page.getByRole("article", { name: "Lapras" });
+  await spot.getByRole("link", { name: /Compare 3 stores/ }).click();
+  await expect(page).toHaveURL(/\/cards\/152168\?group=/);
+  await expect(page.getByRole("region", { name: /Lowest item price · Near Mint/ })).toContainText("$48.00");
+});
+
+test("autocomplete shows in-stock matches that open the card", async ({ page }) => {
+  await page.goto("/search?q=x");
+  const box = page.getByRole("combobox", { name: "Search trading cards" });
+  await box.fill("lapras");
+  const group = page.getByRole("group", { name: "In stock now" });
+  await expect(group).toBeVisible();
+  await group.getByRole("option", { name: /Lapras/ }).click();
+  await expect(page).toHaveURL(/\/cards\/152168$/);
 });
 
 test("price history chart is keyboard navigable", async ({ page }) => {

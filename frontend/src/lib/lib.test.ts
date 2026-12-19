@@ -24,6 +24,10 @@ import { centsToDollarsInput, dollarsInputToCents, formatCents } from "./money";
 import { activeNav, parseSearchParams, searchHref, toApiParams, toSearchParams, withChange } from "./searchState";
 import { describeShipping } from "./shipping";
 import { safeHttpUrl } from "./format";
+import { pickSpotlight } from "./spotlight";
+import { cleanSetName, exactPrinting } from "../components/ProductCard";
+import { makeCard, makeOffersComparison } from "../api/fixtures";
+import { isInStockOnly } from "./searchState";
 
 describe("integer-cent money", () => {
   it("formats integer cents in the returned currency", () => {
@@ -60,7 +64,7 @@ describe("integer-cent money", () => {
 describe("URL ⇄ search state", () => {
   it("round-trips documented parameters with exact backend names", () => {
     const sp = new URLSearchParams(
-      "q=charizard&domain=TCG&game=POKEMON&category=SEALED&condition=NM&isGraded=true&gradingCompany=PSA&grade=10&minPriceCents=500&maxPriceCents=2500&inStockOnly=true&sort=price_asc&page=3",
+      "q=charizard&domain=TCG&game=POKEMON&category=SEALED&condition=NM&isGraded=true&gradingCompany=PSA&grade=10&minPriceCents=500&maxPriceCents=2500&inStockOnly=false&sort=price_asc&page=3",
     );
     const s = parseSearchParams(sp);
     expect(toSearchParams(s).toString()).toBe(sp.toString());
@@ -247,5 +251,55 @@ describe("chart axis labels", () => {
     const t = Date.parse("2026-12-18T18:04:00Z");
     expect(formatAxisTime(t, 3_600_000)).toMatch(/\d{1,2}:\d{2}/);
     expect(formatAxisTime(t, 10 * 86_400_000)).toMatch(/^Dec 1[89]$/);
+  });
+});
+
+describe("in-stock default", () => {
+  it("searches fresh, purchasable listings unless the user opts out in the URL", () => {
+    const s = parseSearchParams(new URLSearchParams("q=lapras"));
+    expect(isInStockOnly(s)).toBe(true);
+    expect(toApiParams(s).inStockOnly).toBe(true);
+    expect(toSearchParams(s).toString()).toBe("q=lapras");
+    const all = parseSearchParams(new URLSearchParams("q=lapras&inStockOnly=false"));
+    expect(toApiParams(all).inStockOnly).toBeUndefined();
+    expect(toSearchParams(all).toString()).toBe("q=lapras&inStockOnly=false");
+    // A legacy `inStockOnly=true` link still means in stock.
+    expect(isInStockOnly(parseSearchParams(new URLSearchParams("inStockOnly=true")))).toBe(true);
+  });
+});
+
+describe("homepage spotlight", () => {
+  it("features the genuinely comparable group with the most fresh retailers", () => {
+    const pick = pickSpotlight(makeCard(), makeOffersComparison())!;
+    expect(pick.group.compatibility.condition).toBe("NM");
+    expect(pick.rec.retailerCount).toBe(3);
+    expect(pick.rec.isCrossRetailer).toBe(true);
+  });
+
+  it("builds the condition ladder from the same printing only, each group priced on its own basis", () => {
+    const pick = pickSpotlight(makeCard(), makeOffersComparison())!;
+    // The Japanese PSA 10 ($9.99) is a different printing; the all-stale MP group has no current price.
+    expect(pick.ladder.map(l => [l.label, l.priceCents, l.basis])).toEqual([
+      ["Near Mint", 4800, "ITEM"],
+      ["Lightly Played", 4325, "DELIVERED"],
+      ["Heavily Played", 2900, "ITEM"],
+    ]);
+  });
+
+  it("returns nothing when no group has two or more fresh, eligible retailers", () => {
+    const offers = makeOffersComparison([hpSingleRetailerGroup(), japaneseGradedGroup(), allStaleGroup()]);
+    expect(pickSpotlight(makeCard(), offers)).toBeNull();
+  });
+});
+
+describe("printing line", () => {
+  it("drops a collector number the catalog appended to the set name", () => {
+    expect(cleanSetName(makeCard({ setName: "SM9 - 14/181", collectorNumber: "14/181" }))).toBe("SM9");
+    expect(cleanSetName(makeCard({ setName: "Fossil", collectorNumber: "10/62" }))).toBe("Fossil");
+  });
+
+  it("does not repeat an edition already in the set name or placeholder rarities", () => {
+    const card = makeCard({ setName: "Base Set Unlimited", edition: "Unlimited", rarity: "Unspecified", artworkVariant: null, parallelName: null, isPromo: false });
+    expect(exactPrinting(card)).toBe("Base Set Unlimited");
   });
 });
