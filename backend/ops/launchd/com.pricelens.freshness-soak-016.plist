@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ExitTimeOut</key>
+	<integer>45</integer>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>Label</key>
+	<string>com.pricelens.freshness-soak-016</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__NODE__</string>
+		<string>__ROLLOUT_DIR__/soak-sampler-on-ac.cjs</string>
+		<string>__NODE__</string>
+		<string>dist/scripts/soakFreshness.js</string>
+		<string>--hours</string>
+		<string>72</string>
+		<string>--interval-minutes</string>
+		<string>15</string>
+		<string>--tolerance-minutes</string>
+		<string>10</string>
+		<string>--arm-at-pct</string>
+		<string>95</string>
+		<string>--arm-consecutive</string>
+		<string>3</string>
+		<string>--arm-max-hours</string>
+		<string>48</string>
+		<string>--out</string>
+		<string>__SOAK_OUT__</string>
+		<string>--daemon-log</string>
+		<string>logs/refresh-daemon.out,logs/refresh-daemon.err</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>__ROLLOUT_DIR__/soak.err</string>
+	<key>StandardOutPath</key>
+	<string>__ROLLOUT_DIR__/soak.out</string>
+	<key>ThrottleInterval</key>
+	<integer>60</integer>
+	<key>WorkingDirectory</key>
+	<string>__BACKEND_DIR__</string>
+</dict>
+</plist>

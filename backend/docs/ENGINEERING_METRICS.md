@@ -1700,3 +1700,8 @@ Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33
 - *Leak probe on the restore (30 products, 249 requests):* old code leaked on 120 endpoints; new code after remediation leaked on 0.
 - *Rehearsals:* remediation and scheduling reset rehearsed with exact rollback. 19 of 19 suites pass.
 - *2 vCPU / 12 GB / 50 GB:* judged viable for a low-traffic launch under stated conditions. The API ceiling of 12–18 mixed req/s is an **estimate** and is unmeasured in the cloud.
+
+### 2026-12-19 local reliability rollout and build verification
+
+- [Deployment evidence](RELIABILITY_ROLLOUT_20261219.md#deployment-and-verification) for `56d1c69` covers 184/184 matching compiled files, 192 ledgered deactivations, 7,584,886 prior observations preserved by count and sum, and zero leaks in each 249-request live probe.
+- Freshness measured 91.32% at cutover verification and 63.86% at the first pre-arm sample. The uninterrupted 72-hour gate remains open.

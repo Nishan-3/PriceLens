@@ -1,6 +1,21 @@
 # Controlled live rollout: migration 016 and the reliability fixes
 
-**Status: awaiting owner approval. Nothing below has been run against the live database.** Steps marked ⛔ change production and each needs explicit approval. Branch `fix/backend-reliability` (local, not pushed).
+**Local deployment completed December 19. The clean soak is in pre-arm monitoring.** The procedure below records the original rehearsal and cutover. The following observations supersede its preflight status.
+
+### Deployment and verification
+
+- The rollout applied migration 016 and quarantined the 192 approved listings. The ledger matched the rehearsed IDs. Darkhold Games and Stomping Grounds received the reversible scheduling reset. The 24-hour interval and retailer budgets remain in effect.
+- The drained history count (7,584,886) and sum (192,950,580,504 cents) matched after deployment. Both live probes found zero leaks in 249 requests each. Final rollout checks found zero duplicate offers, orphan history or rollup drift. The prior build, verified dump, ledger and schedule CSV remain available. No rollback was used.
+- The live RBICRU7 checkpoint advanced at page size 125. A bounded live Stomping Grounds job fetched 14 pages in 15 requests. The root-feed completion and earliest deadline were verified with controlled checkpoints on the restored copy.
+- The deployed build came from `211b512` plus local patches captured in `56d1c69`. An isolated `git archive 56d1c69:backend` build with Node 22.12.0, npm 10.9.0, `npm ci --offline` and `npm run build` reproduced all 184 deployed files, including source maps. The SHA-256 of sorted UTF-8 manifest lines (relative path, space, lowercase file SHA-256, LF) is `9978989226693679df1d43ef36aee02f70ee24939809952daf977c01c7d8d6f3`.
+- All 2,415 expected dependency files matched. The live dependency directory contains 36 additional files with a “ 2” suffix under parse5 and entities. Twenty differ from their canonical counterparts. No direct references were found in compiled code or canonical package files. The comparison verifies files on disk. Process memory was outside the comparison.
+- The API, worker and 016 sampler run under launchd from the backend directory in the frontend checkout. The reliability branch owns the matching source. The API and soak templates expand with the backend directory, rollout directory, Node executable and unique output path. The deployed copy of `ops/launchd/soak-sampler-on-ac.cjs` resides in the rollout directory. The worker template matches its installed configuration. These templates describe the running deployment.
+
+### Soak observation on December 19, Central time
+
+The AC launcher entered pre-arm monitoring at 19:29:12 CST. The first sample at 19:29:26 measured 63.86% freshness and zero expired leases. The daemon reported 62.74% at 19:35:22, down from 91.32% at 15:58:52. The cause of the decline is unverified. Zero of three qualifying readings had accumulated. The official file was absent and covered time was zero.
+
+The sampler checks every 15 minutes for up to 48 hours before arming. Three consecutive samples at or above 95% start the official window. A gap or sample error resets the pre-arm streak. The official run requires a passing summary with at least 72 continuous hours. The interval tolerance is 10 minutes. An observed monitor gap fails the run. The sampler records a final observation at or beyond the deadline.
 
 ## 0. What ships
 
@@ -106,12 +121,12 @@
 | Schema must go | Roll back every remediation run first (the down migration refuses otherwise), then run `migrations/rollback/016_refresh_deadlines_page_size_and_price_placeholders.down.sql`, which drops the guard triggers, function, ledger, registry and columns. |
 | Catastrophic | Restore the pre-016 dump into a new database, verify fingerprints and switch `DATABASE_URL`. Restore takes about 158 s plus verification. |
 
-## 6. Outstanding blockers and limits
+## 6. Original rehearsal blockers and limits
 
-1. **Not done yet:** live rollout, post-deploy probe, and a passing uninterrupted 72 h clean soak. Live freshness was 89.92% at 2026-12-19 20:29Z on the old code.
+1. **At rehearsal time:** live rollout, post-deploy probe, and a passing uninterrupted 72 h clean soak. Live freshness was 89.92% at 2026-12-19 20:29Z on the old code.
 2. **Flipside:** about 41.8 h per pass at the unchanged per-retailer limit (2,507 overlapping sub-feed pages, 4.68% of listings), so about 2% of all listings stay stale. Needs collection-overlap reduction.
 3. **Constellation:** about 20.3 h per pass. Fits a 24 h interval, not 20 h.
-4. **`GET /api/cards/stats?market=ALL`:** exceeds the 15 s statement timeout on full data (pre-existing; the frontend does not use it). Fix or block it before a 2-vCPU deployment.
+4. **`GET /api/cards/stats?market=ALL`:** exceeds the 15 s statement timeout on full data (pre-existing; the frontend does not use it). The deployed controller now returns HTTP 503 with `Cache-Control: no-store` for normalized ALL statistics before querying PostgreSQL. Default and US statistics remain available. The expensive query still needs optimization.
 5. **The 304 path:** does not re-evaluate `is_active`. It can only keep a row inactive, never activate one. Products beyond Shopify's 25,000-product depth remain unreachable.
 6. **Superseded rehearsal databases** on the live cluster use 11.6 GB (F6). Drop them only with separate approval.
 7. **Cloud:** provider not chosen; nothing provisioned. Sizing is in `DEPLOYMENT_ARCHITECTURE.md` §1a.
