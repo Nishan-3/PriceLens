@@ -1705,3 +1705,24 @@ Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33
 
 - [Deployment evidence](RELIABILITY_ROLLOUT_20261219.md#deployment-and-verification) for `56d1c69` covers 184/184 matching compiled files, 192 ledgered deactivations, 7,584,886 prior observations preserved by count and sum, and zero leaks in each 249-request live probe.
 - Freshness measured 91.32% at cutover verification and 63.86% at the first pre-arm sample. The uninterrupted 72-hour gate remains open.
+
+### 2026-12-20 freshness regression fixes (commits 400b559, ae879f5, a8c00b5; not deployed)
+
+- *Root cause (read-only production evidence):* freshness fell from 91.32% to 53.05% (15:58–20:33 CST).
+  - 22 collections over Shopify's 25,000-product page-number limit were excluded after HTTP 400 at page 101. They held 2,175,886 active listings (33.2%); 1,572,922 were stale.
+  - From 00:37Z, HTTP 429s were retried about every 60 s and occupied every scheduler slot. Offers per 10-minute sample fell from 4k–75k to 0–2k.
+- *Fixes:*
+  - depth-limit stops become completed capped passes, with the boundary from the effective page size;
+  - persisted per-retailer 429 backoff (10 min doubling to 6 h, ±20%, at least Retry-After);
+  - a platform cooldown when 3 retailers are throttled within 10 min (15 min doubling to 2 h);
+  - fair sub-feed priority (accessible products × waiting time);
+  - exact-duplicate collection deduplication.
+- *Migration 017 on the 7.3M-listing restore:* 80 ms up, 43 ms down, idempotent.
+- *Capped-pass rehearsal on the restore (HTTP mocked from restored listings):*
+  - 100 requests (pages 1–100, none past the limit) refreshed 396,005 listings in 38.3 s, with 720 MB WAL.
+  - No listings were added or deactivated and no price history was written.
+  - 6,100 listings beyond the limit were unchanged, and the integrity snapshot was identical.
+- *Planner:* 19 of 22 production depth rows become due with no data change (0 under the old rule); the other 3 are due at 15:45 CST. Planner query about 12 s on the cold copy for both old and new code.
+- *Demand vs capacity (estimate):* about 15,600 pages/day against 32k–34.5k requests/day at the measured post-deploy rate.
+- *Tests:* 19 of 19 suites pass on a disposable PostgreSQL 18 cluster with 001–017. Coverage includes depth boundaries at 7 page sizes, 400/429 classification, Retry-After, cooldown persistence and escalation, concurrent workers, interruption recovery, history preservation, and planner/runner parity.
+- *Unmeasured:* live canary, recovery time once throttling ends (estimated 5–7 h), and the 72-hour clean soak.
