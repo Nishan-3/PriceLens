@@ -215,9 +215,9 @@ export interface ArmingState {
  * Arming gate for a clean soak: the official run starts only after `required` consecutive samples
  * meet the coverage target. It only decides *when* the run starts; pass/fail stays summarizeSoak's.
  */
-export function advanceArming(state: ArmingState, freshPct: number, targetPct: number, required: number): ArmingState {
+export function advanceArming(state: ArmingState, freshPct: number | null, targetPct: number, required: number): ArmingState {
   if (state.armed) return state;
-  const consecutive = freshPct >= targetPct ? state.consecutive + 1 : 0;
+  const consecutive = freshPct !== null && freshPct >= targetPct ? state.consecutive + 1 : 0;
   return { armed: consecutive >= Math.max(1, required), consecutive };
 }
 
@@ -236,6 +236,7 @@ export function summarizeSoak(records: SoakRecord[], rules: SoakRules): SoakSumm
   let sampleErrors = 0;
   let monitorStarts = 0;
   let reportedSuspendSeconds = 0;
+  let monitorGaps = 0;
   let firstInterruptionMs: number | null = null;
   const noteInterruption = (ms: number) => {
     if (firstInterruptionMs === null || ms < firstInterruptionMs) firstInterruptionMs = ms;
@@ -252,6 +253,8 @@ export function summarizeSoak(records: SoakRecord[], rules: SoakRules): SoakSumm
     } else if (record.kind === "monitor_start") {
       monitorStarts++;
     } else if (record.kind === "monitor_gap") {
+      monitorGaps++;
+      noteInterruption(Date.parse(record.at) - (record.wallSeconds ?? 0) * 1000);
       reportedSuspendSeconds += Math.max(0, (record.wallSeconds ?? 0) - (record.monotonicSeconds ?? record.wallSeconds ?? 0));
     }
   }
@@ -324,6 +327,7 @@ export function summarizeSoak(records: SoakRecord[], rules: SoakRules): SoakSumm
   if (samples.length === 0) failureReasons.push("no samples recorded");
   if (gaps.some(g => g.kind === "missing_samples")) failureReasons.push(`monitoring gap: ${gaps.filter(g => g.kind === "missing_samples").length} gap(s) longer than ${rules.intervalMinutes + rules.toleranceMinutes} min`);
   if (gaps.some(g => g.kind === "trailing")) failureReasons.push("monitoring interrupted: no sample since the last allowed interval");
+  if (monitorGaps > 0) failureReasons.push(`${monitorGaps} sampler interval(s) missed or delayed beyond tolerance`);
   if (sampleErrors > 0) failureReasons.push(`${sampleErrors} failed sample(s) (database unavailable or query error)`);
   if (clockAnomalies > 0) failureReasons.push(`${clockAnomalies} non-monotonic sample time(s)`);
   if (belowTarget > 0) failureReasons.push(`${belowTarget} sample(s) below ${targetPct}% freshness`);
@@ -584,7 +588,7 @@ async function main(): Promise<void> {
   let tick = 0;
   let previous = { wallMs: Date.now(), monoMs: performance.now() };
   try {
-    while (!controller.signal.aborted && Date.now() <= deadline) {
+    while (!controller.signal.aborted) {
       if (!arming.armed && Date.now() > armDeadline) {
         console.error(JSON.stringify({ event: "soak_arming_expired", at: new Date().toISOString() }));
         stopReason = "arming_expired";
@@ -594,6 +598,7 @@ async function main(): Promise<void> {
       if (tick > 0) {
         const gap = detectMonitorGap(previous, now, intervalMs, toleranceMinutes * 60_000);
         if (gap) {
+          if (!arming.armed) arming = advanceArming(arming, null, armAtPct!, armConsecutive);
           appendRecord(currentFile(), gap);
           console.error(JSON.stringify({ event: "soak_monitor_gap", ...gap }));
         }
@@ -612,12 +617,19 @@ async function main(): Promise<void> {
             console.error(JSON.stringify({ event: "soak_started", out, at: sample.sampledAt, hours }));
           }
         }
-        if (arming.armed) appendRecord(out, sample);
+        if (arming.armed) {
+          appendRecord(out, sample);
+          // A timer can wake just past the deadline, or the prior observation can land just before it.
+          // Finish only after recording the observation that covers the end of the requested window.
+          if (Date.parse(sample.sampledAt) >= deadline) break;
+        }
       } catch (error) {
         // A failed sample (database unavailable, query timeout) is evidence and fails an armed run.
+        if (!arming.armed) arming = advanceArming(arming, null, armAtPct!, armConsecutive);
         const message = error instanceof Error ? error.message : String(error);
         appendRecord(currentFile(), { kind: "sample_error", at: new Date().toISOString(), message: message.slice(0, 500) });
         console.error(JSON.stringify({ event: "soak_sample_error", at: new Date().toISOString(), message }));
+        if (Date.now() >= deadline) break;
       }
       tick++;
       // Next due tick in the future; ticks missed while asleep are skipped, not replayed.

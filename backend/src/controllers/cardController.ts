@@ -26,6 +26,15 @@ export const getCardStats: RequestHandler = async (req, res) => {
     return;
   }
 
+  // Temporary protection for the full-catalog query on production-sized data.
+  if (query.data.market === "ALL") {
+    res.set("Cache-Control", "no-store").status(503).json({
+      success: false,
+      message: "All-market card statistics are temporarily unavailable. Use market=US.",
+    });
+    return;
+  }
+
   const stats = await getCardCatalogStats(undefined, query.data.market);
   res.json({ success: true, data: stats });
 };

@@ -1641,7 +1641,12 @@ async function runTests(): Promise<void> {
       for (const endpoint of publicEndpoints) {
         const res = await fetch(baseUrl + endpoint);
         const text = await res.text();
-        assert.ok(res.status === 200 || res.status === 400, `${endpoint} -> ${res.status}`);
+        if (endpoint === "/api/cards/stats?market=ALL") {
+          assert.equal(res.status, 503);
+          assert.equal(res.headers.get("cache-control"), "no-store");
+        } else {
+          assert.ok(res.status === 200 || res.status === 400, `${endpoint} -> ${res.status}`);
+        }
         if (text.includes(String(PLACEHOLDER)) || text.includes("9999999")) found.push(endpoint);
       }
       return found;

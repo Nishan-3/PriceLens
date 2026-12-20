@@ -73,6 +73,8 @@ console.log("PASS soak summary enforces 72h coverage, 95% freshness, lease recov
   let st = { armed: false, consecutive: 0 };
   for (const pct of [94.9, 95, 95.2, 94.99, 95, 95.1]) st = advanceArming(st, pct, 95, 3);
   assert.deepEqual(st, { armed: false, consecutive: 2 });
+  const interrupted = advanceArming(st, null, 95, 3);
+  assert.deepEqual(interrupted, { armed: false, consecutive: 0 }, "a missing or failed sample resets the arming streak");
   st = advanceArming(st, 96, 95, 3);
   assert.deepEqual(st, { armed: true, consecutive: 3 });
   assert.deepEqual(advanceArming(st, 10, 95, 3), st, "armed stays armed; later dips are judged by summarizeSoak");
@@ -106,6 +108,12 @@ console.log("PASS soak summary enforces 72h coverage, 95% freshness, lease recov
   const withSuspend = summarizeSoak([...healthyRun(4), gapEvent, ...healthyRun(4, 480 + 45)], RULES);
   assert.equal(withSuspend.reportedSuspendSeconds, 27_900);
   assert.equal(withSuspend.passed, false);
+  const delayedSampler: SoakRecord = {
+    kind: "monitor_gap", at: at(60), wallSeconds: 26 * 60, monotonicSeconds: 26 * 60,
+  };
+  const reportedGap = summarizeSoak([...healthy, delayedSampler], RULES);
+  assert.equal(reportedGap.gaps.length, 0);
+  assert.equal(reportedGap.passed, false, "a reported sampler gap fails even if sample timestamps look continuous");
 
   // Process crash and supervised restart: a restart inside the tolerance loses no observation...
   const quickRestart: SoakRecord[] = [
