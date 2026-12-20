@@ -244,6 +244,30 @@ export async function configureRetailerRefreshPolicy(
   );
 }
 
+/**
+ * SQL form of subfeedDeadlineMs(sf) <= now for a catalog_subfeed_checkpoints row `sf` joined to its
+ * retailer `r`. Keep in step with tcgCatalogRunner.subfeedDeadlineMs (a parity test checks both).
+ */
+export const SUBFEED_DUE_SQL = `(
+  CASE
+    WHEN sf.scan_status = 'BLOCKED' THEN FALSE
+    WHEN sf.scan_status = 'INTERRUPTED' THEN CASE
+      WHEN coalesce(sf.last_error, '') LIKE 'RESPONSE_TOO_LARGE_AT_MINIMUM_PAGE_SIZE%'
+        THEN coalesce(sf.updated_at, '-infinity') <= now() - interval '24 hours'
+      -- Shopify's depth limit: a complete capped pass, due one interval after the pass started.
+      WHEN coalesce(sf.last_error, '') ~ '^HTTP 400\\M' AND sf.next_cursor IS NULL
+           AND sf.next_page > floor(25000.0 / greatest(sf.page_size, 1))
+        THEN coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') <= now() - (r.refresh_interval_hours * interval '1 hour')
+      -- Any other HTTP 400: retried once per interval.
+      WHEN coalesce(sf.last_error, '') ~ '^HTTP 400\\M'
+        THEN coalesce(sf.updated_at, '-infinity') <= now() - (r.refresh_interval_hours * interval '1 hour')
+      ELSE TRUE
+    END
+    WHEN sf.scan_status IN ('EXHAUSTED', 'EMPTY')
+      THEN coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') <= now() - (r.refresh_interval_hours * interval '1 hour')
+    ELSE TRUE
+  END)`;
+
 export async function loadRetailerRefreshCandidates(
   db: QueryExecutor,
   filter: {
@@ -348,10 +372,7 @@ export async function loadRetailerRefreshCandidates(
          ? `EXISTS (
              SELECT 1 FROM catalog_subfeed_checkpoints sf
              WHERE sf.retailer_id = r.id
-               AND (sf.scan_status IN ('PENDING', 'IN_PROGRESS', 'CAPPED')
-                 OR (sf.scan_status = 'INTERRUPTED' AND (sf.fits_under_25k_limit OR coalesce(sf.last_error, '') NOT LIKE '%HTTP 400%'))
-                 OR (sf.scan_status IN ('EXHAUSTED', 'EMPTY')
-                     AND coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') < now() - (r.refresh_interval_hours * interval '1 hour')))
+               AND ${SUBFEED_DUE_SQL}
            ) OR NOT EXISTS (SELECT 1 FROM catalog_subfeed_checkpoints sf WHERE sf.retailer_id = r.id)`
          : "FALSE"} AS has_due_subfeeds,
        r.retailer_lifecycle_status,

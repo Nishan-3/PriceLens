@@ -145,6 +145,8 @@ export interface CatalogSubfeedCheckpoint {
   /** When the current (or last completed) pass started at page 1; null before migration 016 data. */
   scanStartedAt: Date | null;
   updatedAt: Date | null;
+  /** When the sub-feed was discovered: a never-scanned sub-feed has been waiting since then. */
+  createdAt: Date | null;
 }
 
 export interface CachedRetailerDiscovery {
@@ -1112,7 +1114,10 @@ export async function upsertCatalogSubfeeds(
                unique_offers_seen::int AS "uniqueOffersSeen",
                boundary_product_ids AS "boundaryProductIds",
                last_error AS "lastError",
-               last_synced_at AS "lastSyncedAt"`,
+               last_synced_at AS "lastSyncedAt",
+               scan_started_at AS "scanStartedAt",
+               updated_at AS "updatedAt",
+               created_at AS "createdAt"`,
     [retailerId, payload],
   );
   return rows;
@@ -1145,7 +1150,8 @@ export async function loadCatalogSubfeeds(
             last_error AS "lastError",
             last_synced_at AS "lastSyncedAt",
             scan_started_at AS "scanStartedAt",
-            updated_at AS "updatedAt"
+            updated_at AS "updatedAt",
+            created_at AS "createdAt"
      FROM catalog_subfeed_checkpoints
      WHERE retailer_id = $1::bigint
      ORDER BY CASE

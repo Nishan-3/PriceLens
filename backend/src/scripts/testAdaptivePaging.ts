@@ -8,13 +8,22 @@ const {
   MIN_RESPONSE_PAGE_SIZE,
   RESPONSE_SIZE_PAGE_LADDER,
   ShopifyAdapter,
+  isBeyondShopifyDepthLimit,
   nextSmallerResponsePageSize,
   rebasePageNumber,
+  shopifyLastAccessiblePage,
 } = await import("../ingestion/shopifyAdapter.js");
 const { PoliteHttpClient } = await import("../ingestion/tcgHttpClient.js");
-const { RESPONSE_TOO_LARGE_AT_MINIMUM, RESPONSE_TOO_LARGE_RETRY_MS, orderDueSubfeeds, subfeedDeadlineMs } = await import(
-  "../ingestion/tcgCatalogRunner.js"
-);
+const {
+  RESPONSE_TOO_LARGE_AT_MINIMUM,
+  RESPONSE_TOO_LARGE_RETRY_MS,
+  classifySubfeedInterruption,
+  isDepthLimitInterruption,
+  orderDueSubfeeds,
+  subfeedDeadlineMs,
+  subfeedPriority,
+} = await import("../ingestion/tcgCatalogRunner.js");
+
 const { isPublishablePrice, placeholderPriceKey } = await import("../services/tcgPersistenceService.js");
 
 // ---- Ladder and offset arithmetic ----
@@ -160,30 +169,116 @@ const contiguous = (from: number, count: number) => Array.from({ length: count }
 }
 
 // ---- Sub-feed deadlines (Stomping Grounds shape) ----
+const interval = 24 * 3_600_000;
+const t = (iso: string) => new Date(iso);
+const base = {
+  lastError: null as string | null, fitsUnder25kLimit: true, updatedAt: null as Date | null, reportedProductsCount: null as number | null,
+  nextPage: 1, pageSize: 250, nextCursor: null as string | null, createdAt: null as Date | null, collectionHandle: null as string | null,
+};
 {
-  const interval = 24 * 3_600_000;
-  const t = (iso: string) => new Date(iso);
   const now = Date.parse("2026-12-19T17:30:00Z");
-  const base = { lastError: null, fitsUnder25kLimit: true, updatedAt: null, reportedProductsCount: null };
-  const rootHead = { ...base, scanStatus: "EXHAUSTED" as const, scanStartedAt: t("2026-12-18T17:05:00Z"), lastSyncedAt: t("2026-12-18T17:23:00Z"), reportedProductsCount: 25_000 };
+  const rootHead = { ...base, collectionHandle: "__root_head__", scanStatus: "EXHAUSTED" as const, scanStartedAt: t("2026-12-18T17:05:00Z"), lastSyncedAt: t("2026-12-18T17:23:00Z"), reportedProductsCount: 25_000 };
   const lateCollection = { ...base, scanStatus: "EXHAUSTED" as const, scanStartedAt: t("2026-12-18T22:39:00Z"), lastSyncedAt: t("2026-12-18T22:40:00Z") };
   const legacyNoStart = { ...base, scanStatus: "EXHAUSTED" as const, scanStartedAt: null, lastSyncedAt: t("2026-12-18T17:00:00Z") };
   assert.equal(subfeedDeadlineMs(rootHead, interval, now), Date.parse("2026-12-19T17:05:00Z"), "anchored on pass start, not completion");
   assert.equal(subfeedDeadlineMs(lateCollection, interval, now), Date.parse("2026-12-19T22:39:00Z"));
   assert.equal(subfeedDeadlineMs(legacyNoStart, interval, now), Date.parse("2026-12-19T17:00:00Z"), "pre-016 rows fall back to last sync");
   const due = orderDueSubfeeds([lateCollection, rootHead, legacyNoStart], interval, now);
-  assert.deepEqual(due, [legacyNoStart, rootHead], "completed sub-feeds that are not due never hold back due ones");
+  assert.deepEqual(new Set(due), new Set([legacyNoStart, rootHead]), "completed sub-feeds that are not due never hold back due ones");
   // An unfinished pass is due now and is finished before overdue completed sub-feeds start.
-  const inProgress = { ...base, scanStatus: "IN_PROGRESS" as const, scanStartedAt: t("2026-12-19T17:00:00Z"), lastSyncedAt: null };
+  const inProgress = { ...base, scanStatus: "IN_PROGRESS" as const, nextPage: 4, scanStartedAt: t("2026-12-19T17:00:00Z"), lastSyncedAt: null };
   assert.equal(orderDueSubfeeds([rootHead, inProgress], interval, now)[0], inProgress);
-  // Never schedulable: blocked, and beyond Shopify's 25k depth limit.
-  assert.equal(subfeedDeadlineMs({ ...base, scanStatus: "BLOCKED", scanStartedAt: null, lastSyncedAt: null }, interval, now), null);
-  assert.equal(subfeedDeadlineMs({ ...base, scanStatus: "INTERRUPTED", lastError: "HTTP 400: HTTP", fitsUnder25kLimit: false, scanStartedAt: null, lastSyncedAt: null }, interval, now), null);
+  assert.equal(subfeedDeadlineMs({ ...base, scanStatus: "BLOCKED", scanStartedAt: null, lastSyncedAt: null }, interval, now), null, "blocked feeds are never scheduled");
   // Too large even at the minimum page size: backed off, not retried every cycle.
   const tooLarge = { ...base, scanStatus: "INTERRUPTED" as const, lastError: `${RESPONSE_TOO_LARGE_AT_MINIMUM}: Response exceeds 5242880 bytes`, updatedAt: t("2026-12-19T17:00:00Z"), scanStartedAt: null, lastSyncedAt: null };
   assert.equal(subfeedDeadlineMs(tooLarge, interval, now), Date.parse("2026-12-19T17:00:00Z") + RESPONSE_TOO_LARGE_RETRY_MS);
   assert.equal(orderDueSubfeeds([tooLarge], interval, now).length, 0);
   console.log("PASS each sub-feed keeps an independent deadline anchored on its pass start");
+}
+
+// ---- Shopify pagination depth limit: boundary from the effective page size ----
+{
+  assert.equal(shopifyLastAccessiblePage(250), 100);
+  assert.equal(shopifyLastAccessiblePage(125), 200);
+  assert.equal(shopifyLastAccessiblePage(100), 250);
+  assert.equal(shopifyLastAccessiblePage(25), 1_000);
+  assert.equal(shopifyLastAccessiblePage(20), 1_250, "the legacy root step-down size");
+  assert.equal(shopifyLastAccessiblePage(5), 5_000);
+  assert.equal(shopifyLastAccessiblePage(30), 833, "a non-divisor size stops at the last page fully inside the limit");
+  for (const size of [250, 125, 100, 25, 20, 5, 30]) {
+    const last = shopifyLastAccessiblePage(size);
+    assert.ok(last * size <= 25_000 && (last + 1) * size > 25_000, `page ${last} at ${size} is the last accessible page`);
+    assert.equal(isBeyondShopifyDepthLimit(last, size), false);
+    assert.equal(isBeyondShopifyDepthLimit(last + 1, size), true);
+  }
+  console.log("PASS pagination depth boundary is derived from the effective page size, not hardcoded to page 100");
+}
+
+// ---- The 22 production checkpoints and HTTP 400 vs other interruptions ----
+{
+  const now = Date.parse("2026-12-20T03:00:00Z");
+  // Exact shape of all 22 rows in production (12-20 02:40Z): INTERRUPTED, 'HTTP 400: HTTP', page 101 at 250,
+  // no cursor, over 25k products, and neither pass start nor last sync recorded.
+  const prodRows = [116_835, 31_579, 30_785, 116_087, 30_697, 116_933, 116_933].map(reported => ({
+    ...base, scanStatus: "INTERRUPTED" as const, lastError: "HTTP 400: HTTP", nextPage: 101, pageSize: 250,
+    fitsUnder25kLimit: false, reportedProductsCount: reported, scanStartedAt: null, lastSyncedAt: null,
+    updatedAt: t("2026-12-19T00:12:00Z"),
+  }));
+  for (const row of prodRows) {
+    assert.equal(classifySubfeedInterruption(row), "DEPTH_LIMIT");
+    assert.equal(isDepthLimitInterruption(row), true);
+    assert.equal(subfeedDeadlineMs(row, interval, now), Number.NEGATIVE_INFINITY, "never refreshed under the old rule: due now");
+  }
+  assert.equal(orderDueSubfeeds(prodRows, interval, now).length, prodRows.length, "every one becomes eligible with no data change");
+  // A depth-limited pass that recorded its start is due one interval after that start.
+  const withStart = { ...prodRows[0]!, scanStartedAt: t("2026-12-19T22:00:00Z") };
+  assert.equal(subfeedDeadlineMs(withStart, interval, now), Date.parse("2026-12-20T22:00:00Z"));
+  // The same stop at other page sizes: depth limit only beyond that size's own boundary.
+  for (const [pageSize, nextPage] of [[125, 201], [25, 1_001], [5, 5_001], [20, 1_251]] as const) {
+    assert.equal(classifySubfeedInterruption({ ...prodRows[0]!, pageSize, nextPage }), "DEPTH_LIMIT", `size ${pageSize}`);
+    assert.equal(classifySubfeedInterruption({ ...prodRows[0]!, pageSize, nextPage: nextPage - 1 }), "CLIENT_ERROR", `size ${pageSize} inside the limit`);
+  }
+  // Unrelated HTTP 400 inside the accessible range: neither permanent exclusion nor a retry every cycle.
+  const badRequest = { ...base, scanStatus: "INTERRUPTED" as const, lastError: "HTTP 400: HTTP", nextPage: 3, updatedAt: t("2026-12-20T01:00:00Z"), scanStartedAt: null, lastSyncedAt: null };
+  assert.equal(classifySubfeedInterruption(badRequest), "CLIENT_ERROR");
+  assert.equal(subfeedDeadlineMs(badRequest, interval, now), Date.parse("2026-12-21T01:00:00Z"));
+  // A cursor position is never a depth-limit stop (cursor pagination has no depth limit).
+  assert.equal(classifySubfeedInterruption({ ...prodRows[0]!, nextCursor: "https://x.example/products.json?page_info=abc" }), "CLIENT_ERROR");
+  // HTTP 429 and server errors are retryable and resume where they stopped.
+  for (const lastError of ["HTTP 429: RATE_LIMITED", "HTTP 503: SERVER", "Request timed out after 20000 ms", "Refresh aborted by shutdown signal"]) {
+    const row = { ...base, scanStatus: "INTERRUPTED" as const, lastError, nextPage: 40, scanStartedAt: null, lastSyncedAt: null };
+    assert.equal(classifySubfeedInterruption(row), "RETRYABLE", lastError);
+    assert.equal(subfeedDeadlineMs(row, interval, now), now);
+  }
+  assert.equal(classifySubfeedInterruption({ ...base, lastError: "HTTP 4000 weird", nextPage: 101 }), "RETRYABLE", "word boundary on the status");
+  console.log("PASS the 22 production depth-limit checkpoints become due; HTTP 400 depth stops, other 400s and 429s are told apart");
+}
+
+// ---- Fair ordering: large overdue catalogs are not held back by new small collections ----
+{
+  const now = Date.parse("2026-12-20T03:00:00Z");
+  // Dragon Egg shape: root head (230k listings stale) due since 12-19 21:34, six small never-scanned
+  // collections discovered at 23:00.
+  const rootHead = { ...base, collectionHandle: "__root_head__", scanStatus: "EXHAUSTED" as const, scanStartedAt: t("2026-12-18T21:34:00Z"), lastSyncedAt: t("2026-12-18T23:10:00Z") };
+  const newSmall = Array.from({ length: 6 }, (_, i) => ({
+    ...base, collectionHandle: `new-${i}`, scanStatus: "PENDING" as const, reportedProductsCount: 400,
+    createdAt: t("2026-12-19T23:00:00Z"), scanStartedAt: null, lastSyncedAt: null,
+  }));
+  const ordered = orderDueSubfeeds([...newSmall, rootHead], interval, now);
+  assert.equal(ordered[0], rootHead, "the overdue root head goes first");
+  // Starvation protection: a small collection that has waited long enough outranks a large one that just became due.
+  const oldSmall = { ...newSmall[0]!, createdAt: t("2026-12-14T00:00:00Z") };
+  const justDueLarge = { ...base, scanStatus: "EXHAUSTED" as const, reportedProductsCount: 20_000, scanStartedAt: t("2026-12-19T02:55:00Z"), lastSyncedAt: t("2026-12-19T03:30:00Z") };
+  assert.equal(orderDueSubfeeds([justDueLarge, oldSmall], interval, now)[0], oldSmall);
+  assert.ok(subfeedPriority(oldSmall, now, now) > subfeedPriority(justDueLarge, Date.parse("2026-12-20T02:55:00Z"), now));
+  // Over-25k collections are weighted by what a pass can actually read, not their full size.
+  const huge = { ...base, scanStatus: "EXHAUSTED" as const, reportedProductsCount: 116_835, scanStartedAt: t("2026-12-19T00:00:00Z"), lastSyncedAt: null };
+  const capSized = { ...huge, reportedProductsCount: 25_000 };
+  assert.equal(subfeedPriority(huge, Date.parse("2026-12-20T00:00:00Z"), now), subfeedPriority(capSized, Date.parse("2026-12-20T00:00:00Z"), now));
+  // A pass already under way still finishes first (bounds how long its later pages age).
+  const midPass = { ...base, scanStatus: "INTERRUPTED" as const, lastError: "HTTP 429: RATE_LIMITED", nextPage: 7, reportedProductsCount: 300, scanStartedAt: t("2026-12-20T02:00:00Z"), lastSyncedAt: null };
+  assert.equal(orderDueSubfeeds([rootHead, ...newSmall, midPass], interval, now)[0], midPass);
+  console.log("PASS due sub-feeds are ordered by waiting inventory with starvation protection");
 }
 
 // ---- Placeholder prices are source-specific; expensive cards stay valid ----

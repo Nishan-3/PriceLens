@@ -14,6 +14,22 @@ import {
 } from "./tcgHttpClient.js";
 
 /** Page size the adapter falls back to after a server rejects a full page; the only learned page size. */
+/**
+ * Shopify's storefront products.json rejects page-number requests past its 25,000th product
+ * (HTTP 400). Cursor (page_info) pagination is not subject to this depth limit.
+ */
+export const SHOPIFY_PAGINATION_DEPTH_LIMIT = 25_000;
+
+/** Last page number whose products all lie inside the accessible depth at this page size. */
+export function shopifyLastAccessiblePage(pageSize: number): number {
+  return Math.max(1, Math.floor(SHOPIFY_PAGINATION_DEPTH_LIMIT / Math.max(1, Math.floor(pageSize))));
+}
+
+/** True when a page-number position lies beyond the accessible depth at its own page size. */
+export function isBeyondShopifyDepthLimit(nextPage: number, pageSize: number): boolean {
+  return nextPage > shopifyLastAccessiblePage(pageSize);
+}
+
 export const SHOPIFY_STEP_DOWN_PAGE_SIZE = 100;
 
 /**
