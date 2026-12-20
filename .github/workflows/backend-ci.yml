@@ -128,7 +128,7 @@ jobs:
           SQL
           echo "DATABASE_URL=postgresql://pricelens_ci:$password@127.0.0.1:$DB_PORT/pricelens_test" >> "$GITHUB_ENV"
 
-      - name: Apply migrations 001-016 and check schema constraints
+      - name: Apply migrations 001-017 and check schema constraints
         run: |
           psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/001_initial_schema.sql
           psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f tests/database/test_initial_schema.sql
@@ -151,6 +151,7 @@ jobs:
           psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/014_prevent_tcg_set_collisions.sql
           psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/015_listings_autovacuum.sql
           psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql
+          psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f migrations/017_rate_limit_cooldowns.sql
 
       - name: Verify connection and repositories
         run: |
