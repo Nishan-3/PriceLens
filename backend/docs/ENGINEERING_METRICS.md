@@ -1726,3 +1726,17 @@ Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33
 - *Demand vs capacity (estimate):* about 15,600 pages/day against 32k–34.5k requests/day at the measured post-deploy rate.
 - *Tests:* 19 of 19 suites pass on a disposable PostgreSQL 18 cluster with 001–017. Coverage includes depth boundaries at 7 page sizes, 400/429 classification, Retry-After, cooldown persistence and escalation, concurrent workers, interruption recovery, history preservation, and planner/runner parity.
 - *Unmeasured:* live canary, recovery time once throttling ends (estimated 5–7 h), and the 72-hour clean soak.
+
+### 2026-12-20 live rollout of the 017 fixes (local host)
+
+- *Backup:* 503 MB dump, checksum-verified; full restore in 194 s with clean integrity.
+- *Rollout:*
+  - migration 017 applied;
+  - build from `a8c00b5` differs from the prior deployment in exactly 9 modules;
+  - worker drained with 0 running jobs and restarted at 03:25:44Z.
+- *Live evidence:*
+  - a stored page-101 `HTTP 400` collection restarted at page 1;
+  - each 429 was answered with no retry, a pause of at least `Retry-After`, and headers recorded;
+  - 3 throttled Shopify stores started a 15-minute platform cooldown, with zero Shopify jobs during it;
+  - listing and price-history integrity identical across the canaries.
+- *Unmeasured:* freshness recovery (46.55% at 03:30Z while Shopify throttling continues) and the 72-hour soak.

@@ -1,6 +1,6 @@
 # Freshness regression fixes: capped collections, HTTP 429 policy and fair sub-feed scheduling
 
-**Status: implemented, tested and rehearsed locally. Not deployed. Every live step below needs approval.**
+**Status: deployed locally on December 20, 2026 (steps 1–6 below, approved). Freshness recovery and the 72-hour soak are still pending.** See [Deployment record](#deployment-record-december-20-utc).
 Commits on `fix/backend-reliability`, on top of `e382083`:
 
 | Commit | Content |
@@ -169,3 +169,20 @@ Not changed: request budgets (`--max-pages 5`, `--max-requests 15`), concurrency
 - Duplicate detection compares stored page fingerprints. It needs one complete pass of each feed first.
 - The platform cooldown is keyed by `retailers.platform`, so a throttle specific to one store's CDN can still pause other stores on the same platform for 15 min. This is deliberately conservative.
 - The planner query (about 12 s cold on the copy) is a pre-existing risk against the 15 s pool timeout. It is unchanged by this work and worth a separate, measured optimisation.
+
+## Deployment record (December 20, UTC)
+
+Evidence: `.metrics/rollout/live-20261220-017/` in the main checkout.
+
+- **03:17:52 backup.** `backups/pricelens_pre_017_20261220T031752Z.dump`: 503,172,452 bytes, SHA-256 `ede7248c…`, 185 TOC entries. A full restore to a disposable cluster took 194 s, with 7,330,025 listings (6,813,262 active) and zero duplicates, orphans, invalid prices, placeholders or rollup drift.
+- **03:19 build.** Built from `a8c00b5` in isolation with Node 22.12.0, npm 10.9.0 and `npm ci --offline`. Its 184 files differ from the deployed build in exactly the 9 changed modules. Manifest SHA-256 `7d20a0beeca35754a5a434169adaa02092a5ac67d15390ebed7376ad110f34bf`.
+- **03:23:22 migration 017.** Applied and verified (3 columns, 2 tables, 0 paused retailers).
+- **03:23:30 worker stopped**, with 0 running jobs. The old build was retained as `dist-before-017`.
+- **Canaries.** Both stores were throttled. Neither changed any listing or price-history row, and the integrity snapshot was identical to the baseline.
+  - `magic-and-monsters`: 1 catalog request answered 429 with `Retry-After: 60`; no retry, a 625 s pause, the event recorded with headers.
+  - `phat-catz-gaming`: its stored `HTTP 400` page-101 collection restarted at page 1 with a new pass start, then answered 429 and was paused for 484 s.
+- **03:25:44 worker started.**
+  - The first cycle triggered the Shopify cooldown: 3 stores within 10 minutes, 15 minutes long, until 03:41:17.
+  - 3 queued jobs were deferred without spending an attempt.
+  - No Shopify job started during the cooldown; 20 JSON-LD jobs ran instead.
+- **Freshness 46.55%** at 03:30, while Shopify throttling continues. The API was not restarted, as it imports none of the changed modules.
