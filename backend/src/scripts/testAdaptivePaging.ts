@@ -23,7 +23,9 @@ const {
   subfeedDeadlineMs,
   subfeedPriority,
 } = await import("../ingestion/tcgCatalogRunner.js");
-
+const { computeRateLimitPauseSeconds, evaluateCandidatePlan, selectCycleEntries } = await import(
+  "../services/priceRefreshScheduler.js"
+);
 const { isPublishablePrice, placeholderPriceKey } = await import("../services/tcgPersistenceService.js");
 
 // ---- Ladder and offset arithmetic ----
@@ -279,6 +281,94 @@ const base = {
   const midPass = { ...base, scanStatus: "INTERRUPTED" as const, lastError: "HTTP 429: RATE_LIMITED", nextPage: 7, reportedProductsCount: 300, scanStartedAt: t("2026-12-20T02:00:00Z"), lastSyncedAt: null };
   assert.equal(orderDueSubfeeds([rootHead, ...newSmall, midPass], interval, now)[0], midPass);
   console.log("PASS due sub-feeds are ordered by waiting inventory with starvation protection");
+}
+
+// ---- Rate-limit pause: bounded exponential backoff with jitter, Retry-After honoured ----
+{
+  const mid = () => 0.5;
+  assert.equal(computeRateLimitPauseSeconds(1, null, 600, 21_600, mid), 600);
+  assert.equal(computeRateLimitPauseSeconds(2, null, 600, 21_600, mid), 1_200);
+  assert.equal(computeRateLimitPauseSeconds(3, null, 600, 21_600, mid), 2_400);
+  assert.equal(computeRateLimitPauseSeconds(30, null, 600, 21_600, mid), 21_600, "bounded");
+  assert.equal(computeRateLimitPauseSeconds(1, null, 600, 21_600, () => 0), 480, "-20% jitter");
+  assert.equal(computeRateLimitPauseSeconds(1, null, 600, 21_600, () => 0.999999), 720, "+20% jitter");
+  assert.equal(computeRateLimitPauseSeconds(30, null, 600, 21_600, () => 0.999999), 21_600, "jitter never exceeds the bound");
+  assert.equal(computeRateLimitPauseSeconds(1, 7_200, 600, 21_600, mid), 7_200, "a longer Retry-After wins");
+  assert.equal(computeRateLimitPauseSeconds(1, 30, 600, 21_600, mid), 600, "a short Retry-After does not shorten the pause");
+  assert.equal(computeRateLimitPauseSeconds(1, 10_000_000, 600, 21_600, mid), 86_400, "absurd Retry-After capped at a day");
+  assert.equal(computeRateLimitPauseSeconds(1, Number.NaN, 600, 21_600, mid), 600);
+  console.log("PASS rate-limit pause grows exponentially with jitter, is bounded and honours Retry-After");
+}
+
+// ---- Fair cycle selection and planner pauses ----
+{
+  const entry = (id: string) => ({ retailerId: id, slug: id, name: id, targetUrl: null, action: "ENQUEUE" as const, reason: "", refreshIntervalHours: 24, nextRefreshAt: null });
+  const strikes = new Map([["a", { rateLimitStrikes: 2 }], ["b", { rateLimitStrikes: 1 }], ["c", { rateLimitStrikes: 0 }], ["d", { rateLimitStrikes: 3 }], ["e", { rateLimitStrikes: 0 }], ["f", { rateLimitStrikes: 0 }]]);
+  const { selected, heldBack } = selectCycleEntries(["a", "b", "c", "d", "e", "f"].map(entry), strikes, 5, 1);
+  assert.deepEqual(selected.map(e => e.retailerId), ["a", "c", "e", "f"], "one recovering retailer per cycle; healthy retailers fill the rest");
+  assert.equal(heldBack, 2);
+  const candidate = {
+    retailerId: "1", name: "S", slug: "s", baseUrl: "https://s.example", catalogUrl: null, exactProductUrl: null, feedUrl: null,
+    platform: "SHOPIFY" as const, discoveryStatus: "SHOPIFY_INDEXABLE", discoveryEndpoint: "https://s.example/products.json",
+    discoveryCurrency: "USD", discoveryReason: null, preferredPageSize: 250, maxResponsePageSize: null, retailerLifecycleStatus: "COMPLETED",
+    refreshIntervalHours: 24, lastRefreshedAt: null, nextRefreshAt: null, refreshPausedUntil: null, rateLimitedUntil: null,
+    rateLimitStrikes: 0, consecutiveFailures: 0, refreshMaxRequests: null, refreshMaxConcurrency: 1, paginationLimitReached: false,
+    hasDueSubfeeds: false, hasRunningJob: false, pendingJobId: null, pendingJobScheduledAt: null, pendingJobNextAttemptAt: null,
+  };
+  const now = new Date("2026-12-20T03:00:00Z");
+  const later = new Date("2026-12-20T03:30:00Z");
+  assert.equal(evaluateCandidatePlan(candidate, now, false).action, "ENQUEUE");
+  assert.equal(evaluateCandidatePlan({ ...candidate, rateLimitedUntil: later, rateLimitStrikes: 2 }, now, true).action, "SKIP_PAUSED", "even a forced run respects a 429 pause");
+  const cooled = evaluateCandidatePlan(candidate, now, true, true, later);
+  assert.equal(cooled.action, "SKIP_PAUSED");
+  assert.match(cooled.reason, /Platform-wide rate-limit cooldown for SHOPIFY/);
+  assert.equal(evaluateCandidatePlan(candidate, now, false, true, new Date("2026-12-20T02:59:00Z")).action, "ENQUEUE", "an expired cooldown does not pause");
+  console.log("PASS recovering retailers cannot monopolize a cycle; 429 pauses and platform cooldowns gate the planner");
+}
+
+// ---- HTTP client: 429 classification, header capture, no blind in-client retry ----
+{
+  let calls = 0;
+  const statusFor: Record<string, () => Response> = {
+    "/429": () => new Response("slow down", { status: 429, headers: { "x-request-id": "req-1", "set-cookie": "secret=1", "content-type": "text/plain", "cf-ray": "abc-DFW" } }),
+    "/429-ra": () => new Response("slow down", { status: 429, headers: { "retry-after": "0", "content-type": "text/plain" } }),
+    "/429-long": () => new Response("slow down", { status: 429, headers: { "retry-after": "3600", "content-type": "text/plain" } }),
+    "/400": () => new Response("bad", { status: 400, headers: { "content-type": "text/plain" } }),
+  };
+  const http = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 2, retryBaseDelayMs: 1,
+    fetcher: async input => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname === "/robots.txt") return new Response("User-agent: *\nAllow: /", { headers: { "content-type": "text/plain" } });
+      calls++;
+      return statusFor[url.pathname]!();
+    },
+  });
+  await assert.rejects(http.fetchText("https://rl.example/429"), (e: { code: string; status: number; responseHeaders: Record<string, string> }) => {
+    assert.equal(e.code, "RATE_LIMITED");
+    assert.equal(e.status, 429);
+    assert.equal(e.responseHeaders["x-request-id"], "req-1");
+    assert.equal(e.responseHeaders["cf-ray"], "abc-DFW");
+    assert.equal(e.responseHeaders["set-cookie"], undefined, "cookies are never captured");
+    return true;
+  });
+  assert.equal(calls, 1, "a 429 without Retry-After is not retried in the client");
+  const observed = http.getLastRateLimitObservation();
+  assert.equal(observed?.host, "rl.example");
+  assert.equal(observed?.retryAfterMs, null);
+  assert.equal(http.getMetrics().rateLimitedResponses, 1);
+  calls = 0;
+  await assert.rejects(http.fetchText("https://rl.example/429-ra"), { code: "RATE_LIMITED" });
+  assert.equal(calls, 3, "a short Retry-After is honoured in the client (bounded by maxRetries)");
+  calls = 0;
+  await assert.rejects(http.fetchText("https://rl.example/429-long"), { code: "RATE_LIMITED" });
+  assert.equal(calls, 1, "a long Retry-After goes back to the scheduler");
+  assert.equal(http.getLastRateLimitObservation()?.retryAfterMs, 3_600_000);
+  calls = 0;
+  await assert.rejects(http.fetchText("https://rl.example/400"), { code: "HTTP", status: 400 });
+  assert.equal(calls, 1, "HTTP 400 is never retried");
+  assert.equal(http.getMetrics().rateLimitedResponses, 5);
+  console.log("PASS HTTP 429 vs 400 classification, allow-listed header capture and no blind in-client 429 retry");
 }
 
 // ---- Placeholder prices are source-specific; expensive cards stay valid ----

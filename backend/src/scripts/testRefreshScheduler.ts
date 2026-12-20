@@ -25,6 +25,7 @@ const {
   runAutomatedRefreshScheduler,
   runPriceRefreshCycle,
   SUBFEED_DUE_SQL,
+  maybeStartPlatformCooldown,
 } = await import("../services/priceRefreshScheduler.js");
 const { ShopifyAdapter } = await import("../ingestion/shopifyAdapter.js");
 const { runShopifyCollectionSubfeedsIngestion, subfeedDeadlineMs, DEPTH_LIMIT_REACHED } = await import("../ingestion/tcgCatalogRunner.js");
@@ -116,6 +117,15 @@ async function setupIsolatedSchema(): Promise<void> {
       CONSTRAINT uq_catalog_subfeed_retailer_endpoint UNIQUE (retailer_id, endpoint_url),
       FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
     );
+    CREATE TABLE ${schema}.platform_rate_limit_cooldowns (
+      LIKE public.platform_rate_limit_cooldowns INCLUDING ALL
+    );
+    CREATE TABLE ${schema}.rate_limit_events (
+      LIKE public.rate_limit_events INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
+    );
+    CREATE INDEX ON ${schema}.rate_limit_events (platform, observed_at DESC);
   `);
 }
 
@@ -1065,10 +1075,118 @@ async function runCappedCollectionTests(): Promise<void> {
   console.log("PASS planner SQL and runner deadlines agree on every sub-feed state");
 }
 
+async function runRateLimitTests(): Promise<void> {
+  await pool.query(`DELETE FROM rate_limit_events; DELETE FROM platform_rate_limit_cooldowns`);
+  const hosts = ["rl-a", "rl-b", "rl-c", "rl-d"];
+  const ids = new Map<string, string>();
+  for (const slug of hosts) ids.set(slug, await seedRetailer(`${slug} store`, slug, 24));
+  const log: FetchLog[] = [];
+  let throttled = new Set(hosts);
+  const fetcher = catalogFetch(log, url => {
+    const slug = url.hostname.replace(".invalid", "");
+    if (throttled.has(slug)) {
+      return new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain", "x-request-id": `req-${slug}`, "set-cookie": "s=1" } });
+    }
+    return jsonResponse({ products: [cardProduct(500)] });
+  });
+  const http = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 2, retryBaseDelayMs: 1, fetcher });
+  const cycle = { pool, httpClient: http, retailerSlugs: hosts, concurrency: 1, maxRetailers: 4, force: true, random: () => 0.5 };
+
+  // Widespread simultaneous throttling: three retailers answer 429 and the fourth is never contacted.
+  const first = await runPriceRefreshCycle(cycle);
+  assert.equal(first.rateLimitedJobs, 3);
+  assert.equal(first.deferredByCooldown, 1);
+  const contacted = new Set(log.map(l => new URL(l.url).hostname));
+  assert.equal(contacted.size, 3, "the fourth retailer is deferred, not requested");
+  assert.equal(log.length, 3, "one request per throttled retailer: no blind in-client retries");
+  const cooldown = (await pool.query(`SELECT * FROM platform_rate_limit_cooldowns WHERE platform = 'SHOPIFY'`)).rows[0];
+  assert.equal(cooldown.strikes, 1);
+  assert.equal(cooldown.distinct_retailers, 3);
+  assert.ok(Math.abs(minutesFromNow(cooldown.cooldown_until) - 15) < 2, "15-minute first platform cooldown (±10% jitter)");
+  const events = (await pool.query(`SELECT * FROM rate_limit_events ORDER BY id`)).rows;
+  assert.equal(events.length, 3);
+  assert.ok(events.every(e => e.http_status === 429 && e.response_headers["x-request-id"]?.startsWith("req-") && !("set-cookie" in e.response_headers)));
+  assert.equal(events.filter(e => e.platform_cooldown_triggered).length, 1);
+  const states = (await pool.query(`SELECT slug, rate_limit_strikes, rate_limited_until, next_refresh_at, retailer_lifecycle_status FROM retailers WHERE slug = ANY($1) ORDER BY slug`, [hosts])).rows;
+  const limited = states.filter(r => r.rate_limit_strikes === 1);
+  assert.equal(limited.length, 3);
+  for (const r of limited) {
+    assert.ok(Math.abs(minutesFromNow(r.rate_limited_until) - 10) < 1, "first per-retailer pause: 10 min (jitter midpoint)");
+    assert.equal(r.next_refresh_at.getTime(), r.rate_limited_until.getTime());
+    assert.equal(r.retailer_lifecycle_status, "RATE_LIMITED");
+  }
+  const deferredId = ids.get(states.find(r => r.rate_limit_strikes === 0)!.slug)!;
+  const deferredJob = (await pool.query(`SELECT status, next_attempt_at, attempt_count FROM scrape_jobs WHERE retailer_id = $1`, [deferredId])).rows[0];
+  assert.equal(deferredJob.status, "PENDING");
+  assert.equal(deferredJob.attempt_count, 0, "a deferred job does not consume an attempt");
+  assert.ok(deferredJob.next_attempt_at.getTime() >= cooldown.cooldown_until.getTime() - 1);
+  console.log("PASS widespread 429s start a persisted platform cooldown; remaining work is deferred untouched");
+
+  // Cooldown state survives a worker restart: a brand-new client and cycle send nothing.
+  log.length = 0;
+  const restarted = await runPriceRefreshCycle({ ...cycle, httpClient: new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher }) });
+  assert.equal(log.length, 0);
+  assert.equal(restarted.plannedCount, 0);
+  assert.ok(restarted.plan.every(p => p.action === "SKIP_PAUSED"));
+  assert.ok(restarted.plan.some(p => /Platform-wide rate-limit cooldown for SHOPIFY/.test(p.reason)));
+  console.log("PASS cooldown and per-retailer pauses persist across worker restarts");
+
+  // Concurrent triggers never extend or restart an active cooldown.
+  const args = { platform: "SHOPIFY", atIso: new Date().toISOString(), windowSeconds: 600, minRetailers: 3, baseSeconds: 900, maxSeconds: 7200, jitterFactor: 1, retryAfterSeconds: null, reason: "test" };
+  const concurrent = await Promise.all([maybeStartPlatformCooldown(pool, args), maybeStartPlatformCooldown(pool, args)]);
+  assert.deepEqual(concurrent, [null, null]);
+  // An expired cooldown followed by new widespread throttling escalates (strike 2, 30 min).
+  // The cooldown has just ended: throttling seen before it ended is not counted again.
+  await pool.query(`UPDATE platform_rate_limit_cooldowns SET cooldown_until = clock_timestamp()`);
+  await pool.query(`UPDATE retailers SET rate_limited_until = now() - interval '1 minute', next_refresh_at = now() - interval '1 minute' WHERE slug = ANY($1)`, [hosts]);
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = scheduled_at WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
+  log.length = 0;
+  const second = await runPriceRefreshCycle({ ...cycle, maxRateLimitedRetailersPerCycle: 4 });
+  assert.equal(second.rateLimitedJobs, 3);
+  const escalated = (await pool.query(`SELECT * FROM platform_rate_limit_cooldowns`)).rows[0];
+  assert.equal(escalated.strikes, 2);
+  assert.ok(Math.abs(minutesFromNow(escalated.cooldown_until) - 30) < 2);
+  const strikes = (await pool.query(`SELECT rate_limit_strikes, rate_limited_until FROM retailers WHERE slug = ANY($1) AND rate_limit_strikes = 2`, [hosts])).rows;
+  assert.ok(strikes.length >= 2, "retailers throttled again move to strike 2");
+  assert.ok(strikes.every(r => Math.abs(minutesFromNow(r.rate_limited_until) - 20) < 1), "the second pause doubles to 20 min");
+  console.log("PASS repeated throttling escalates both backoffs with bounded growth");
+
+  // Fairness: retailers still recovering from 429 cannot take every slot.
+  await pool.query(`UPDATE platform_rate_limit_cooldowns SET cooldown_until = now() - interval '3 hours'`);
+  await pool.query(`UPDATE retailers SET rate_limited_until = NULL, rate_limit_strikes = 2, next_refresh_at = now() - interval '1 minute' WHERE slug = ANY($1)`, [hosts]);
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = scheduled_at WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
+  const healthy = await seedRetailer("Healthy", "rl-healthy", 24);
+  const fairPlan = await runPriceRefreshCycle({ pool, retailerSlugs: [...hosts, "rl-healthy"], maxRetailers: 4, dryRun: true });
+  const selectedIds = fairPlan.results.map(r => r.retailerId);
+  assert.ok(selectedIds.includes(healthy), "a healthy retailer is selected");
+  assert.equal(selectedIds.filter(id => id !== healthy).length, 1, "only one recovering retailer per cycle");
+  assert.equal(fairPlan.rateLimitedRetailersHeldBack, 3);
+  console.log("PASS retailers recovering from 429 are limited per cycle so they cannot monopolize capacity");
+
+  // Retry-After is honoured, and success resets the strike count.
+  await pool.query(`DELETE FROM rate_limit_events`);
+  throttled = new Set();
+  const raLog: FetchLog[] = [];
+  const raHttp = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher: catalogFetch(raLog, url =>
+    url.hostname === "rl-a.invalid"
+      ? new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain", "retry-after": "5400" } })
+      : jsonResponse({ products: [cardProduct(501)] })) });
+  await pool.query(`UPDATE scrape_jobs SET status = 'CANCELLED', finished_at = clock_timestamp() WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
+  await runPriceRefreshCycle({ pool, httpClient: raHttp, retailerSlugs: ["rl-a", "rl-b"], force: true, maxRetailers: 2, maxRateLimitedRetailersPerCycle: 2, random: () => 0.5 });
+  const after = new Map((await pool.query(`SELECT slug, rate_limit_strikes, rate_limited_until, retailer_lifecycle_status FROM retailers WHERE slug IN ('rl-a','rl-b')`)).rows.map(r => [r.slug, r]));
+  assert.ok(minutesFromNow(after.get("rl-a").rate_limited_until) >= 89, "Retry-After 5400 s outlasts the computed 40-minute pause");
+  assert.equal((await pool.query(`SELECT retry_after_seconds FROM rate_limit_events`)).rows[0].retry_after_seconds, 5400);
+  assert.equal(after.get("rl-b").rate_limit_strikes, 0, "a successful refresh resets strikes");
+  assert.equal(after.get("rl-b").rate_limited_until, null);
+  console.log("PASS Retry-After is honoured and a successful refresh clears the rate-limit state");
+  await pool.query(`DELETE FROM platform_rate_limit_cooldowns`);
+}
+
 try {
   await runTests();
   await runDeadlineTests();
   await runCappedCollectionTests();
+  await runRateLimitTests();
 } finally {
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   const check = await pool.query<{ leftover: string | null }>(

@@ -40,10 +40,61 @@ export class TcgHttpError extends Error {
     readonly status?: number,
     readonly retryAfter: string | null = null,
     cause?: unknown,
+    /** Allow-listed diagnostic response headers (rate-limit and edge identifiers only). */
+    readonly responseHeaders: Readonly<Record<string, string>> | null = null,
   ) {
     super(message, { cause });
     this.name = "TcgHttpError";
   }
+}
+
+/**
+ * Response headers worth keeping when a request is throttled or rejected. Only rate-limit and edge
+ * diagnostics: never cookies, auth or body-derived values.
+ */
+export const DIAGNOSTIC_RESPONSE_HEADERS = [
+  "retry-after",
+  "ratelimit",
+  "ratelimit-policy",
+  "ratelimit-limit",
+  "ratelimit-remaining",
+  "ratelimit-reset",
+  "x-ratelimit-limit",
+  "x-ratelimit-remaining",
+  "x-ratelimit-reset",
+  "x-shopify-shop-api-call-limit",
+  "x-shopify-api-deprecated-reason",
+  "x-request-id",
+  "x-shopid",
+  "x-sorting-hat-shopid",
+  "server",
+  "server-timing",
+  "cf-ray",
+  "cf-cache-status",
+  "cf-mitigated",
+  "via",
+  "date",
+] as const;
+
+export function pickDiagnosticHeaders(headers: Headers): Record<string, string> {
+  const picked: Record<string, string> = {};
+  for (const name of DIAGNOSTIC_RESPONSE_HEADERS) {
+    const value = headers.get(name);
+    if (value !== null) picked[name] = value.slice(0, 512);
+  }
+  return picked;
+}
+
+/** The most recent HTTP 429 seen by a client: what the scheduler records and paces on. */
+export interface RateLimitObservation {
+  url: string;
+  host: string;
+  status: number;
+  retryAfterRaw: string | null;
+  /** Parsed Retry-After in milliseconds (delta-seconds or HTTP date), uncapped; null when absent. */
+  retryAfterMs: number | null;
+  headers: Record<string, string>;
+  observedAt: string;
 }
 
 export interface SharedRequestBudget {
@@ -133,6 +184,8 @@ export interface HttpClientMetrics {
   bytesDownloaded: number;
   blockedErrors: number;
   transientErrors: number;
+  /** HTTP 429 responses received (each counts once, whether or not it was retried). */
+  rateLimitedResponses: number;
 }
 
 interface RobotsRules {
@@ -667,7 +720,9 @@ export class PoliteHttpClient {
     bytesDownloaded: 0,
     blockedErrors: 0,
     transientErrors: 0,
+    rateLimitedResponses: 0,
   };
+  private lastRateLimit: RateLimitObservation | null = null;
 
   constructor(
     private readonly defaults: FetchPolicyOptions = {},
@@ -719,7 +774,14 @@ export class PoliteHttpClient {
       bytesDownloaded: 0,
       blockedErrors: 0,
       transientErrors: 0,
+      rateLimitedResponses: 0,
     };
+    this.lastRateLimit = null;
+  }
+
+  /** Most recent HTTP 429 observed through this client (scoped clients track their own). */
+  getLastRateLimitObservation(): RateLimitObservation | null {
+    return this.lastRateLimit ? { ...this.lastRateLimit, headers: { ...this.lastRateLimit.headers } } : null;
   }
 
   seedRobotsRules(origin: string, robotsText: string | null): void {
@@ -960,6 +1022,8 @@ export class PoliteHttpClient {
               currentUrl.href,
               response.status,
               response.headers.get("retry-after"),
+              undefined,
+              pickDiagnosticHeaders(response.headers),
             );
           }
 
@@ -967,12 +1031,28 @@ export class PoliteHttpClient {
             const code = classifyHttpStatus(response.status);
             if (isAccessRestrictionError(code)) this.metrics.blockedErrors++;
             if (isTransientHttpError(code)) this.metrics.transientErrors++;
+            const diagnosticHeaders = pickDiagnosticHeaders(response.headers);
+            const retryAfterRaw = response.headers.get("retry-after");
+            if (response.status === 429) {
+              this.metrics.rateLimitedResponses++;
+              this.lastRateLimit = {
+                url: currentUrl.href,
+                host,
+                status: response.status,
+                retryAfterRaw,
+                retryAfterMs: parseRetryAfterMs(retryAfterRaw, Number.MAX_SAFE_INTEGER),
+                headers: diagnosticHeaders,
+                observedAt: new Date().toISOString(),
+              };
+            }
             throw new TcgHttpError(
               code,
               `HTTP ${response.status}: ${code}`,
               currentUrl.href,
               response.status,
-              response.headers.get("retry-after"),
+              retryAfterRaw,
+              undefined,
+              diagnosticHeaders,
             );
           }
 
@@ -1042,6 +1122,9 @@ export class PoliteHttpClient {
         const retryAfterMs = parseRetryAfterMs(error.retryAfter, Number.MAX_SAFE_INTEGER);
         // Return long provider cooldowns to the scheduler instead of retrying early.
         if (retryAfterMs !== null && retryAfterMs > maxWaitMs) throw error;
+        // A 429 without Retry-After is retried by the scheduler after a persisted pause, never
+        // immediately: blind in-client retries tripled the request rate against throttled hosts.
+        if (error.code === "RATE_LIMITED" && retryAfterMs === null) throw error;
         attempt++;
         this.metrics.retriesCount++;
         const expMs = Math.min(maxWaitMs, baseDelayMs * 2 ** (attempt - 1));

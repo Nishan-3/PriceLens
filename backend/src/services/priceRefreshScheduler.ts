@@ -38,6 +38,22 @@ export const DEFAULT_ACCESS_DENIAL_PAUSE_HOURS = 24;
 export const DEFAULT_RETRY_BASE_SECONDS = 30;
 export const DEFAULT_RETRY_MAX_SECONDS = 3600;
 
+/** First pause after a retailer answers HTTP 429; doubles per consecutive strike. */
+export const DEFAULT_RATE_LIMIT_BASE_PAUSE_SECONDS = 600;
+/** Longest computed per-retailer pause (a longer Retry-After is still honoured, up to a day). */
+export const DEFAULT_RATE_LIMIT_MAX_PAUSE_SECONDS = 6 * 3600;
+/** Upper bound on an honoured Retry-After, against malformed or hostile values. */
+export const MAX_HONOURED_RETRY_AFTER_SECONDS = 24 * 3600;
+/** Distinct retailers on one platform throttled within the window that trigger a platform cooldown. */
+export const DEFAULT_PLATFORM_THROTTLE_MIN_RETAILERS = 3;
+export const DEFAULT_PLATFORM_THROTTLE_WINDOW_SECONDS = 600;
+export const DEFAULT_PLATFORM_COOLDOWN_BASE_SECONDS = 900;
+export const DEFAULT_PLATFORM_COOLDOWN_MAX_SECONDS = 2 * 3600;
+/** A platform cooldown triggered within this long after the previous one ended escalates. */
+export const PLATFORM_COOLDOWN_STRIKE_RESET_HOURS = 2;
+/** Rate-limit evidence older than this is pruned. */
+export const RATE_LIMIT_EVENT_RETENTION_DAYS = 30;
+
 export interface RetailerRefreshCandidate {
   retailerId: string;
   name: string;
@@ -59,6 +75,10 @@ export interface RetailerRefreshCandidate {
   lastRefreshedAt: Date | null;
   nextRefreshAt: Date | null;
   refreshPausedUntil: Date | null;
+  /** Persisted HTTP 429 pause: no request to this retailer before this moment. */
+  rateLimitedUntil: Date | null;
+  /** Consecutive HTTP 429 outcomes since the last successful refresh. */
+  rateLimitStrikes: number;
   consecutiveFailures: number;
   refreshMaxRequests: number | null;
   refreshMaxConcurrency: number;
@@ -118,6 +138,12 @@ export interface PriceRefreshCycleSummary {
   pausedRetailers: number;
   retriedJobs: number;
   failedJobs: number;
+  /** Selected jobs left untouched because a platform-wide rate-limit cooldown began mid-cycle. */
+  deferredByCooldown: number;
+  /** Due retailers recovering from HTTP 429 that were held back so they cannot crowd out others. */
+  rateLimitedRetailersHeldBack: number;
+  /** Platform cooldowns active at the end of the cycle (platform -> until, ISO). */
+  platformCooldowns: Record<string, string>;
   plan: RefreshPlanEntry[];
   results: RetailerRefreshExecutionResult[];
 }
@@ -143,6 +169,14 @@ export interface PriceRefreshSchedulerOptions {
   retryBaseSeconds?: number;
   retryMaxSeconds?: number;
   retryJitterRatio?: number;
+  rateLimitBasePauseSeconds?: number;
+  rateLimitMaxPauseSeconds?: number;
+  platformThrottleMinRetailers?: number;
+  platformThrottleWindowSeconds?: number;
+  platformCooldownBaseSeconds?: number;
+  platformCooldownMaxSeconds?: number;
+  /** At most this many retailers still recovering from HTTP 429 per cycle (default: maxRetailers / 4, at least 1). */
+  maxRateLimitedRetailersPerCycle?: number;
   random?: () => number;
   now?: () => Date;
   signal?: AbortSignal;
@@ -184,6 +218,53 @@ export function effectiveRefreshPageSize(
 /** Pause after a feed is too large even at the minimum page size: 24 h, doubling, capped at 7 days. */
 export function responseTooLargePauseHours(consecutiveFailures: number): number {
   return Math.min(168, 24 * 2 ** Math.min(3, Math.max(0, consecutiveFailures)));
+}
+
+/**
+ * Pause after an HTTP 429: bounded exponential backoff with ±20% jitter on the strike count, never
+ * shorter than the server's Retry-After (honoured up to MAX_HONOURED_RETRY_AFTER_SECONDS).
+ */
+export function computeRateLimitPauseSeconds(
+  strike: number,
+  retryAfterSeconds: number | null,
+  baseSeconds = DEFAULT_RATE_LIMIT_BASE_PAUSE_SECONDS,
+  maxSeconds = DEFAULT_RATE_LIMIT_MAX_PAUSE_SECONDS,
+  randomFn: () => number = Math.random,
+): number {
+  const safeStrike = Math.max(1, Math.floor(strike));
+  const exp = Math.min(maxSeconds, baseSeconds * 2 ** Math.min(16, safeStrike - 1));
+  const jittered = Math.max(1, Math.min(maxSeconds, Math.round(exp * (0.8 + 0.4 * randomFn()))));
+  const honoured = retryAfterSeconds !== null && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+    ? Math.min(MAX_HONOURED_RETRY_AFTER_SECONDS, Math.ceil(retryAfterSeconds))
+    : 0;
+  return Math.max(jittered, honoured);
+}
+
+/**
+ * The retailers a cycle works on: due entries in planner order, but at most maxRecovering of them may
+ * still be recovering from HTTP 429, so throttled retailers probing for recovery cannot take every
+ * slot from retailers that are answering normally.
+ */
+export function selectCycleEntries(
+  dueEntries: readonly RefreshPlanEntry[],
+  candidateById: ReadonlyMap<string, Pick<RetailerRefreshCandidate, "rateLimitStrikes">>,
+  maxRetailers: number,
+  maxRecovering: number,
+): { selected: RefreshPlanEntry[]; heldBack: number } {
+  const selected: RefreshPlanEntry[] = [];
+  let recovering = 0;
+  let heldBack = 0;
+  for (const entry of dueEntries) {
+    if (selected.length >= maxRetailers) break;
+    const isRecovering = (candidateById.get(entry.retailerId)?.rateLimitStrikes ?? 0) > 0;
+    if (isRecovering && recovering >= maxRecovering) {
+      heldBack++;
+      continue;
+    }
+    if (isRecovering) recovering++;
+    selected.push(entry);
+  }
+  return { selected, heldBack };
 }
 
 export function computeJitteredBackoffSeconds(
@@ -315,6 +396,8 @@ export async function loadRetailerRefreshCandidates(
     last_refreshed_at: Date | null;
     next_refresh_at: Date | null;
     refresh_paused_until: Date | null;
+    rate_limited_until: Date | null;
+    rate_limit_strikes: number;
     consecutive_failures: number;
     refresh_max_requests: number | null;
     refresh_max_concurrency: number;
@@ -380,6 +463,8 @@ export async function loadRetailerRefreshCandidates(
        r.last_refreshed_at,
        r.next_refresh_at,
        r.refresh_paused_until,
+       r.rate_limited_until,
+       r.rate_limit_strikes,
        r.consecutive_failures,
        r.refresh_max_requests,
        r.refresh_max_concurrency,
@@ -431,6 +516,8 @@ export async function loadRetailerRefreshCandidates(
     lastRefreshedAt: row.last_refreshed_at,
     nextRefreshAt: row.next_refresh_at,
     refreshPausedUntil: row.refresh_paused_until,
+    rateLimitedUntil: row.rate_limited_until,
+    rateLimitStrikes: row.rate_limit_strikes,
     consecutiveFailures: row.consecutive_failures,
     refreshMaxRequests: row.refresh_max_requests,
     refreshMaxConcurrency: row.refresh_max_concurrency,
@@ -478,11 +565,12 @@ function toCachedDiscovery(candidate: RetailerRefreshCandidate): CachedRetailerD
   };
 }
 
-function evaluateCandidatePlan(
+export function evaluateCandidatePlan(
   candidate: RetailerRefreshCandidate,
   now: Date,
   force: boolean,
   enableShopifySubfeeds = true,
+  platformCooldownUntil: Date | null = null,
 ): RefreshPlanEntry {
   const targetUrl = candidate.discoveryEndpoint ?? candidate.feedUrl ?? candidate.catalogUrl ?? candidate.baseUrl;
 
@@ -507,6 +595,33 @@ function evaluateCandidatePlan(
       targetUrl,
       action: "SKIP_PAUSED",
       reason: `Automated refresh paused until ${candidate.refreshPausedUntil.toISOString()}`,
+      refreshIntervalHours: candidate.refreshIntervalHours,
+      nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
+    };
+  }
+
+  // Throttling pauses apply even to forced refreshes: they protect the retailer, not our schedule.
+  if (candidate.rateLimitedUntil && candidate.rateLimitedUntil > now) {
+    return {
+      retailerId: candidate.retailerId,
+      slug: candidate.slug,
+      name: candidate.name,
+      targetUrl,
+      action: "SKIP_PAUSED",
+      reason: `Rate limited (HTTP 429, strike ${candidate.rateLimitStrikes}) until ${candidate.rateLimitedUntil.toISOString()}`,
+      refreshIntervalHours: candidate.refreshIntervalHours,
+      nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
+    };
+  }
+
+  if (platformCooldownUntil && platformCooldownUntil > now) {
+    return {
+      retailerId: candidate.retailerId,
+      slug: candidate.slug,
+      name: candidate.name,
+      targetUrl,
+      action: "SKIP_PAUSED",
+      reason: `Platform-wide rate-limit cooldown for ${candidate.platform} until ${platformCooldownUntil.toISOString()}`,
       refreshIntervalHours: candidate.refreshIntervalHours,
       nextRefreshAt: candidate.nextRefreshAt?.toISOString() ?? null,
     };
@@ -646,6 +761,80 @@ function isAccessDenialOutcome(outcome: CatalogRunOutcome): boolean {
   );
 }
 
+/** Platform cooldowns still in force at `at` (optionally for one platform). */
+export async function loadActivePlatformCooldowns(
+  db: QueryExecutor,
+  at: Date,
+  platform?: string,
+): Promise<Map<string, Date>> {
+  const { rows } = await db.query<{ platform: string; cooldown_until: Date }>(
+    `SELECT platform, cooldown_until FROM platform_rate_limit_cooldowns
+     WHERE cooldown_until > $1::timestamptz AND ($2::text IS NULL OR platform = $2::text)`,
+    [at.toISOString(), platform ?? null],
+  );
+  return new Map(rows.map(r => [r.platform, r.cooldown_until]));
+}
+
+/**
+ * Starts a platform-wide cooldown when at least `minRetailers` distinct retailers on `platform` were
+ * throttled within the window (counting only throttling since the previous cooldown ended). The
+ * duration grows when cooldowns follow each other within PLATFORM_COOLDOWN_STRIKE_RESET_HOURS, is
+ * bounded by maxSeconds, jittered, and never shorter than the triggering Retry-After. Atomic: a
+ * cooldown already in force is never extended or restarted by concurrent workers.
+ */
+export async function maybeStartPlatformCooldown(
+  db: QueryExecutor,
+  input: {
+    platform: string;
+    atIso: string;
+    windowSeconds: number;
+    minRetailers: number;
+    baseSeconds: number;
+    maxSeconds: number;
+    jitterFactor: number;
+    retryAfterSeconds: number | null;
+    reason: string;
+  },
+): Promise<Date | null> {
+  const { rows } = await db.query<{ cooldown_until: Date }>(
+    `WITH prev AS (
+       SELECT cooldown_until, strikes FROM platform_rate_limit_cooldowns WHERE platform = $1
+     ), recent AS (
+       SELECT count(DISTINCT e.retailer_id)::int AS n
+       FROM rate_limit_events e
+       WHERE e.platform = $1
+         AND e.observed_at > $2::timestamptz - $3::int * interval '1 second'
+         AND e.observed_at <= $2::timestamptz
+         AND e.observed_at > coalesce((SELECT cooldown_until FROM prev), '-infinity')
+     ), decision AS (
+       SELECT r.n,
+              CASE WHEN p.cooldown_until IS NOT NULL
+                        AND p.cooldown_until > $2::timestamptz - $8::int * interval '1 hour'
+                   THEN p.strikes + 1 ELSE 1 END AS strikes
+       FROM recent r LEFT JOIN prev p ON TRUE
+       WHERE r.n >= $4 AND NOT EXISTS (SELECT 1 FROM prev WHERE cooldown_until > $2::timestamptz)
+     )
+     INSERT INTO platform_rate_limit_cooldowns AS c
+       (platform, cooldown_until, strikes, triggered_at, distinct_retailers, reason, updated_at)
+     SELECT $1,
+            $2::timestamptz + make_interval(secs => GREATEST(
+              coalesce($9::double precision, 0),
+              LEAST($6::double precision, $5::double precision * power(2, LEAST(16, d.strikes - 1)) * $7::double precision))),
+            d.strikes, $2::timestamptz, d.n, $10, clock_timestamp()
+     FROM decision d
+     ON CONFLICT (platform) DO UPDATE
+       SET cooldown_until = EXCLUDED.cooldown_until, strikes = EXCLUDED.strikes, triggered_at = EXCLUDED.triggered_at,
+           distinct_retailers = EXCLUDED.distinct_retailers, reason = EXCLUDED.reason, updated_at = clock_timestamp()
+       WHERE c.cooldown_until <= $2::timestamptz
+     RETURNING cooldown_until`,
+    [
+      input.platform, input.atIso, input.windowSeconds, input.minRetailers, input.baseSeconds, input.maxSeconds,
+      input.jitterFactor, PLATFORM_COOLDOWN_STRIKE_RESET_HOURS, input.retryAfterSeconds, input.reason,
+    ],
+  );
+  return rows[0]?.cooldown_until ?? null;
+}
+
 export async function runPriceRefreshCycle(
   options: PriceRefreshSchedulerOptions,
 ): Promise<PriceRefreshCycleSummary> {
@@ -665,6 +854,13 @@ export async function runPriceRefreshCycle(
   const retryBaseSeconds = Math.max(1, options.retryBaseSeconds ?? DEFAULT_RETRY_BASE_SECONDS);
   const retryMaxSeconds = Math.max(retryBaseSeconds, options.retryMaxSeconds ?? DEFAULT_RETRY_MAX_SECONDS);
   const retryJitterRatio = options.retryJitterRatio ?? 0.25;
+  const rateLimitBasePauseSeconds = Math.max(1, options.rateLimitBasePauseSeconds ?? DEFAULT_RATE_LIMIT_BASE_PAUSE_SECONDS);
+  const rateLimitMaxPauseSeconds = Math.max(rateLimitBasePauseSeconds, options.rateLimitMaxPauseSeconds ?? DEFAULT_RATE_LIMIT_MAX_PAUSE_SECONDS);
+  const platformThrottleMinRetailers = Math.max(2, options.platformThrottleMinRetailers ?? DEFAULT_PLATFORM_THROTTLE_MIN_RETAILERS);
+  const platformThrottleWindowSeconds = Math.max(1, options.platformThrottleWindowSeconds ?? DEFAULT_PLATFORM_THROTTLE_WINDOW_SECONDS);
+  const platformCooldownBaseSeconds = Math.max(1, options.platformCooldownBaseSeconds ?? DEFAULT_PLATFORM_COOLDOWN_BASE_SECONDS);
+  const platformCooldownMaxSeconds = Math.max(platformCooldownBaseSeconds, options.platformCooldownMaxSeconds ?? DEFAULT_PLATFORM_COOLDOWN_MAX_SECONDS);
+  const maxRateLimitedPerCycle = Math.max(1, options.maxRateLimitedRetailersPerCycle ?? Math.floor(maxRetailers / 4));
 
   const baseHttpClient =
     options.httpClient ??
@@ -692,10 +888,13 @@ export async function runPriceRefreshCycle(
 
   const enableShopifySubfeeds = options.enableShopifySubfeeds !== false;
   const now = nowFn();
-  const fullPlan = candidates.map(c => evaluateCandidatePlan(c, now, force, enableShopifySubfeeds));
+  const cooldowns = await loadActivePlatformCooldowns(pool, now);
+  const fullPlan = candidates.map(c =>
+    evaluateCandidatePlan(c, now, force, enableShopifySubfeeds, cooldowns.get(c.platform) ?? null));
   const allDueEntries = fullPlan.filter(p => p.action === "ENQUEUE" || p.action === "RECLAIM_PENDING");
-  const dueEntries = allDueEntries.slice(0, maxRetailers);
   const candidateById = new Map(candidates.map(c => [c.retailerId, c]));
+  const { selected: dueEntries, heldBack: rateLimitedRetailersHeldBack } =
+    selectCycleEntries(allDueEntries, candidateById, maxRetailers, maxRateLimitedPerCycle);
 
   const summary: PriceRefreshCycleSummary = {
     dryRun,
@@ -713,6 +912,9 @@ export async function runPriceRefreshCycle(
     pausedRetailers: 0,
     retriedJobs: 0,
     failedJobs: 0,
+    deferredByCooldown: 0,
+    rateLimitedRetailersHeldBack,
+    platformCooldowns: Object.fromEntries([...cooldowns].map(([k, v]) => [k, v.toISOString()])),
     plan: fullPlan,
     results: [],
   };
@@ -745,6 +947,81 @@ export async function runPriceRefreshCycle(
     }
     return summary;
   }
+
+  await pool.query(
+    `DELETE FROM rate_limit_events WHERE observed_at < $1::timestamptz - $2::int * interval '1 day'`,
+    [now.toISOString(), RATE_LIMIT_EVENT_RETENTION_DAYS],
+  );
+
+  // HTTP 429: persist a per-retailer pause, keep the evidence, and start a platform-wide cooldown
+  // when several retailers on the same platform are throttled at once.
+  const handleRateLimited = async (input: {
+    candidate: RetailerRefreshCandidate;
+    ownership: { id: string; workerId: string; attemptCount: number };
+    scopedHttp: PoliteHttpClient;
+    errorMessage: string | null;
+    fallbackRetryAfterMs: number | null;
+  }): Promise<{ pauseSeconds: number; jobStatus: string; cooldownUntil: Date | null }> => {
+    const { candidate, ownership, scopedHttp } = input;
+    const observation = scopedHttp.getLastRateLimitObservation();
+    const retryAfterMs = observation?.retryAfterMs ?? input.fallbackRetryAfterMs;
+    const retryAfterSeconds = retryAfterMs !== null && retryAfterMs !== undefined ? Math.ceil(retryAfterMs / 1000) : null;
+    const strikeRow = await pool.query<{ rate_limit_strikes: number }>(
+      `SELECT rate_limit_strikes FROM retailers WHERE id = $1::bigint`, [candidate.retailerId],
+    );
+    const strike = (strikeRow.rows[0]?.rate_limit_strikes ?? 0) + 1;
+    const pauseSeconds = computeRateLimitPauseSeconds(
+      strike, retryAfterSeconds, rateLimitBasePauseSeconds, rateLimitMaxPauseSeconds, randomFn,
+    );
+    const atIso = nowFn().toISOString();
+    const message = input.errorMessage ?? "HTTP 429 rate limited";
+    const updatedJob = await failScrapeJobWithDelay({ ...ownership, errorMessage: message, retryDelaySeconds: pauseSeconds }, pool);
+    await pool.query(
+      `UPDATE retailers
+       SET rate_limit_strikes = $2::int,
+           last_rate_limited_at = $3::timestamptz,
+           rate_limited_until = $3::timestamptz + $4::int * interval '1 second',
+           next_refresh_at = $3::timestamptz + $4::int * interval '1 second',
+           consecutive_failures = consecutive_failures + 1,
+           last_refresh_error = $5,
+           retailer_lifecycle_status = 'RATE_LIMITED',
+           updated_at = clock_timestamp()
+       WHERE id = $1::bigint`,
+      [candidate.retailerId, strike, atIso, pauseSeconds, message],
+    );
+    let host = observation?.host ?? null;
+    if (!host) {
+      try { host = new URL(candidate.discoveryEndpoint ?? candidate.baseUrl ?? "").hostname; } catch { host = "unknown"; }
+    }
+    const event = await pool.query<{ id: string }>(
+      `INSERT INTO rate_limit_events
+         (retailer_id, platform, host, observed_at, http_status, request_url, retry_after_raw, retry_after_seconds,
+          response_headers, rate_limit_strike, applied_pause_seconds)
+       VALUES ($1::bigint, $2, $3, $4::timestamptz, $5, $6, $7, $8, $9::jsonb, $10, $11)
+       RETURNING id::text AS id`,
+      [
+        candidate.retailerId, candidate.platform, host, atIso, observation?.status ?? 429,
+        observation?.url ?? null, observation?.retryAfterRaw ?? null, retryAfterSeconds,
+        JSON.stringify(observation?.headers ?? {}), strike, pauseSeconds,
+      ],
+    );
+    const cooldown = await maybeStartPlatformCooldown(pool, {
+      platform: candidate.platform,
+      atIso,
+      windowSeconds: platformThrottleWindowSeconds,
+      minRetailers: platformThrottleMinRetailers,
+      baseSeconds: platformCooldownBaseSeconds,
+      maxSeconds: platformCooldownMaxSeconds,
+      jitterFactor: 0.9 + 0.2 * randomFn(),
+      retryAfterSeconds: retryAfterSeconds === null ? null : Math.min(MAX_HONOURED_RETRY_AFTER_SECONDS, retryAfterSeconds),
+      reason: `HTTP 429 from ${host} (strike ${strike})`,
+    });
+    if (cooldown) {
+      await pool.query(`UPDATE rate_limit_events SET platform_cooldown_triggered = TRUE WHERE id = $1::bigint`, [event.rows[0]!.id]);
+      summary.platformCooldowns[candidate.platform] = cooldown.toISOString();
+    }
+    return { pauseSeconds, jobStatus: updatedJob.status, cooldownUntil: cooldown };
+  };
 
   // 3. Enqueue one refresh job per due retailer or reclaim an existing due PENDING job.
   const workQueue: Array<{ jobId: string | null; candidate: RetailerRefreshCandidate }> = [];
@@ -811,6 +1088,20 @@ export async function runPriceRefreshCycle(
       }
 
       const target = workQueue[idx]!;
+      // A platform cooldown started by another worker in this cycle: leave the job queued until it ends.
+      const activeCooldown = await loadActivePlatformCooldowns(pool, nowFn(), target.candidate.platform);
+      const cooldownUntil = activeCooldown.get(target.candidate.platform);
+      if (cooldownUntil) {
+        if (target.jobId) {
+          await pool.query(
+            `UPDATE scrape_jobs SET next_attempt_at = GREATEST(next_attempt_at, $2::timestamptz), updated_at = clock_timestamp()
+             WHERE id = $1::bigint AND status = 'PENDING'`,
+            [target.jobId, cooldownUntil.toISOString()],
+          );
+        }
+        summary.deferredByCooldown++;
+        return null;
+      }
       const claim = await claimNextScrapeJob(
         {
           workerId: `${workerId}-w${idx}`,
@@ -927,25 +1218,13 @@ export async function runPriceRefreshCycle(
             };
           }
           if (subRes.errorCode === "RATE_LIMITED" || (subRes.retryAfterMs ?? 0) > 0) {
-            const backoffSeconds = computeJitteredBackoffSeconds(
-              claim.attemptCount, retryBaseSeconds, retryMaxSeconds, retryJitterRatio, randomFn,
-            );
-            const delaySeconds = Math.max(backoffSeconds, subRes.retryAfterMs ? Math.ceil(subRes.retryAfterMs / 1000) : 0);
-            const updatedJob = await failScrapeJobWithDelay(
-              { ...ownership, errorMessage: subRes.errorMessage ?? "HTTP 429 rate limited", retryDelaySeconds: delaySeconds },
-              pool,
-            );
-            await pool.query(
-              `UPDATE retailers
-               SET next_refresh_at = $4::timestamptz + ($2::int * interval '1 second'),
-                   consecutive_failures = consecutive_failures + 1, last_refresh_error = $3,
-                   retailer_lifecycle_status = 'RATE_LIMITED', updated_at = clock_timestamp()
-               WHERE id = $1::bigint`,
-              [candidate.retailerId, delaySeconds, subRes.errorMessage ?? "HTTP 429 rate limited", nowFn().toISOString()],
-            );
+            const limited = await handleRateLimited({
+              candidate, ownership, scopedHttp, errorMessage: subRes.errorMessage, fallbackRetryAfterMs: subRes.retryAfterMs,
+            });
+            const delaySeconds = limited.pauseSeconds;
             return {
               retailerId: candidate.retailerId, slug: candidate.slug, jobId: claim.id,
-              status: updatedJob.status === "FAILED" ? "FAILED" : "RATE_LIMITED",
+              status: limited.jobStatus === "FAILED" ? "FAILED" : "RATE_LIMITED",
               pagesFetched: subRes.pagesFetched, notModifiedPages: subRes.notModifiedPages,
               requestsSent: subHttp.requestsSent, http304Count: subHttp.responses304,
               failedRequests: subHttp.failedRequests, offersProcessed: subRes.offersProcessedCount,
@@ -974,6 +1253,7 @@ export async function runPriceRefreshCycle(
                    ELSE GREATEST($3::timestamptz + interval '5 minutes', $5::timestamptz)
                  END,
                  refresh_paused_until = NULL, consecutive_failures = 0, last_refresh_error = NULL,
+                 rate_limited_until = NULL, rate_limit_strikes = 0,
                  retailer_lifecycle_status = CASE WHEN $4 THEN 'PARTIAL' ELSE 'COMPLETED' END,
                  updated_at = clock_timestamp()
              WHERE id = $1::bigint`,
@@ -1054,43 +1334,15 @@ export async function runPriceRefreshCycle(
         }
 
         if (errorCode === "RATE_LIMITED" || (outcome.retryAfterMs ?? 0) > 0) {
-          const backoffSeconds = computeJitteredBackoffSeconds(
-            claim.attemptCount,
-            retryBaseSeconds,
-            retryMaxSeconds,
-            retryJitterRatio,
-            randomFn,
-          );
-          const retryAfterSeconds = outcome.retryAfterMs ? Math.ceil(outcome.retryAfterMs / 1000) : 0;
-          const delaySeconds = Math.max(backoffSeconds, retryAfterSeconds);
-          const updatedJob = await failScrapeJobWithDelay(
-            {
-              ...ownership,
-              errorMessage: outcome.errorMessage ?? "HTTP 429 rate limited",
-              retryDelaySeconds: delaySeconds,
-            },
-            pool,
-          );
-          await pool.query(
-            `UPDATE retailers
-             SET next_refresh_at = $4::timestamptz + ($2::int * interval '1 second'),
-                 consecutive_failures = consecutive_failures + 1,
-                 last_refresh_error = $3,
-                 retailer_lifecycle_status = 'RATE_LIMITED',
-                 updated_at = clock_timestamp()
-             WHERE id = $1::bigint`,
-            [
-              candidate.retailerId,
-              delaySeconds,
-              outcome.errorMessage ?? "HTTP 429 rate limited",
-              nowFn().toISOString(),
-            ],
-          );
+          const limited = await handleRateLimited({
+            candidate, ownership, scopedHttp, errorMessage: outcome.errorMessage, fallbackRetryAfterMs: outcome.retryAfterMs ?? null,
+          });
+          const delaySeconds = limited.pauseSeconds;
           return {
             retailerId: candidate.retailerId,
             slug: candidate.slug,
             jobId: claim.id,
-            status: updatedJob.status === "FAILED" ? "FAILED" : "RATE_LIMITED",
+            status: limited.jobStatus === "FAILED" ? "FAILED" : "RATE_LIMITED",
             pagesFetched: outcome.pagesFetched,
             notModifiedPages: outcome.notModifiedPages,
             requestsSent,
@@ -1214,6 +1466,8 @@ export async function runPriceRefreshCycle(
                refresh_paused_until = NULL,
                consecutive_failures = 0,
                last_refresh_error = NULL,
+               rate_limited_until = NULL,
+               rate_limit_strikes = 0,
                response_size_unsupported_at = NULL,
                updated_at = clock_timestamp()
            WHERE id = $1::bigint`,
