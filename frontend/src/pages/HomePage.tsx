@@ -1,217 +1,163 @@
-import { Link, useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Layers, Package, ShieldCheck, Store } from "lucide-react";
-import { fetchCardStats } from "../lib/apiClient";
-import { formatDomainLabel, formatGameLabel, formatNumber } from "../lib/format";
-import { SearchBar } from "../components/SearchBar";
-import type { CollectibleDomain } from "../types/api";
+import { useEffect } from "react";
+import { Link } from "react-router-dom";
+import { useSearch, useStats } from "../api/queries";
+import { CardImage } from "../components/CardImage";
+import { ProductCard } from "../components/ProductCard";
+import { SearchBox } from "../components/SearchBox";
+import { ErrorState, Skeleton } from "../components/States";
+import { gameLabel } from "../lib/format";
+import { searchHref, type SearchState } from "../lib/searchState";
+import styles from "./HomePage.module.css";
 
-const DOMAIN_DESCRIPTIONS: Record<CollectibleDomain, string> = {
-  TCG: "Pokémon, Magic: The Gathering, Lorcana, One Piece, Yu-Gi-Oh!, and more.",
-  SPORTS: "Baseball, Basketball, Football, Soccer, Hockey, F1, UFC, and Wrestling.",
-  NON_SPORTS: "Anime, Comic, Movie, and Entertainment trading cards & sealed boxes.",
-};
+/** Games with an image tile. Each tile is its own query, so one slow game never blocks the others. */
+const FEATURED = ["POKEMON", "MTG", "YUGIOH", "ONE_PIECE", "LORCANA"] as const;
+/** Shown as links when catalog stats are unavailable. */
+const FALLBACK_MORE = ["FLESH_AND_BLOOD", "STAR_WARS_UNLIMITED", "DRAGON_BALL_SUPER", "WEISS_SCHWARZ", "DIGIMON"];
+const TRY = ["Charizard", "Lapras", "Luffy"];
 
-export function HomePage() {
-  const navigate = useNavigate();
+// All discovery queries use the search default: in stock, checked in the last 24 hours.
+const tileState = (game: string): SearchState => ({ domain: "TCG", game, category: "SINGLE", sort: "offers_desc" });
+const UNDER_MAX_CENTS = 2999;
+const UNDER: SearchState = { domain: "TCG", game: "POKEMON", category: "SINGLE", maxPriceCents: UNDER_MAX_CENTS, sort: "offers_desc" };
 
-  const { data: stats, isLoading, isError } = useQuery({
-    queryKey: ["card-stats"],
-    queryFn: ({ signal }) => fetchCardStats(signal),
-    staleTime: 5 * 60_000,
-  });
+function GameTile({ game }: { game: string }) {
+  const shelf = useSearch(tileState(game), { limit: 6, keepPrevious: false });
+  // Up to three real card images from this game, fanned like a hand of cards.
+  const shown = (shelf.data?.cards ?? []).filter(c => c.imageUrl).slice(0, 3);
+  const order = shown.length === 3 ? [shown[1]!, shown[0]!, shown[2]!] : shown;
+  return (
+    <li>
+      <Link
+        to={searchHref({ domain: "TCG", game })}
+        className={styles.tile}
+        title={shown.length ? `Shown: ${shown.map(c => c.name).join(", ")}` : undefined}
+      >
+        <span className={styles.tileArt} data-count={order.length}>
+          {order.length ? (
+            order.map(c => (
+              <span key={c.id} className={styles.fanCard}>
+                <CardImage src={c.imageUrl} alt="" size="thumb" />
+              </span>
+            ))
+          ) : shelf.isPending ? (
+            <Skeleton className={styles.tileSkeleton} />
+          ) : null}
+        </span>
+        <span className={styles.tileName}>{gameLabel(game)}</span>
+      </Link>
+    </li>
+  );
+}
 
-  function handleSearch(normalizedQuery: string) {
-    if (!normalizedQuery) {
-      navigate("/search");
-      return;
-    }
-    navigate(`/search?q=${encodeURIComponent(normalizedQuery)}`);
-  }
+function MoreGames() {
+  const stats = useStats();
+  const more = stats.data
+    ? stats.data.games
+        .filter(g => g.domain === "TCG" && g.itemCount > 0 && !(FEATURED as readonly string[]).includes(g.game))
+        .sort((a, b) => b.itemCount - a.itemCount)
+        .slice(0, 7)
+        .map(g => g.game)
+    : FALLBACK_MORE;
+  return (
+    <nav aria-label="More games" className={styles.more}>
+      <span className={styles.moreLabel}>More games</span>
+      <ul role="list" className={styles.moreList}>
+        {more.map(game => (
+          <li key={game}>
+            <Link to={searchHref({ domain: "TCG", game })} className={styles.moreLink}>
+              {gameLabel(game)}
+            </Link>
+          </li>
+        ))}
+        <li>
+          <Link to={searchHref({ domain: "TCG" })} className={styles.allGames}>
+            All games
+          </Link>
+        </li>
+      </ul>
+    </nav>
+  );
+}
+
+function UnderThirty() {
+  const result = useSearch(UNDER, { limit: 6, keepPrevious: false });
+  // Defensive: list only USD starting prices genuinely under $30.
+  const cards = (result.data?.cards ?? []).filter(
+    c => c.lowestInStockCurrency === "USD" && c.lowestInStockPriceCents !== null && c.lowestInStockPriceCents <= UNDER_MAX_CENTS,
+  );
+  return (
+    <section aria-labelledby="under-title" className={styles.section}>
+      <div className={styles.sectionHead}>
+        <h2 id="under-title" className="h2">
+          Pokémon singles under $30
+        </h2>
+        <Link to={searchHref(UNDER)} className="link-more">
+          See all
+        </Link>
+      </div>
+      {result.isError ? (
+        <ErrorState error={result.error} onRetry={() => void result.refetch()} compact />
+      ) : result.data && cards.length === 0 ? (
+        <p className={styles.sectionSub}>No Pokémon singles under $30 are in stock right now.</p>
+      ) : (
+        <ul role="list" className={styles.cards}>
+          {result.data
+            ? cards.map(c => (
+                <li key={c.id}>
+                  <ProductCard card={c} />
+                </li>
+              ))
+            : Array.from({ length: 6 }, (_, i) => (
+                <li key={i}>
+                  <Skeleton className={styles.cardSkeleton} />
+                </li>
+              ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export default function HomePage() {
+  useEffect(() => {
+    document.title = "PriceLens · Compare trading card prices across independent stores";
+  }, []);
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">
-      {/* Hero + Universal Search */}
-      <section className="rounded-2xl border border-slate-200 bg-white px-6 py-12 shadow-xs sm:px-10">
-        <div className="mx-auto max-w-3xl text-center">
-          <p className="text-xs font-semibold uppercase tracking-widest text-indigo-600">
-            Universal Trading Card Intelligence
-          </p>
-          <h1 className="mt-3 text-3xl font-bold tracking-tight text-slate-900 sm:text-4xl">
-            Compare card prices across independent retailers
-          </h1>
-          <p className="mt-3 text-base text-slate-600">
-            Search canonical singles and sealed products across TCGs, sports cards, and non-sports collectibles.
-            Compare compatible conditions, finishes, slabs, and verified freshness.
-          </p>
-
-          <div className="mt-7">
-            <SearchBar
-              inputId="home-search-input"
-              variant="hero"
-              showSubmitButton
-              submitButtonLabel="Search Cards"
-              placeholder="Search by card name, set, or number (e.g. Charizard, 199/165, Booster Box)..."
-              ariaLabel="Search trading cards by name, set, or collector number"
-              onSubmitSearch={handleSearch}
-            />
-          </div>
-
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs">
-            <span className="text-slate-500">Quick filters:</span>
-            <Link
-              to="/search?category=SINGLE&inStockOnly=true"
-              className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700"
-            >
-              In-Stock Singles
-            </Link>
-            <Link
-              to="/search?category=SEALED&inStockOnly=true"
-              className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700"
-            >
-              Sealed Products
-            </Link>
-            <Link
-              to="/search?isGraded=true"
-              className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700"
-            >
-              Graded Slabs
-            </Link>
-          </div>
+    <div className={styles.home}>
+      <section className={`page ${styles.hero}`} aria-labelledby="hero-title">
+        <h1 id="hero-title" className={styles.title}>
+          Find your next card.
+        </h1>
+        <p className={styles.lead}>Compare prices across independent card stores.</p>
+        <div className={styles.search}>
+          <SearchBox size="hero" />
         </div>
-      </section>
-
-      {/* Live Database Metrics */}
-      <section aria-label="Catalog statistics" className="mt-8">
-        {isError ? (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-            Live catalog statistics are temporarily unavailable. You can still search the catalog directly.
-          </div>
-        ) : (
-          <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-            <div className="rounded-xl border border-slate-200 bg-white p-5">
-              <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-slate-500">
-                <Layers className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                <span>Canonical Items</span>
-              </div>
-              <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                {isLoading || !stats ? "—" : formatNumber(stats.totalItems)}
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-white p-5">
-              <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-slate-500">
-                <Package className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                <span>Tracked Variants</span>
-              </div>
-              <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                {isLoading || !stats ? "—" : formatNumber(stats.totalVariants)}
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-white p-5">
-              <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-slate-500">
-                <Store className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                <span>Stocked Retailers</span>
-              </div>
-              <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                {isLoading || !stats
-                  ? "—"
-                  : `${formatNumber(stats.stockedRetailers)} / ${formatNumber(stats.registeredRetailers)}`}
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-slate-200 bg-white p-5">
-              <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-slate-500">
-                <ShieldCheck className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                <span>In-Stock Listings</span>
-              </div>
-              <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">
-                {isLoading || !stats ? "—" : formatNumber(stats.inStockListings)}
-              </p>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Collectible Domains */}
-      <section aria-labelledby="domains-heading" className="mt-10">
-        <div className="flex items-center justify-between">
-          <h2 id="domains-heading" className="text-xl font-bold tracking-tight text-slate-900">
-            Browse by Collectible Domain
-          </h2>
-          <Link to="/search" className="text-sm font-medium text-indigo-600 hover:text-indigo-700">
-            View all cards →
-          </Link>
-        </div>
-
-        <div className="mt-4 grid gap-4 md:grid-cols-3">
-          {(["TCG", "SPORTS", "NON_SPORTS"] as const).map(domain => {
-            const domainStat = stats?.domains.find(d => d.domain === domain);
-            return (
-              <Link
-                key={domain}
-                to={`/search?domain=${domain}`}
-                className="group flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-indigo-300"
-              >
-                <div>
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-base font-semibold text-slate-900 group-hover:text-indigo-700">
-                      {formatDomainLabel(domain)}
-                    </h3>
-                    {domainStat ? (
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium tabular-nums text-slate-700">
-                        {formatNumber(domainStat.itemCount)} items
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="mt-2 text-sm text-slate-600">{DOMAIN_DESCRIPTIONS[domain]}</p>
-                </div>
-                <span className="mt-4 inline-flex items-center gap-1 text-xs font-semibold text-indigo-600">
-                  Explore {formatDomainLabel(domain)}
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </span>
-              </Link>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Canonical Games & Franchises */}
-      <section aria-labelledby="games-heading" className="mt-10">
-        <h2 id="games-heading" className="text-xl font-bold tracking-tight text-slate-900">
-          Games &amp; Franchises
-        </h2>
-        <p className="mt-1 text-sm text-slate-600">
-          Canonical catalog coverage across indexed trading card games and collectible categories.
+        <p className={styles.try}>
+          <span>Try</span>
+          {TRY.map(t => (
+            <Link key={t} to={searchHref({ q: t })} className={styles.tryLink}>
+              {t}
+            </Link>
+          ))}
         </p>
-
-        {isLoading ? (
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-            {Array.from({ length: 8 }).map((_, idx) => (
-              <div key={idx} className="h-20 animate-pulse rounded-xl border border-slate-200 bg-white" />
-            ))}
-          </div>
-        ) : stats && stats.games.length > 0 ? (
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-            {stats.games.map(entry => (
-              <Link
-                key={`${entry.domain}-${entry.game}`}
-                to={`/search?domain=${entry.domain}&game=${encodeURIComponent(entry.game)}`}
-                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 transition-colors hover:border-indigo-300"
-              >
-                <span className="text-sm font-semibold text-slate-900">{formatGameLabel(entry.game)}</span>
-                <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
-                  <span>{entry.domain}</span>
-                  <span className="font-medium tabular-nums text-slate-700">
-                    {formatNumber(entry.itemCount)} items
-                  </span>
-                </div>
-              </Link>
-            ))}
-          </div>
-        ) : null}
       </section>
+
+      <section aria-labelledby="games-title" className="page">
+        <h2 id="games-title" className={`h2 ${styles.gamesTitle}`}>
+          Browse by game
+        </h2>
+        <ul role="list" className={styles.tiles}>
+          {FEATURED.map(g => (
+            <GameTile key={g} game={g} />
+          ))}
+        </ul>
+        <MoreGames />
+      </section>
+
+      <div className="page">
+        <UnderThirty />
+      </div>
     </div>
   );
 }

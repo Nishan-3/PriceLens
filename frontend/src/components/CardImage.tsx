@@ -1,41 +1,49 @@
 import { useState } from "react";
-import { Layers } from "lucide-react";
+import { safeHttpUrl } from "../lib/format";
+import styles from "./CardImage.module.css";
 
-interface CardImageProps {
+interface Props {
   src: string | null | undefined;
   alt: string;
-  gameLabel?: string;
+  /** "card" = 63:88 trading card ratio; fixed box prevents layout shift. */
+  size?: "tile" | "detail" | "thumb";
+  eager?: boolean;
+  /** "clear" drops the frame background, e.g. on the dark display case. */
+  tone?: "frame" | "clear";
   className?: string;
 }
 
-export function CardImage({ src, alt, gameLabel, className = "" }: CardImageProps) {
-  const [failed, setFailed] = useState(false);
-
-  if (!src || failed) {
-    return (
-      <div
-        className={`flex flex-col items-center justify-center rounded-lg border border-slate-200 bg-slate-100 text-slate-400 ${className}`}
-        role="img"
-        aria-label={alt}
-      >
-        <Layers className="h-8 w-8 stroke-[1.5]" aria-hidden="true" />
-        {gameLabel ? (
-          <span className="mt-2 px-2 text-center text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            {gameLabel}
-          </span>
-        ) : null}
-      </div>
-    );
-  }
+/** Real retailer/catalog image with a neutral branded fallback; never invents artwork. */
+export function CardImage({ src, alt, size = "tile", eager = false, tone = "frame", className = "" }: Props) {
+  const url = safeHttpUrl(src);
+  const [failed, setFailed] = useState<string | null>(null);
+  const broken = !url || failed === url;
 
   return (
-    <img
-      src={src}
-      alt={alt}
-      loading="lazy"
-      decoding="async"
-      onError={() => setFailed(true)}
-      className={`rounded-lg border border-slate-200 bg-white object-contain ${className}`}
-    />
+    <div className={`${styles.frame} ${styles[size]} ${tone === "clear" ? styles.clear : ""} ${className}`}>
+      {broken ? (
+        <div
+          className={styles.fallback}
+          {...(alt ? { role: "img", "aria-label": `${alt} (no image available)` } : { "aria-hidden": true })}
+        >
+          <span className={styles.fallbackMark} aria-hidden="true">
+            PL
+          </span>
+          <span className={styles.fallbackText} aria-hidden="true">
+            No image
+          </span>
+        </div>
+      ) : (
+        <img
+          className={styles.img}
+          src={url}
+          alt={alt}
+          loading={eager ? "eager" : "lazy"}
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(url)}
+        />
+      )}
+    </div>
   );
 }

@@ -1,109 +1,80 @@
-import { type ReactNode } from "react";
-import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { SearchBar } from "./SearchBar";
+import { Suspense } from "react";
+import { Link, Outlet, useLocation, useSearchParams } from "react-router-dom";
+import { MOCK_MODE } from "../api/client";
+import { activeNav, parseSearchParams, searchHref, type NavKey } from "../lib/searchState";
+import { Logo } from "./Logo";
+import { SearchBox } from "./SearchBox";
+import { PageLoading } from "./States";
+import styles from "./Layout.module.css";
 
-interface LayoutProps {
-  children?: ReactNode;
+export { Logo };
+
+export const NAV_ITEMS: { key: NavKey; label: string; href: string }[] = [
+  { key: "TCG", label: "TCG", href: searchHref({ domain: "TCG" }) },
+  { key: "SPORTS", label: "Sports", href: searchHref({ domain: "SPORTS" }) },
+  { key: "NON_SPORTS", label: "Non-Sports", href: searchHref({ domain: "NON_SPORTS" }) },
+  { key: "SEALED", label: "Sealed", href: searchHref({ category: "SEALED" }) },
+];
+
+function Footer() {
+  return (
+    <footer className={styles.footer}>
+      <div className={`page-wide ${styles.footerInner}`}>
+        <p>
+          PriceLens compares item prices listed by independent US card stores. The retailer's checkout sets the final
+          amount, including shipping and tax.
+        </p>
+        <p className={styles.copy}>© {new Date().getFullYear()} PriceLens</p>
+      </div>
+    </footer>
+  );
 }
 
-export function Layout({ children }: LayoutProps) {
+export function Layout() {
   const location = useLocation();
-  const navigate = useNavigate();
-  const isHome = location.pathname === "/";
-
-  function handleHeaderSubmit(normalizedQuery: string) {
-    if (!normalizedQuery) {
-      navigate("/search");
-      return;
-    }
-    navigate(`/search?q=${encodeURIComponent(normalizedQuery)}`);
-  }
+  const [params] = useSearchParams();
+  const onHome = location.pathname === "/";
+  const state = location.pathname === "/search" ? parseSearchParams(params) : {};
+  const active = new Set(activeNav(state));
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
-      <a
-        href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-indigo-600 focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white"
-      >
+    <>
+      <a className="skip-link" href="#main">
         Skip to content
       </a>
-
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-6">
-            <Link
-              to="/"
-              className="flex items-center gap-2 text-lg font-bold tracking-tight text-slate-900 hover:text-indigo-600"
-            >
-              <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-indigo-600 text-xs font-bold text-white">
-                PL
-              </span>
-              <span>PriceLens</span>
-            </Link>
-
-            <nav aria-label="Primary categories" className="hidden items-center gap-1 md:flex">
-              <Link
-                to="/search?domain=TCG"
-                className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-              >
-                TCG
-              </Link>
-              <Link
-                to="/search?domain=SPORTS"
-                className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-              >
-                Sports
-              </Link>
-              <Link
-                to="/search?domain=NON_SPORTS"
-                className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-              >
-                Non-Sports
-              </Link>
-              <Link
-                to="/search?category=SEALED"
-                className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-              >
-                Sealed
-              </Link>
-            </nav>
-          </div>
-
-          {!isHome ? (
-            <div className="w-full max-w-md sm:w-auto sm:flex-1">
-              <SearchBar
-                inputId="header-card-search"
-                variant="header"
-                showSubmitButton
-                submitButtonLabel="Search"
-                placeholder="Search cards, sets, numbers..."
-                ariaLabel="Search cards"
-                onSubmitSearch={handleHeaderSubmit}
-              />
+      {MOCK_MODE && (
+        <div className={styles.mockBanner} role="status">
+          Mock data mode: prices and offers on this page are sample fixtures, not live retailer data.
+        </div>
+      )}
+      <header className={styles.header}>
+        <div className={`page-wide ${styles.bar}`} data-home={onHome || undefined}>
+          <Logo />
+          <nav aria-label="Browse" className={styles.nav}>
+            <ul role="list" className={styles.navList}>
+              {NAV_ITEMS.map(item => (
+                <li key={item.key}>
+                  <Link to={item.href} className={styles.navLink} aria-current={active.has(item.key) ? "page" : undefined}>
+                    {item.label}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </nav>
+          {/* The homepage has its own large search; every other page searches from the header. */}
+          {!onHome && (
+            <div className={styles.search}>
+              <SearchBox key={state.q ?? ""} initialQuery={state.q ?? ""} />
             </div>
-          ) : (
-            <Link
-              to="/search"
-              className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Browse Catalog
-            </Link>
           )}
         </div>
       </header>
-
-      <main id="main-content" className="flex-1">
-        {children ?? <Outlet />}
+      <main id="main" className={styles.main} tabIndex={-1}>
+        <Suspense fallback={<PageLoading />}>
+          <Outlet />
+        </Suspense>
       </main>
-
-      <footer className="border-t border-slate-200 bg-white py-6 text-xs text-slate-500">
-        <div className="mx-auto flex max-w-7xl flex-col justify-between gap-2 px-4 sm:flex-row sm:items-center sm:px-6 lg:px-8">
-          <p>
-            PriceLens — Universal trading card discovery &amp; price comparison. Direct outbound links to independent retailers.
-          </p>
-          <p>Prices and availability reflect persisted retailer observations; unknown shipping is never treated as free.</p>
-        </div>
-      </footer>
-    </div>
+      <Footer />
+    </>
   );
 }
