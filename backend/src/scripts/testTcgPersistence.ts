@@ -144,6 +144,7 @@ try {
   applySqlFile(psql, baseUrl, schema, "migrations/013_serialize_market_rollup_refresh.sql");
   // Code from 016 on requires its columns (scan deadlines, learned page size, placeholder registry).
   applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
 
   const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
     `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
@@ -981,6 +982,23 @@ try {
   applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
   assert.ok(await columnExists("catalog_subfeed_checkpoints", "scan_started_at"));
   console.log("PASS migration 016 applies, rolls back to the 015 schema and re-applies idempotently");
+
+  // 017 is additive: up (already applied), down (exact 016 schema), up twice.
+  assert.ok(await columnExists("retailers", "rate_limited_until"));
+  const retailerColumnsWith017 = (await pool.query(
+    `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'retailers'`,
+  )).rows[0].n;
+  applySqlFile(psql, baseUrl, schema, "migrations/rollback/017_rate_limit_cooldowns.down.sql");
+  assert.equal(await columnExists("retailers", "rate_limited_until"), false);
+  assert.equal(await columnExists("retailers", "rate_limit_strikes"), false);
+  assert.equal((await pool.query(`SELECT to_regclass('rate_limit_events') AS t`)).rows[0].t, null);
+  assert.equal((await pool.query(`SELECT to_regclass('platform_rate_limit_cooldowns') AS t`)).rows[0].t, null);
+  applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'retailers'`,
+  )).rows[0].n, retailerColumnsWith017);
+  console.log("PASS migration 017 applies, rolls back to the 016 schema and re-applies idempotently");
 
   const post014Batch = await persistTcgOfferBatchInTransaction(
     {
