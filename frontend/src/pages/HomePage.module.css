@@ -1,0 +1,270 @@
+.home {
+  padding-bottom: var(--space-4);
+}
+
+.hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: var(--space-16);
+  padding-bottom: var(--space-14);
+  text-align: center;
+}
+
+.title {
+  font-size: var(--text-display);
+  line-height: 1.15;
+  font-weight: var(--weight-heavy);
+  letter-spacing: -0.03em;
+}
+
+.lead {
+  margin-top: var(--space-3);
+  color: var(--color-ink-3);
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+}
+
+.search {
+  width: 100%;
+  max-width: 760px;
+  margin-top: var(--space-8);
+}
+
+.try {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+  color: var(--color-ink-3);
+  font-size: 0.875rem;
+}
+
+.tryLink {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 var(--space-4);
+  background: var(--color-surface);
+  border: var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--color-ink);
+  font-weight: var(--weight-semibold);
+  text-decoration: none;
+}
+
+.tryLink:hover {
+  color: var(--color-ink);
+  border-color: var(--color-control);
+}
+
+.sectionHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-4);
+}
+
+.sectionSub {
+  margin-top: var(--space-1);
+  color: var(--color-ink-3);
+  font-size: 0.875rem;
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
+  gap: var(--space-4);
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: var(--color-surface);
+  border: var(--border);
+  border-radius: var(--radius-lg);
+  color: var(--color-ink);
+  text-decoration: none;
+  transition: box-shadow var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+
+.tile:hover {
+  color: var(--color-ink);
+  box-shadow: var(--shadow-lift);
+  transform: translateY(-2px);
+}
+
+.tileArt {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 208px;
+  background: var(--color-accent-soft);
+}
+
+/* Fanned hand of real cards; every card is shown whole, never cropped. */
+.fanCard {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100px;
+  transform: translate(-50%, -50%);
+  filter: drop-shadow(0 6px 10px rgb(23 32 51 / 0.2));
+  transition: transform var(--dur) var(--ease);
+}
+
+.tileArt[data-count="3"] .fanCard:nth-child(1),
+.tileArt[data-count="2"] .fanCard:nth-child(1) {
+  transform: translate(-86%, -47%) rotate(-8deg);
+}
+
+.tileArt[data-count="3"] .fanCard:nth-child(2) {
+  z-index: 1;
+}
+
+.tileArt[data-count="3"] .fanCard:nth-child(3),
+.tileArt[data-count="2"] .fanCard:nth-child(2) {
+  transform: translate(-14%, -47%) rotate(8deg);
+}
+
+.tile:hover .tileArt[data-count="3"] .fanCard:nth-child(1) {
+  transform: translate(-92%, -48%) rotate(-11deg);
+}
+
+.tile:hover .tileArt[data-count="3"] .fanCard:nth-child(3) {
+  transform: translate(-8%, -48%) rotate(11deg);
+}
+
+.tileSkeleton {
+  width: 108px;
+  height: 151px;
+}
+
+.tileName {
+  padding: var(--space-3) var(--space-4);
+  font-size: 1rem;
+  font-weight: var(--weight-heavy);
+}
+
+.gamesTitle {
+  margin-bottom: var(--space-4);
+}
+
+.more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+.moreLabel {
+  margin-right: var(--space-1);
+  color: var(--color-ink-3);
+  font-size: 0.875rem;
+}
+
+.moreList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.moreLink,
+.allGames {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  font-size: 0.875rem;
+  text-decoration: none;
+}
+
+.moreLink {
+  padding: 0 var(--space-4);
+  background: var(--color-surface);
+  border: var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--color-ink);
+  font-weight: var(--weight-semibold);
+}
+
+.moreLink:hover {
+  color: var(--color-ink);
+  border-color: var(--color-control);
+}
+
+.allGames {
+  padding: 0 var(--space-2);
+  font-weight: var(--weight-bold);
+}
+
+.section {
+  padding-top: var(--space-14);
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: var(--space-4);
+}
+
+.cardSkeleton {
+  display: block;
+  height: 320px;
+  border-radius: var(--radius-lg);
+}
+
+@media (max-width: 560px) {
+  .hero {
+    align-items: stretch;
+    padding-top: var(--space-8);
+    padding-bottom: var(--space-8);
+    text-align: left;
+  }
+  .lead {
+    font-size: 1rem;
+  }
+  .search {
+    margin-top: var(--space-5);
+  }
+  .try {
+    justify-content: flex-start;
+  }
+  .tiles,
+  .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-3);
+  }
+  .tiles {
+    display: flex;
+    gap: var(--space-3);
+    margin-inline: calc(var(--page-pad) * -1);
+    padding: 0 var(--page-pad) var(--space-2);
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+  }
+  .tiles > li {
+    flex: 0 0 62%;
+    scroll-snap-align: start;
+  }
+  .tileArt {
+    height: 168px;
+  }
+  .fanCard {
+    width: 84px;
+  }
+  .section {
+    padding-top: var(--space-10);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile:hover {
+    transform: none;
+  }
+}

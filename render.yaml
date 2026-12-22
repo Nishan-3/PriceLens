@@ -1,0 +1,69 @@
+# PriceLens hosted beta. Free plans only: no databases, disks or paid instance types belong in this file.
+# The database is a separate free Neon project. Steps: backend/docs/HOSTED_BETA.md
+services:
+  - type: web
+    name: pricelens-beta-api
+    runtime: node
+    plan: free
+    region: virginia
+    branch: deploy/hosted-beta
+    autoDeployTrigger: off
+    rootDir: backend
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: node --max-old-space-size=384 dist/server.js
+    # /health does not query the database, so probes let it sleep.
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 24.x
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL # the read-only pricelens_api role, typed into the dashboard
+        sync: false
+      - key: DATABASE_POOL_MAX
+        value: "5"
+      - key: API_ALLOWED_ORIGINS
+        value: https://pricelens-beta.onrender.com
+      - key: API_RATE_LIMIT_PER_MINUTE
+        value: "120"
+      # Confirm with `npm run beta:check` after the first deploy.
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+
+  - type: web
+    name: pricelens-beta
+    runtime: static
+    branch: deploy/hosted-beta
+    autoDeployTrigger: off
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: NODE_VERSION
+        value: 24.x
+      - key: VITE_API_BASE_URL
+        value: https://pricelens-beta-api.onrender.com
+      - key: VITE_BETA
+        value: "true"
+      - key: VITE_API_TIMEOUT_MS
+        value: "75000"
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; connect-src 'self' https://pricelens-beta-api.onrender.com; img-src 'self' https: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /*
+        name: X-Robots-Tag
+        value: noindex
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable

@@ -1,0 +1,19 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.local
+coverage/
+.DS_Store
+
+# TypeScript build cache
+*.tsbuildinfo
+
+# Playwright output
+playwright-report/
+test-results/
+blob-report/
+
+# Local review screenshots (large; not versioned)
+docs/screenshots/

@@ -1,0 +1,35 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+coverage/
+/CODEX_REPORT.md
+backups/
+data/retailer_registry.json
+data/rollout_state.json
+data/persistent_rollout_state.json
+*.dump
+*.sql.bak
+.npmrc
+.aws/
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+
+# Local aggregate snapshots, telemetry and atomic writer state
+/.metrics/
+/docs/ENGINEERING_METRICS.md.????????-????-????-????-????????????
+
+# Supervised daemon and soak runtime logs
+/logs/
+
+# Script-written runtime state (rollout checkpoints, registry snapshots, validation outputs)
+/data/
+
+# Listing-level remediation ledgers are internal evidence: keep local, never publish
+/docs/independent-audit/*-ledger-*.jsonl
