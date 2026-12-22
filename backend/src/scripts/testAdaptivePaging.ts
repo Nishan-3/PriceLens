@@ -314,6 +314,7 @@ const base = {
     refreshIntervalHours: 24, lastRefreshedAt: null, nextRefreshAt: null, refreshPausedUntil: null, rateLimitedUntil: null,
     rateLimitStrikes: 0, consecutiveFailures: 0, refreshMaxRequests: null, refreshMaxConcurrency: 1, paginationLimitReached: false,
     hasDueSubfeeds: false, hasRunningJob: false, pendingJobId: null, pendingJobScheduledAt: null, pendingJobNextAttemptAt: null,
+    staleInStockDemand: 0, staleComparableDemand: 0,
   };
   const now = new Date("2026-12-20T03:00:00Z");
   const later = new Date("2026-12-20T03:30:00Z");

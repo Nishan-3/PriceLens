@@ -1,5 +1,12 @@
 import type pg from "pg";
 import { claimNextScrapeJob, createScrapeJob } from "../repositories/scrapeJobRepository.js";
+import { subfeedLeadMs } from "../services/refreshPriority.js";
+import {
+  loadCoverageDeferrals,
+  planRetailerCollectionCoverage,
+  type CollectionCoverageOptions,
+  type StoredCoveragePlanSummary,
+} from "../services/collectionCoverageService.js";
 import {
   delistMissingScopeOffersInTransaction,
   finalizeScrapeJob,
@@ -723,6 +730,10 @@ export interface SubfeedBatchRunResult {
   depthLimitedPasses: number;
   /** Due duplicate collections skipped because their leader refreshes the same products. */
   aliasedSubfeedsSkipped: number;
+  /** Due collections not fetched because the coverage plan defers them (redundant or reconciling). */
+  coverageDeferredSkipped?: number;
+  /** Coverage plan recomputed in this run (null when the stored plan was current or coverage is off). */
+  coveragePlan?: StoredCoveragePlanSummary | null;
 }
 
 type SubfeedLike = Pick<
@@ -793,6 +804,12 @@ export function subfeedDeadlineMs(sf: SubfeedLike, intervalMs: number, nowMs: nu
   return nowMs;
 }
 
+/** True when the sub-feed's deadline is one interval after a completed pass (where a lead applies). */
+export function isCompletedPassDeadline(sf: SubfeedLike): boolean {
+  if (sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY") return true;
+  return sf.scanStatus === "INTERRUPTED" && classifySubfeedInterruption(sf) === "DEPTH_LIMIT";
+}
+
 /** A pass that is part-way through and resumes where it stopped. */
 function isMidPass(sf: SubfeedLike): boolean {
   if (sf.scanStatus === "IN_PROGRESS" || sf.scanStatus === "CAPPED") return true;
@@ -837,6 +854,8 @@ export function orderDueSubfeeds<T extends SubfeedLike>(
   intervalMs: number,
   nowMs: number,
   deadlineOf: (sf: T) => number | null = sf => subfeedDeadlineMs(sf, intervalMs, nowMs),
+  /** P1 deadline mode: after passes under way, earliest deadline first (ties: larger first). */
+  ordering: "P0" | "DEADLINE" = "P0",
 ): T[] {
   return subfeeds
     .map(sf => ({ sf, deadline: deadlineOf(sf) }))
@@ -848,6 +867,10 @@ export function orderDueSubfeeds<T extends SubfeedLike>(
         const ra = MID_PASS_RANK[a.sf.scanStatus] ?? 9;
         const rb = MID_PASS_RANK[b.sf.scanStatus] ?? 9;
         if (ra !== rb) return ra - rb;
+      }
+      if (ordering === "DEADLINE") {
+        if (a.deadline !== b.deadline) return a.deadline - b.deadline;
+        return accessibleProducts(b.sf) - accessibleProducts(a.sf);
       }
       if (a.priority !== b.priority) return b.priority - a.priority;
       return a.deadline - b.deadline;
@@ -931,6 +954,13 @@ export async function runShopifyCollectionSubfeedsIngestion(
     extractedAt?: string;
     rediscover?: boolean;
     signal?: AbortSignal;
+    /** P1 collection coverage planning; undefined keeps the P0 behaviour (every due collection). */
+    collectionCoverage?: CollectionCoverageOptions;
+    /**
+     * P1 deadline mode: completed collections become due a deterministic per-collection lead before
+     * their deadline, and due collections are taken earliest deadline first. Undefined keeps P0.
+     */
+    deadlineOrdering?: { leadMinMinutes: number; leadMaxMinutes: number };
   },
 ): Promise<SubfeedBatchRunResult> {
   const checkedAt = options.extractedAt ?? new Date().toISOString();
@@ -976,15 +1006,40 @@ export async function runShopifyCollectionSubfeedsIngestion(
   // Duplicate collections are refreshed through their leader only (see findDuplicateSubfeeds).
   const aliases = await findDuplicateSubfeeds(options.retailerId, subfeeds.filter(schedulable), options.pool);
   const scheduledIds = new Set(subfeeds.filter(schedulable).map(sf => sf.id));
+  // P1: a stored coverage deferral pushes a collection's deadline to its revalidation (or
+  // reconciliation) time. The plan is recomputed from current evidence when it is older than its TTL.
+  let coveragePlan: StoredCoveragePlanSummary | null = null;
+  let coverageDeferrals = new Map<string, Date>();
+  if (options.collectionCoverage) {
+    coveragePlan = await planRetailerCollectionCoverage(options.pool, options.retailerId, subfeeds, {
+      ...options.collectionCoverage,
+      schedulable,
+    });
+    coverageDeferrals = await loadCoverageDeferrals(options.pool, options.retailerId);
+  }
+  const ownDeadline = (sf: (typeof subfeeds)[number], atMs: number): number | null => {
+    let own = subfeedDeadlineMs(sf, intervalMs, atMs);
+    if (own !== null && options.deadlineOrdering && isCompletedPassDeadline(sf)) {
+      own -= subfeedLeadMs(sf.id, options.deadlineOrdering.leadMinMinutes, options.deadlineOrdering.leadMaxMinutes);
+    }
+    const deferredUntil = coverageDeferrals.get(sf.id);
+    return own !== null && deferredUntil ? Math.max(own, deferredUntil.getTime()) : own;
+  };
   const deadlineFor = (atMs: number) => (sf: (typeof subfeeds)[number]): number | null => {
-    const own = subfeedDeadlineMs(sf, intervalMs, atMs);
+    const own = ownDeadline(sf, atMs);
     const leaderId = aliases.get(sf.id);
     if (own === null || leaderId === undefined || !scheduledIds.has(leaderId)) return own;
     const anchor = sf.scanStartedAt ?? sf.lastSyncedAt;
     return anchor ? Math.max(own, anchor.getTime() + ALIAS_REVERIFY_MS) : own;
   };
   const startMs = Date.now();
-  const dueSubfeeds = orderDueSubfeeds(subfeeds.filter(schedulable), intervalMs, startMs, deadlineFor(startMs));
+  const dueSubfeeds = orderDueSubfeeds(
+    subfeeds.filter(schedulable), intervalMs, startMs, deadlineFor(startMs), options.deadlineOrdering ? "DEADLINE" : "P0");
+  const coverageDeferredSkipped = subfeeds.filter(sf => {
+    if (!scheduledIds.has(sf.id) || !coverageDeferrals.has(sf.id)) return false;
+    const own = subfeedDeadlineMs(sf, intervalMs, startMs);
+    return own !== null && own <= startMs && !dueSubfeeds.includes(sf);
+  }).length;
   const aliasedSubfeedsSkipped = subfeeds.filter(sf => {
     if (!scheduledIds.has(sf.id) || !aliases.has(sf.id)) return false;
     const own = subfeedDeadlineMs(sf, intervalMs, startMs);
@@ -1281,5 +1336,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
     responseTooLargeAtMinimum,
     depthLimitedPasses,
     aliasedSubfeedsSkipped,
+    coverageDeferredSkipped,
+    coveragePlan,
   };
 }

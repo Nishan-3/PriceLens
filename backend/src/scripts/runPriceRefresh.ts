@@ -103,9 +103,35 @@ const onRequest = requestLog
       });
     }
   : undefined;
+// P1 experimental scheduling, off unless requested. --collection-coverage needs migration 018.
+const coverageAlgorithms = ["ALL", "SUBSET_ELIMINATION", "LARGEST_OWNER", "GREEDY_PER_PAGE"] as const;
+const coverageAlgorithmArg = stringFlag("--coverage-algorithm")?.toUpperCase();
+if (coverageAlgorithmArg && !coverageAlgorithms.includes(coverageAlgorithmArg as (typeof coverageAlgorithms)[number])) {
+  throw new Error(`--coverage-algorithm must be one of ${coverageAlgorithms.join(", ")}`);
+}
+const collectionCoverage = args.includes("--collection-coverage")
+  ? {
+      ...(coverageAlgorithmArg ? { algorithm: coverageAlgorithmArg as (typeof coverageAlgorithms)[number] } : {}),
+      preferInStock: args.includes("--prefer-in-stock-feeds"),
+      revalidateHours: intFlag("--coverage-revalidate-hours", 72),
+      reconcileHours: intFlag("--coverage-reconcile-hours", 72),
+    }
+  : undefined;
+if (args.includes("--prefer-in-stock-feeds") && !collectionCoverage) {
+  throw new Error("--prefer-in-stock-feeds requires --collection-coverage");
+}
+const schedulingModeArg = stringFlag("--scheduling-mode")?.toUpperCase();
+// P1, off by default: seconds to reuse the candidate ordering summary (0 = rescan every cycle, as P0).
+const demandSummaryTtlSeconds = intFlag("--demand-summary-ttl-seconds", 0, 0);
+if (schedulingModeArg && schedulingModeArg !== "P0" && schedulingModeArg !== "DEADLINE") {
+  throw new Error("--scheduling-mode must be p0 or deadline");
+}
 const sharedCycleOptions = {
   ...(includeNonUsRetailers ? { includeNonUsRetailers } : {}),
   ...(onRequest ? { onRequest } : {}),
+  ...(collectionCoverage ? { collectionCoverage } : {}),
+  ...(schedulingModeArg === "DEADLINE" ? { schedulingMode: "DEADLINE" as const } : {}),
+  ...(demandSummaryTtlSeconds > 0 ? { demandSummaryTtlSeconds } : {}),
 };
 // Without a listener, an idle-client error (e.g. database restart) would crash the process.
 pool.on("error", error => {

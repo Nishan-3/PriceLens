@@ -32,6 +32,12 @@ import {
 } from "../repositories/scrapeJobRepository.js";
 import type { DatabaseExecutor, QueryExecutor } from "../repositories/productRepository.js";
 import type { CachedRetailerDiscovery } from "./tcgPersistenceService.js";
+import type { CollectionCoverageOptions } from "./collectionCoverageService.js";
+import {
+  orderDueByDeadline,
+  subfeedLeadSql,
+  type RetailerDeadlinePressure,
+} from "./refreshPriority.js";
 
 export const DEFAULT_REFRESH_INTERVAL_HOURS = 24;
 export const MIN_CONSERVATIVE_REFRESH_HOURS = 12;
@@ -164,6 +170,10 @@ export interface RetailerRefreshCandidate {
   pendingJobId: string | null;
   pendingJobScheduledAt: Date | null;
   pendingJobNextAttemptAt: Date | null;
+  /** Stale, in-stock, priced US listings (the planner's demand estimate). */
+  staleInStockDemand: number;
+  /** Of those, cards another US retailer also sells (comparison value). */
+  staleComparableDemand: number;
 }
 
 export interface RefreshPlanEntry {
@@ -230,6 +240,11 @@ export interface PriceRefreshCycleSummary {
   recoveryProbes: Array<{ platform: string; slug: string; outcome: RecoveryProbeOutcome }>;
   /** Requests sent this cycle, keyed "platform:route". */
   requestStats: Record<string, RequestRouteStats>;
+  /** P1: ordering used for this cycle ("P0" unless deadline scheduling is enabled). */
+  schedulingMode: "P0" | "DEADLINE";
+  /** P1: coverage plans recomputed and due collections deferred by stored coverage decisions. */
+  coveragePlansRecomputed: number;
+  coverageDeferredCollections: number;
   plan: RefreshPlanEntry[];
   results: RetailerRefreshExecutionResult[];
 }
@@ -270,9 +285,83 @@ export interface PriceRefreshSchedulerOptions {
   includeNonUsRetailers?: boolean;
   /** Receives every request sent (for an operator request log). Errors thrown here are ignored. */
   onRequest?: (event: RefreshRequestEvent) => void;
+  /**
+   * P1, experimental and off by default: plan which Shopify collections to fetch from stored offer
+   * evidence, deferring redundant collections until revalidation (migration 018 required).
+   */
+  collectionCoverage?: CollectionCoverageOptions;
+  /** P1, experimental: "DEADLINE" orders retailers and collections by freshness deadlines. Default "P0". */
+  schedulingMode?: "P0" | "DEADLINE";
+  /**
+   * P1 (default 0 = off, P0 behaviour): reuse the candidate ordering summary (stale in-stock demand,
+   * competing listings, 7-day price changes) for this many seconds instead of rescanning listings and
+   * price_history every cycle. Due-ness, eligibility and cooldowns are always read fresh.
+   */
+  demandSummaryTtlSeconds?: number;
+  deadline?: DeadlineSchedulingOptions;
   random?: () => number;
   now?: () => Date;
   signal?: AbortSignal;
+}
+
+export interface DeadlineSchedulingOptions {
+  /** Listings crossing the 24-hour line within this many hours count as expiring (default 6). */
+  horizonHours?: number;
+  /** One selection slot in this many is a fairness slot (default 2). */
+  fairnessEvery?: number;
+  /** Completed collections become due this many minutes early, per collection (default 30..150). */
+  leadMinMinutes?: number;
+  leadMaxMinutes?: number;
+  /** Reuse the per-retailer pressure summary for this long (default 600 s). */
+  pressureTtlSeconds?: number;
+  /** Fairness-slot rotation counter (default: the minute number, so slots rotate every cycle). */
+  rotation?: number;
+}
+
+export const DEFAULT_DEADLINE_HORIZON_HOURS = 6;
+export const DEFAULT_DEADLINE_LEAD_MIN_MINUTES = 30;
+export const DEFAULT_DEADLINE_LEAD_MAX_MINUTES = 150;
+export const DEFAULT_PRESSURE_TTL_SECONDS = 600;
+
+const pressureCache = new WeakMap<object, { at: number; horizonHours: number; byRetailer: Map<string, RetailerDeadlinePressure> }>();
+
+/**
+ * Per-retailer deadline pressure over the official freshness population (active US retailers,
+ * active USD listings): stale listings and listings expiring within the horizon. One grouped scan,
+ * cached for ttlSeconds per pool, so it does not run every cycle. Exact counts: the cache only
+ * changes when they are recomputed, never what they mean.
+ */
+export async function loadRetailerDeadlinePressure(
+  db: QueryExecutor & object,
+  options: { horizonHours?: number; ttlSeconds?: number; nowMs?: number } = {},
+): Promise<{ byRetailer: Map<string, RetailerDeadlinePressure>; cached: boolean }> {
+  const horizonHours = options.horizonHours ?? DEFAULT_DEADLINE_HORIZON_HOURS;
+  const ttlMs = (options.ttlSeconds ?? DEFAULT_PRESSURE_TTL_SECONDS) * 1000;
+  const nowMs = options.nowMs ?? Date.now();
+  const hit = pressureCache.get(db);
+  if (hit && hit.horizonHours === horizonHours && nowMs - hit.at < ttlMs) return { byRetailer: hit.byRetailer, cached: true };
+  const { rows } = await db.query<{ retailer_id: string; total: number; stale: number; stale_in_stock: number; expiring: number }>(
+    `SELECT l.retailer_id::text AS retailer_id, count(*)::int AS total,
+            count(*) FILTER (WHERE l.last_checked_at IS NULL OR l.last_checked_at < now() - interval '24 hours')::int AS stale,
+            count(*) FILTER (WHERE (l.last_checked_at IS NULL OR l.last_checked_at < now() - interval '24 hours')
+                               AND l.latest_in_stock)::int AS stale_in_stock,
+            count(*) FILTER (WHERE l.last_checked_at >= now() - interval '24 hours'
+                               AND l.last_checked_at < now() - make_interval(hours => 24) + make_interval(secs => $1::double precision))::int AS expiring
+     FROM listings l JOIN retailers r ON r.id = l.retailer_id
+     WHERE r.is_active AND r.country_code = 'US' AND l.is_active AND l.latest_currency = 'USD'
+     GROUP BY l.retailer_id`,
+    [horizonHours * 3600],
+  );
+  const byRetailer = new Map(rows.map(r => [r.retailer_id, {
+    retailerId: r.retailer_id,
+    staleListings: r.stale,
+    staleInStock: r.stale_in_stock,
+    expiringSoon: r.expiring,
+    staleComparable: 0,
+    totalListings: r.total,
+  }]));
+  pressureCache.set(db, { at: nowMs, horizonHours, byRetailer });
+  return { byRetailer, cached: false };
 }
 
 export interface RetailerRefreshPolicyUpdate {
@@ -419,10 +508,21 @@ export async function configureRetailerRefreshPolicy(
 }
 
 /**
- * SQL form of subfeedDeadlineMs(sf) <= now for a catalog_subfeed_checkpoints row `sf` joined to its
- * retailer `r`. Keep in step with tcgCatalogRunner.subfeedDeadlineMs (a parity test checks both).
+ * SUBFEED_DUE_SQL with the P1 options. honourCoverage: a stored coverage deferral (redundant or
+ * reconciling collection) keeps the sub-feed not due until it passes. lead: completed passes become
+ * due a per-collection lead before their deadline (refreshPriority.subfeedLeadMs).
  */
-export const SUBFEED_DUE_SQL = `(
+export function subfeedDueSql(options: { honourCoverage?: boolean; lead?: { minMinutes: number; maxMinutes: number } } = {}): string {
+  const dueAt = options.lead
+    ? `now() + ${subfeedLeadSql("sf.id", options.lead.minMinutes, options.lead.maxMinutes)}`
+    : "now()";
+  const core = SUBFEED_DUE_CORE_SQL.replaceAll("__DUE_AT__", dueAt);
+  if (!options.honourCoverage) return core;
+  return `(${core} AND (sf.coverage_deferred_until IS NULL OR sf.coverage_deferred_until <= now()
+    OR sf.coverage_decision IS NULL OR sf.coverage_decision NOT IN ('DEFER_REDUNDANT', 'RECONCILE')))`;
+}
+
+const SUBFEED_DUE_CORE_SQL = `(
   CASE
     WHEN sf.scan_status = 'BLOCKED' THEN FALSE
     WHEN sf.scan_status = 'INTERRUPTED' THEN CASE
@@ -431,16 +531,91 @@ export const SUBFEED_DUE_SQL = `(
       -- Shopify's depth limit: a complete capped pass, due one interval after the pass started.
       WHEN coalesce(sf.last_error, '') ~ '^HTTP 400\\M' AND sf.next_cursor IS NULL
            AND sf.next_page > floor(25000.0 / greatest(sf.page_size, 1))
-        THEN coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') <= now() - (r.refresh_interval_hours * interval '1 hour')
+        THEN coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') <= __DUE_AT__ - (r.refresh_interval_hours * interval '1 hour')
       -- Any other HTTP 400: retried once per interval.
       WHEN coalesce(sf.last_error, '') ~ '^HTTP 400\\M'
         THEN coalesce(sf.updated_at, '-infinity') <= now() - (r.refresh_interval_hours * interval '1 hour')
       ELSE TRUE
     END
     WHEN sf.scan_status IN ('EXHAUSTED', 'EMPTY')
-      THEN coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') <= now() - (r.refresh_interval_hours * interval '1 hour')
+      THEN coalesce(sf.scan_started_at, sf.last_synced_at, '-infinity') <= __DUE_AT__ - (r.refresh_interval_hours * interval '1 hour')
     ELSE TRUE
   END)`;
+
+/**
+ * SQL form of subfeedDeadlineMs(sf) <= now for a catalog_subfeed_checkpoints row `sf` joined to its
+ * retailer `r`. Keep in step with tcgCatalogRunner.subfeedDeadlineMs (a parity test checks both).
+ */
+export const SUBFEED_DUE_SQL = subfeedDueSql();
+
+/**
+ * Per-retailer ordering inputs of the candidate query: stale in-stock TCG listings ("stock"), the
+ * subset also stale at another retailer ("competing"), and listings whose price changed in 7 days.
+ * Computing them scans listings and price_history (about 10 s on production, every cycle).
+ */
+const DEMAND_CTES = `stale AS MATERIALIZED (
+       SELECT l.retailer_id, l.variant_id, l.card_condition, l.is_graded, l.grading_company, l.grade
+       FROM listings l JOIN scope r ON r.id = l.retailer_id
+       WHERE r.country_code = 'US' AND l.listing_domain = 'TCG' AND l.is_active
+         AND l.latest_currency = 'USD' AND l.latest_in_stock AND l.latest_price_cents > 0
+         AND coalesce(l.available_quantity, 1) > 0
+         AND (l.last_checked_at IS NULL OR l.last_checked_at < now() - interval '24 hours')
+     ), overlap AS (
+       SELECT variant_id, card_condition, is_graded, grading_company, grade
+       FROM stale WHERE variant_id IS NOT NULL GROUP BY 1,2,3,4,5
+       HAVING count(DISTINCT retailer_id) > 1
+     ), demand AS (
+       SELECT s.retailer_id, count(*) stock, count(o.variant_id) competing
+       FROM stale s LEFT JOIN overlap o ON o.variant_id = s.variant_id
+         AND o.card_condition IS NOT DISTINCT FROM s.card_condition AND o.is_graded = s.is_graded
+         AND o.grading_company IS NOT DISTINCT FROM s.grading_company AND o.grade IS NOT DISTINCT FROM s.grade
+       GROUP BY s.retailer_id
+     ), changes AS (
+       SELECT retailer_id, count(*) changed FROM (
+         SELECT ph.retailer_id, ph.listing_id FROM price_history ph JOIN scope r ON r.id=ph.retailer_id
+         WHERE r.country_code='US' AND ph.currency='USD' AND ph.observed_at >= now()-interval '7 days'
+         GROUP BY ph.retailer_id, ph.listing_id HAVING min(ph.price_cents) < max(ph.price_cents)
+       ) changed_listings GROUP BY retailer_id
+     )`;
+
+/** The same demand/changes CTE names, read from four array parameters starting at $(first+1). */
+const DEMAND_FROM_PARAMS_CTES = (first: number) => `demand_in AS MATERIALIZED (
+       SELECT * FROM unnest($${first + 1}::bigint[], $${first + 2}::int[], $${first + 3}::int[], $${first + 4}::int[])
+         AS x(retailer_id, stock, competing, changed)
+     ), demand AS (
+       SELECT retailer_id, stock, competing FROM demand_in WHERE stock > 0
+     ), changes AS (
+       SELECT retailer_id, changed FROM demand_in WHERE changed > 0
+     )`;
+
+export interface RetailerDemand { stock: number; competing: number; changed: number }
+
+const demandCache = new WeakMap<object, { at: number; byRetailer: Map<string, RetailerDemand> }>();
+
+/**
+ * The demand inputs for all active retailers, computed with the candidate query's own CTEs (scope:
+ * every active retailer; the CTEs themselves keep only US retailers), cached per pool for ttlSeconds.
+ * Identical to the inline computation for an unfiltered (daemon) candidate load when fresh; when
+ * cached, the ordering tie-breaks are at most ttlSeconds old. Eligibility and due-ness are never cached.
+ */
+export async function loadRetailerDemandSummary(
+  db: QueryExecutor & object,
+  options: { ttlSeconds: number; nowMs?: number },
+): Promise<{ byRetailer: Map<string, RetailerDemand>; cached: boolean }> {
+  const nowMs = options.nowMs ?? Date.now();
+  const hit = demandCache.get(db);
+  if (hit && nowMs - hit.at < options.ttlSeconds * 1000) return { byRetailer: hit.byRetailer, cached: true };
+  const { rows } = await db.query<{ retailer_id: string; stock: number; competing: number; changed: number }>(
+    `WITH scope AS MATERIALIZED (SELECT r.* FROM retailers r WHERE r.is_active = TRUE), ${DEMAND_CTES}
+     SELECT r.id::text AS retailer_id, coalesce(d.stock, 0)::int AS stock, coalesce(d.competing, 0)::int AS competing,
+            coalesce(ch.changed, 0)::int AS changed
+     FROM scope r LEFT JOIN demand d ON d.retailer_id = r.id LEFT JOIN changes ch ON ch.retailer_id = r.id
+     WHERE d.retailer_id IS NOT NULL OR ch.retailer_id IS NOT NULL`,
+  );
+  const byRetailer = new Map(rows.map(r => [r.retailer_id, { stock: r.stock, competing: r.competing, changed: r.changed }]));
+  demandCache.set(db, { at: nowMs, byRetailer });
+  return { byRetailer, cached: false };
+}
 
 export async function loadRetailerRefreshCandidates(
   db: QueryExecutor,
@@ -450,6 +625,10 @@ export async function loadRetailerRefreshCandidates(
     retailerSlugs?: readonly string[] | undefined;
     /** Only US retailers (the target market and the freshness denominator). */
     usOnly?: boolean | undefined;
+    /** P1 options for deciding whether a retailer has due collections (default: P0 rule). */
+    subfeedDue?: Parameters<typeof subfeedDueSql>[0];
+    /** Precomputed demand summary (P1, optional). Omitted: computed inline, as in P0. */
+    demand?: ReadonlyMap<string, RetailerDemand> | undefined;
   } = {},
 ): Promise<RetailerRefreshCandidate[]> {
   const conditions: string[] = [`r.is_active = TRUE`];
@@ -472,6 +651,13 @@ export async function loadRetailerRefreshCandidates(
   const hasSubfeedsTable = Boolean(
     (await db.query<{ ok: boolean }>(`SELECT to_regclass('catalog_subfeed_checkpoints') IS NOT NULL AS ok`)).rows[0]?.ok,
   );
+  // A precomputed demand summary (see loadRetailerDemandSummary) replaces the listings and
+  // price-history scans; it is passed as arrays, so the ORDER BY below is unchanged.
+  const demand = filter.demand;
+  if (demand) {
+    const entries = [...demand.entries()];
+    params.push(entries.map(([id]) => id), entries.map(([, d]) => d.stock), entries.map(([, d]) => d.competing), entries.map(([, d]) => d.changed));
+  }
   const { rows } = await db.query<{
     retailer_id: string;
     name: string;
@@ -503,33 +689,12 @@ export async function loadRetailerRefreshCandidates(
     pending_job_id: string | null;
     pending_job_scheduled_at: Date | null;
     pending_job_next_attempt_at: Date | null;
+    stale_stock: number;
+    stale_competing: number;
   }>(
     `WITH scope AS MATERIALIZED (
        SELECT r.* FROM retailers r WHERE ${conditions.join(" AND ")}
-     ), stale AS MATERIALIZED (
-       SELECT l.retailer_id, l.variant_id, l.card_condition, l.is_graded, l.grading_company, l.grade
-       FROM listings l JOIN scope r ON r.id = l.retailer_id
-       WHERE r.country_code = 'US' AND l.listing_domain = 'TCG' AND l.is_active
-         AND l.latest_currency = 'USD' AND l.latest_in_stock AND l.latest_price_cents > 0
-         AND coalesce(l.available_quantity, 1) > 0
-         AND (l.last_checked_at IS NULL OR l.last_checked_at < now() - interval '24 hours')
-     ), overlap AS (
-       SELECT variant_id, card_condition, is_graded, grading_company, grade
-       FROM stale WHERE variant_id IS NOT NULL GROUP BY 1,2,3,4,5
-       HAVING count(DISTINCT retailer_id) > 1
-     ), demand AS (
-       SELECT s.retailer_id, count(*) stock, count(o.variant_id) competing
-       FROM stale s LEFT JOIN overlap o ON o.variant_id = s.variant_id
-         AND o.card_condition IS NOT DISTINCT FROM s.card_condition AND o.is_graded = s.is_graded
-         AND o.grading_company IS NOT DISTINCT FROM s.grading_company AND o.grade IS NOT DISTINCT FROM s.grade
-       GROUP BY s.retailer_id
-     ), changes AS (
-       SELECT retailer_id, count(*) changed FROM (
-         SELECT ph.retailer_id, ph.listing_id FROM price_history ph JOIN scope r ON r.id=ph.retailer_id
-         WHERE r.country_code='US' AND ph.currency='USD' AND ph.observed_at >= now()-interval '7 days'
-         GROUP BY ph.retailer_id, ph.listing_id HAVING min(ph.price_cents) < max(ph.price_cents)
-       ) changed_listings GROUP BY retailer_id
-     ) SELECT
+     ), ${demand ? DEMAND_FROM_PARAMS_CTES(params.length - 4) : DEMAND_CTES} SELECT
        r.id::text AS retailer_id,
        r.name,
        r.slug,
@@ -551,7 +716,7 @@ export async function loadRetailerRefreshCandidates(
          ? `EXISTS (
              SELECT 1 FROM catalog_subfeed_checkpoints sf
              WHERE sf.retailer_id = r.id
-               AND ${SUBFEED_DUE_SQL}
+               AND ${subfeedDueSql(filter.subfeedDue ?? {})}
            ) OR NOT EXISTS (SELECT 1 FROM catalog_subfeed_checkpoints sf WHERE sf.retailer_id = r.id)`
          : "FALSE"} AS has_due_subfeeds,
        r.retailer_lifecycle_status,
@@ -570,7 +735,9 @@ export async function loadRetailerRefreshCandidates(
        ) AS has_running_job,
        pj.id::text AS pending_job_id,
        pj.scheduled_at AS pending_job_scheduled_at,
-       pj.next_attempt_at AS pending_job_next_attempt_at
+       pj.next_attempt_at AS pending_job_next_attempt_at,
+       coalesce(d.stock, 0)::int AS stale_stock,
+       coalesce(d.competing, 0)::int AS stale_competing
      FROM scope r
      LEFT JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id AND c.catalog_url=r.discovery_endpoint
      LEFT JOIN demand d ON d.retailer_id=r.id
@@ -623,6 +790,8 @@ export async function loadRetailerRefreshCandidates(
     pendingJobId: row.pending_job_id,
     pendingJobScheduledAt: row.pending_job_scheduled_at,
     pendingJobNextAttemptAt: row.pending_job_next_attempt_at,
+    staleInStockDemand: row.stale_stock,
+    staleComparableDemand: row.stale_competing,
   }));
 }
 
@@ -1026,13 +1195,26 @@ export async function runPriceRefreshCycle(
   }
 
   // 2. Load candidate retailers and build refresh plan.
+  const schedulingMode = options.schedulingMode ?? "P0";
+  const leadMinMinutes = options.deadline?.leadMinMinutes ?? DEFAULT_DEADLINE_LEAD_MIN_MINUTES;
+  const leadMaxMinutes = options.deadline?.leadMaxMinutes ?? DEFAULT_DEADLINE_LEAD_MAX_MINUTES;
   const explicitTarget = options.retailerId !== undefined || options.retailerSlug !== undefined ||
     (options.retailerSlugs !== undefined && options.retailerSlugs.length > 0);
+  // P1 (off by default): reuse the demand summary for demandSummaryTtlSeconds on unfiltered loads.
+  const demandTtl = options.demandSummaryTtlSeconds ?? 0;
+  const demand = demandTtl > 0 && !explicitTarget
+    ? (await loadRetailerDemandSummary(pool, { ttlSeconds: demandTtl, nowMs: nowFn().getTime() })).byRetailer
+    : undefined;
   const candidates = await loadRetailerRefreshCandidates(pool, {
+    demand,
     retailerId: options.retailerId,
     retailerSlug: options.retailerSlug,
     retailerSlugs: options.retailerSlugs,
     usOnly: !explicitTarget && !options.includeNonUsRetailers,
+    subfeedDue: {
+      honourCoverage: Boolean(options.collectionCoverage),
+      ...(schedulingMode === "DEADLINE" ? { lead: { minMinutes: leadMinMinutes, maxMinutes: leadMaxMinutes } } : {}),
+    },
   });
 
   const enableShopifySubfeeds = options.enableShopifySubfeeds !== false;
@@ -1058,8 +1240,41 @@ export async function runPriceRefreshCycle(
     return platform === undefined || !awaitingRecovery.has(platform) || probeRetailerIds.has(e.retailerId);
   });
   const deferredForRecoveryProbe = allDueEntries.length - gatedDueEntries.length;
+  let orderedDueEntries = gatedDueEntries;
+  if (schedulingMode === "DEADLINE" && gatedDueEntries.length > 1) {
+    // Probes first (one bounded request each; their platform waits for them), then deadline order.
+    const pressure = (await loadRetailerDeadlinePressure(pool, {
+      horizonHours: options.deadline?.horizonHours ?? DEFAULT_DEADLINE_HORIZON_HOURS,
+      ttlSeconds: options.deadline?.pressureTtlSeconds ?? DEFAULT_PRESSURE_TTL_SECONDS,
+      nowMs: now.getTime(),
+    })).byRetailer;
+    const probes = gatedDueEntries.filter(e => probeRetailerIds.has(e.retailerId));
+    const rest = orderDueByDeadline(
+      gatedDueEntries.filter(e => !probeRetailerIds.has(e.retailerId)),
+      id => {
+        const p = pressure.get(id);
+        const c = candidateById.get(id);
+        if (!p) return undefined;
+        return { ...p, staleComparable: c?.staleComparableDemand ?? 0 };
+      },
+      id => {
+        const c = candidateById.get(id);
+        return { consecutiveFailures: c?.consecutiveFailures ?? 0, rateLimitStrikes: c?.rateLimitStrikes ?? 0 };
+      },
+      // Waiting since it became due: next_refresh_at moves forward every time the retailer is
+      // served (partial or complete), so the fairness slot rotates. last_refreshed_at would not:
+      // it only moves on a complete refresh, and a retailer with lasting partial work would keep
+      // winning the slot while others starve.
+      id => candidateById.get(id)?.nextRefreshAt ?? candidateById.get(id)?.lastRefreshedAt ?? null,
+      {
+        ...(options.deadline?.fairnessEvery !== undefined ? { fairnessEvery: options.deadline.fairnessEvery } : {}),
+        rotation: options.deadline?.rotation ?? Math.floor(now.getTime() / 60_000),
+      },
+    );
+    orderedDueEntries = [...probes, ...rest];
+  }
   const { selected: dueEntries, heldBack: rateLimitedRetailersHeldBack } =
-    selectCycleEntries(gatedDueEntries, candidateById, maxRetailers, Math.max(maxRateLimitedPerCycle, probeRetailerIds.size));
+    selectCycleEntries(orderedDueEntries, candidateById, maxRetailers, Math.max(maxRateLimitedPerCycle, probeRetailerIds.size));
 
   const summary: PriceRefreshCycleSummary = {
     dryRun,
@@ -1084,6 +1299,9 @@ export async function runPriceRefreshCycle(
     deferredForRecoveryProbe,
     recoveryProbes: [],
     requestStats: {},
+    schedulingMode,
+    coveragePlansRecomputed: 0,
+    coverageDeferredCollections: 0,
     plan: fullPlan,
     results: [],
   };
@@ -1418,7 +1636,11 @@ export async function runPriceRefreshCycle(
           refreshIntervalHours: candidate.refreshIntervalHours,
           extractedAt: nowFn().toISOString(),
           signal,
+          ...(options.collectionCoverage ? { collectionCoverage: options.collectionCoverage } : {}),
+          ...(schedulingMode === "DEADLINE" ? { deadlineOrdering: { leadMinMinutes, leadMaxMinutes } } : {}),
         });
+        if (subRes.coveragePlan) summary.coveragePlansRecomputed++;
+        summary.coverageDeferredCollections += subRes.coverageDeferredSkipped ?? 0;
         const subHttp = scopedHttp.getMetrics();
         if (subRes.blockedByAccessRestriction) {
           const pausedUntilDate = new Date(nowFn().getTime() + accessDenialPauseHours * 3_600_000);

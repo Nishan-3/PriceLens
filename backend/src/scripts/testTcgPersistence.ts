@@ -145,6 +145,7 @@ try {
   // Code from 016 on requires its columns (scan deadlines, learned page size, placeholder registry).
   applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
   applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/018_collection_coverage_plan.sql");
 
   const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
     `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
@@ -999,6 +1000,26 @@ try {
     `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'retailers'`,
   )).rows[0].n, retailerColumnsWith017);
   console.log("PASS migration 017 applies, rolls back to the 016 schema and re-applies idempotently");
+
+  // 018 is additive scheduling metadata: down restores the 017 columns exactly, up is idempotent.
+  const subfeedColumns = async () => (await pool.query(
+    `SELECT string_agg(column_name, ',' ORDER BY column_name) AS c FROM information_schema.columns
+     WHERE table_schema = current_schema() AND table_name = 'catalog_subfeed_checkpoints'`,
+  )).rows[0].c as string;
+  const with018 = await subfeedColumns();
+  assert.ok(with018.includes("coverage_deferred_until"));
+  const subfeedRowsBefore = (await pool.query(`SELECT count(*)::int AS n FROM catalog_subfeed_checkpoints`)).rows[0].n;
+  applySqlFile(psql, baseUrl, schema, "migrations/rollback/018_collection_coverage_plan.down.sql");
+  assert.equal(await columnExists("catalog_subfeed_checkpoints", "coverage_decision"), false);
+  assert.equal((await pool.query(`SELECT count(*)::int AS n FROM catalog_subfeed_checkpoints`)).rows[0].n, subfeedRowsBefore);
+  applySqlFile(psql, baseUrl, schema, "migrations/018_collection_coverage_plan.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/018_collection_coverage_plan.sql");
+  assert.equal(await subfeedColumns(), with018);
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS n FROM pg_constraint
+     WHERE conrelid = 'catalog_subfeed_checkpoints'::regclass AND pg_get_constraintdef(oid) LIKE '%coverage_decision%'`,
+  )).rows[0].n, 1, "decisions are limited to the four scheduling values");
+  console.log("PASS migration 018 applies, rolls back to the 017 schema and re-applies idempotently");
 
   const post014Batch = await persistTcgOfferBatchInTransaction(
     {

@@ -22,6 +22,7 @@ const {
   configureRetailerRefreshPolicy,
   effectiveRefreshPageSize,
   loadRetailerRefreshCandidates,
+  loadRetailerDemandSummary,
   responseTooLargePauseHours,
   runAutomatedRefreshScheduler,
   runPriceRefreshCycle,
@@ -1574,6 +1575,355 @@ async function runReleaseReviewTests(): Promise<void> {
   console.log("PASS an inconclusive probe holds the platform for the base duration; no immediate re-probe");
 }
 
+/** Shopify product with one variant per entry of `available`, all at `cents`. */
+function stockProduct(id: number, available: boolean[], cents = 200) {
+  return {
+    id,
+    title: `Mock Card ${id} [SVI-${String(id % 1000).padStart(3, "0")}] - Near Mint`,
+    handle: `mock-card-${id}`,
+    product_type: "Pokemon Single",
+    tags: ["Pokemon", "Single"],
+    body_html: "",
+    variants: available.map((a, v) => ({
+      id: id * 10 + v, title: ["Near Mint", "Lightly Played", "Moderately Played"][v] ?? `V${v}`,
+      price: (cents / 100).toFixed(2), available: a, sku: `MC-${id}-${v}`,
+    })),
+  };
+}
+
+async function runP1CoverageTests(): Promise<void> {
+  // A store with a large collection (products 1..300), a subset (1..100), and a collection with
+  // its own products (5001..5010, including a $0.10 card only this store sells).
+  const covLog: FetchLog[] = [];
+  const membership: Record<string, number[]> = {
+    "all-singles": Array.from({ length: 300 }, (_, i) => i + 1),
+    "pokemon-subset": Array.from({ length: 100 }, (_, i) => i + 1),
+    "sealed-own": Array.from({ length: 10 }, (_, i) => 5001 + i),
+  };
+  const covHttp = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1,
+    fetcher: catalogFetch(covLog, url => {
+      if (!url.pathname.startsWith("/collections/")) return jsonResponse({ products: [] });
+      const handle = url.pathname.split("/")[2]!;
+      const ids = membership[handle] ?? [];
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const limit = Number(url.searchParams.get("limit") ?? "250");
+      const slice = ids.slice((page - 1) * limit, page * limit);
+      return jsonResponse({ products: slice.map(id => stockProduct(id, [true], id === 5005 ? 10 : 200)) });
+    }) });
+  const covId = await seedSubfeedRetailer("cov", Object.keys(membership).map(h => ({
+    endpoint_url: `https://cov.invalid/collections/${h}/products.json`, collection_handle: h,
+    collection_title: h.replace("-", " "), reported_products_count: membership[h]!.length,
+    scan_status: "PENDING", next_page: 1, page_size: 250,
+  })));
+  const cycle = (extra: Record<string, unknown> = {}) => runPriceRefreshCycle({
+    pool, httpClient: covHttp, retailerSlug: "cov", enableShopifySubfeeds: true,
+    maxPagesPerRetailer: 10, defaultMaxRequestsPerRetailer: 40, ...extra,
+  });
+  const makeDue = async (hours = 25) => {
+    await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - make_interval(hours => $2)
+                      WHERE retailer_id = $1 AND collection_handle <> '__root_head__'`, [covId, hours]);
+    await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [covId]);
+  };
+  const fetchedHandles = () => [...new Set(covLog.map(l => new URL(l.url).pathname.split("/")[2]).filter(Boolean))].sort();
+  // First passes with coverage off (P0): every collection is fetched once.
+  await cycle();
+  assert.deepEqual(fetchedHandles(), ["all-singles", "pokemon-subset", "sealed-own"]);
+  const listingsBefore = (await pool.query(`SELECT count(*)::int n, count(*) FILTER (WHERE is_active)::int active FROM listings WHERE retailer_id = $1`, [covId])).rows[0];
+  assert.equal(listingsBefore.active, 310);
+  const historyBefore = (await pool.query(`SELECT count(*)::int n FROM price_history WHERE retailer_id = $1`, [covId])).rows[0].n;
+
+  // A. Coverage on: the subset is deferred; the large and the exclusive collections are fetched;
+  // the subset's listings are still refreshed through the large collection.
+  await makeDue();
+  await pool.query(`UPDATE listings SET last_checked_at = now() - interval '25 hours' WHERE retailer_id = $1`, [covId]);
+  covLog.length = 0;
+  const a = await cycle({ collectionCoverage: { revalidateHours: 72 } });
+  assert.deepEqual(fetchedHandles(), ["all-singles", "sealed-own"], "the redundant subset is not fetched");
+  assert.equal(a.coveragePlansRecomputed, 1);
+  assert.equal(a.coverageDeferredCollections, 1);
+  const decisions = Object.fromEntries((await pool.query(
+    `SELECT collection_handle h, coverage_decision d, coverage_deferred_until u, scan_started_at s
+     FROM catalog_subfeed_checkpoints WHERE retailer_id = $1`, [covId])).rows.map(r => [r.h, r]));
+  assert.equal(decisions["pokemon-subset"].d, "DEFER_REDUNDANT");
+  assert.equal(decisions["all-singles"].d, "REFRESH");
+  assert.equal(decisions["sealed-own"].d, "REFRESH", "a collection with its own offers (incl. the $0.10 card) is always refreshed");
+  assert.equal(decisions["__root_head__"].d, "REFRESH");
+  assert.ok(Math.abs(decisions["pokemon-subset"].u.getTime() - (Date.now() - 25 * 3_600_000 + 72 * 3_600_000)) < 120_000,
+    "deferred until its last pass start + 72 h");
+  const fresh = (await pool.query(
+    `SELECT count(*) FILTER (WHERE last_checked_at > now() - interval '1 hour')::int fresh, count(*)::int n
+     FROM listings WHERE retailer_id = $1 AND is_active`, [covId])).rows[0];
+  assert.equal(fresh.fresh, 310, "every listing was verified this cycle, including the deferred subset's");
+  const cheap = (await pool.query(`SELECT latest_price_cents::int AS latest_price_cents, is_active FROM listings WHERE retailer_id = $1 AND offer_key LIKE 'shopify:5005:%'`, [covId])).rows[0];
+  assert.deepEqual(cheap, { latest_price_cents: 10, is_active: true });
+  const covRetailer = (await pool.query(`SELECT next_refresh_at FROM retailers WHERE id = $1`, [covId])).rows[0];
+  assert.ok(minutesFromNow(covRetailer.next_refresh_at) > 22 * 60, "a deferred collection does not keep the retailer due");
+  console.log("PASS coverage plan defers a redundant collection; every listing is still verified; own and low-price offers kept");
+
+  // B. The SQL planner agrees: with coverage honoured the retailer has no due collection.
+  const cand = await loadRetailerRefreshCandidates(pool, { retailerSlug: "cov", subfeedDue: { honourCoverage: true } });
+  assert.equal(cand[0]!.hasDueSubfeeds, false);
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '25 hours' WHERE retailer_id = $1 AND collection_handle = 'pokemon-subset'`, [covId]);
+  assert.equal((await loadRetailerRefreshCandidates(pool, { retailerSlug: "cov", subfeedDue: { honourCoverage: true } }))[0]!.hasDueSubfeeds, false,
+    "still deferred: its own deadline passed but its revalidation time has not");
+  assert.equal((await loadRetailerRefreshCandidates(pool, { retailerSlug: "cov" }))[0]!.hasDueSubfeeds, true,
+    "with coverage off the stored decision is ignored (reversible)");
+  console.log("PASS planner SQL honours coverage deferrals only when coverage is enabled");
+
+  // C. Reversible: a cycle without --collection-coverage fetches the deferred collection as in P0.
+  covLog.length = 0;
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [covId]);
+  await cycle();
+  assert.deepEqual(fetchedHandles(), ["pokemon-subset"]);
+  console.log("PASS disabling coverage restores P0 scheduling without touching stored data");
+
+  // D. Revalidation and membership change: 72 h later the subset is fetched again and shows a new
+  // product that no other collection has; the next plan refreshes it every interval.
+  membership["pokemon-subset"] = [...membership["pokemon-subset"]!, 7001];
+  await makeDue(73);
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET coverage_deferred_until = now() - interval '1 minute',
+                    coverage_planned_at = now() - interval '7 hours' WHERE retailer_id = $1`, [covId]);
+  covLog.length = 0;
+  await cycle({ collectionCoverage: { revalidateHours: 72 } });
+  assert.ok(fetchedHandles().includes("pokemon-subset"), "revalidation fetched the deferred collection");
+  assert.equal((await pool.query(`SELECT count(*)::int n FROM listings WHERE retailer_id = $1 AND offer_key LIKE 'shopify:7001:%'`, [covId])).rows[0].n, 1,
+    "the new product in a previously redundant feed was discovered");
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET coverage_planned_at = now() - interval '7 hours' WHERE retailer_id = $1`, [covId]);
+  await makeDue();
+  covLog.length = 0;
+  await cycle({ collectionCoverage: { revalidateHours: 72 } });
+  const after = (await pool.query(`SELECT coverage_decision d FROM catalog_subfeed_checkpoints WHERE retailer_id = $1 AND collection_handle = 'pokemon-subset'`, [covId])).rows[0];
+  assert.equal(after.d, "REFRESH", "a feed with an exclusive product is necessary again");
+  assert.ok(fetchedHandles().includes("pokemon-subset"));
+  console.log("PASS revalidation discovers new products in a deferred feed and the plan reverses");
+
+  // E. Data preservation across all coverage cycles: nothing deactivated, history only appended.
+  const listingsAfter = (await pool.query(`SELECT count(*)::int n, count(*) FILTER (WHERE is_active)::int active FROM listings WHERE retailer_id = $1`, [covId])).rows[0];
+  assert.equal(listingsAfter.active, 311);
+  assert.equal(listingsAfter.n, listingsBefore.n + 1);
+  assert.ok((await pool.query(`SELECT count(*)::int n FROM price_history WHERE retailer_id = $1`, [covId])).rows[0].n >= historyBefore);
+  console.log("PASS coverage scheduling preserves listings and price history");
+
+  // F. Interrupted scans are never deferred and resume from their checkpoint.
+  membership["all-singles"] = Array.from({ length: 600 }, (_, i) => i + 1);
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_status = 'IN_PROGRESS', next_page = 2, page_size = 250,
+                    coverage_planned_at = now() - interval '7 hours'
+                    WHERE retailer_id = $1 AND collection_handle = 'all-singles'`, [covId]);
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [covId]);
+  covLog.length = 0;
+  await cycle({ collectionCoverage: {} });
+  const resumed = covLog.filter(l => l.url.includes("/all-singles/")).map(l => Number(new URL(l.url).searchParams.get("page")));
+  assert.equal(resumed[0], 2, "the interrupted pass resumed at its checkpoint page");
+  const midDecision = (await pool.query(`SELECT coverage_decision d FROM catalog_subfeed_checkpoints WHERE retailer_id = $1 AND collection_handle = 'all-singles'`, [covId])).rows[0];
+  assert.equal(midDecision.d, "REFRESH");
+  console.log("PASS interrupted collections are refreshed and resume from their checkpoint under coverage planning");
+
+  // G. Concurrent workers with coverage planning: no collection fetched twice.
+  await makeDue();
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET coverage_planned_at = NULL WHERE retailer_id = $1`, [covId]);
+  covLog.length = 0;
+  const entry = { sourceRowNumber: null, sourceFile: "test", name: "cov store", slug: "cov", normalizedDomain: "cov.invalid",
+    homepageUrl: "https://cov.invalid", catalogUrl: null, exactProductUrl: null, feedUrl: null, feedNote: null };
+  const runOnce = (worker: string) => runShopifyCollectionSubfeedsIngestion(entry, covHttp, new ShopifyAdapter(covHttp), {
+    retailerId: covId, originUrl: "https://cov.invalid", primaryEndpointUrl: "https://cov.invalid/products.json", currency: "USD",
+    pool, workerId: worker, pageSize: 250, maxPagesPerSubfeed: 5, refreshIntervalHours: 24, collectionCoverage: {},
+  });
+  await Promise.all([runOnce("w1"), runOnce("w2")]);
+  const firsts = covLog.filter(l => new URL(l.url).searchParams.get("page") === "1").map(l => new URL(l.url).pathname);
+  assert.equal(firsts.length, new Set(firsts).size, `no collection fetched twice: ${firsts.join(", ")}`);
+  console.log("PASS concurrent workers with coverage planning fetch each collection at most once");
+
+  // H. Cooldowns still win: an active platform cooldown blocks a coverage + deadline cycle entirely.
+  await makeDue();
+  await pool.query(`INSERT INTO platform_rate_limit_cooldowns (platform, cooldown_until, strikes, reason, triggered_at, distinct_retailers)
+                    VALUES ('SHOPIFY', now() + interval '1 hour', 1, 'test', now(), 3)`);
+  covLog.length = 0;
+  const blocked = await cycle({ collectionCoverage: {}, schedulingMode: "DEADLINE", force: true });
+  assert.equal(covLog.length, 0);
+  assert.equal(blocked.processedJobs, 0);
+  await pool.query(`DELETE FROM platform_rate_limit_cooldowns`);
+  console.log("PASS cooldowns are enforced with coverage and deadline scheduling enabled");
+}
+
+async function runP1InStockTests(): Promise<void> {
+  // Full collection: products 1..60, three variants each; products 1..40 have their first variant
+  // in stock. The in-stock collection returns products 1..40 (all their variants).
+  const log: FetchLog[] = [];
+  const inStockIds = new Set(Array.from({ length: 40 }, (_, i) => i + 1));
+  const avail = (id: number) => [inStockIds.has(id), false, false];
+  const feeds: Record<string, () => number[]> = {
+    "pokemon-singles": () => Array.from({ length: 60 }, (_, i) => i + 1),
+    "pokemon-singles-instock": () => [...inStockIds].sort((x, y) => x - y),
+  };
+  const http = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1,
+    fetcher: catalogFetch(log, url => {
+      if (!url.pathname.startsWith("/collections/")) return jsonResponse({ products: [] });
+      const ids = feeds[url.pathname.split("/")[2]!]?.() ?? [];
+      const page = Number(url.searchParams.get("page") ?? "1");
+      return jsonResponse({ products: page === 1 ? ids.map(id => stockProduct(id, avail(id))) : [] });
+    }) });
+  const id = await seedSubfeedRetailer("stockstore", Object.keys(feeds).map(h => ({
+    endpoint_url: `https://stockstore.invalid/collections/${h}/products.json`, collection_handle: h,
+    collection_title: h, reported_products_count: feeds[h]!().length, scan_status: "PENDING", next_page: 1, page_size: 250,
+  })));
+  const cycle = (extra: Record<string, unknown> = {}) => runPriceRefreshCycle({
+    pool, httpClient: http, retailerSlug: "stockstore", enableShopifySubfeeds: true,
+    maxPagesPerRetailer: 10, defaultMaxRequestsPerRetailer: 40, ...extra,
+  });
+  const makeDue = async () => {
+    await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '25 hours'
+                      WHERE retailer_id = $1 AND collection_handle <> '__root_head__'`, [id]);
+    await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [id]);
+  };
+  const handles = () => [...new Set(log.map(l => new URL(l.url).pathname.split("/")[2]).filter(Boolean))].sort();
+  await cycle();
+  assert.equal((await pool.query(`SELECT count(*)::int n FROM listings WHERE retailer_id = $1 AND is_active`, [id])).rows[0].n, 180);
+
+  // A. Prefer in-stock: the verified in-stock feed refreshes; the full collection reconciles later.
+  await makeDue();
+  await pool.query(`UPDATE listings SET last_checked_at = now() - interval '25 hours' WHERE retailer_id = $1`, [id]);
+  log.length = 0;
+  const coverage = { preferInStock: true, reconcileHours: 72, revalidateHours: 72 };
+  await cycle({ collectionCoverage: coverage });
+  assert.deepEqual(handles(), ["pokemon-singles-instock"]);
+  const d = Object.fromEntries((await pool.query(
+    `SELECT collection_handle h, coverage_decision d FROM catalog_subfeed_checkpoints WHERE retailer_id = $1`, [id])).rows.map(r => [r.h, r.d]));
+  assert.equal(d["pokemon-singles"], "RECONCILE");
+  assert.equal(d["pokemon-singles-instock"], "REFRESH_IN_STOCK");
+  // Only offers actually observed got a fresh timestamp: products 41..60 (sold out) were not observed.
+  const rows = (await pool.query(
+    `SELECT split_part(offer_key, ':', 2)::int AS pid, bool_and(last_checked_at > now() - interval '1 hour') fresh, bool_and(is_active) active
+     FROM listings WHERE retailer_id = $1 GROUP BY 1`, [id])).rows;
+  assert.ok(rows.filter(r => r.pid <= 40).every(r => r.fresh), "in-stock products verified");
+  assert.ok(rows.filter(r => r.pid > 40).every(r => !r.fresh), "unavailable products are not given a fresh timestamp");
+  assert.ok(rows.every(r => r.active), "unavailable inventory is retained");
+  console.log("PASS verified in-stock feed refreshes each interval; sold-out inventory is kept and not marked fresh");
+
+  // B. Stock transitions: product 10 sells out (leaves the in-stock feed); product 45 restocks.
+  inStockIds.delete(10);
+  inStockIds.add(45);
+  await makeDue();
+  log.length = 0;
+  await cycle({ collectionCoverage: coverage });
+  assert.deepEqual(handles(), ["pokemon-singles-instock"]);
+  const p10 = (await pool.query(`SELECT bool_and(is_active) active, bool_or(latest_in_stock) in_stock FROM listings WHERE retailer_id = $1 AND offer_key LIKE 'shopify:10:%'`, [id])).rows[0];
+  assert.equal(p10.active, true, "absence from an in-stock feed never delists");
+  const p45 = (await pool.query(`SELECT bool_or(latest_in_stock) in_stock, bool_and(last_checked_at > now() - interval '1 hour') fresh FROM listings WHERE retailer_id = $1 AND offer_key LIKE 'shopify:45:%'`, [id])).rows[0];
+  assert.deepEqual(p45, { in_stock: true, fresh: true }, "a restock is seen through the in-stock feed");
+  console.log("PASS stock transitions: sell-outs are retained, restocks are discovered by the in-stock feed");
+
+  // C. Reconciliation: when the full collection's reconciliation time passes it is fully passed,
+  // which records product 10's sold-out state with a real observation.
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET coverage_deferred_until = now() - interval '1 minute' WHERE retailer_id = $1 AND collection_handle = 'pokemon-singles'`, [id]);
+  await makeDue();
+  log.length = 0;
+  await cycle({ collectionCoverage: coverage });
+  assert.ok(handles().includes("pokemon-singles"), "the full collection reconciled");
+  const p10b = (await pool.query(`SELECT bool_or(latest_in_stock) in_stock, bool_and(last_checked_at > now() - interval '1 hour') fresh, bool_and(is_active) active
+                                  FROM listings WHERE retailer_id = $1 AND offer_key LIKE 'shopify:10:%'`, [id])).rows[0];
+  assert.deepEqual(p10b, { in_stock: false, fresh: true, active: true });
+  console.log("PASS reconciliation passes the full collection and records sold-out state from an actual observation");
+}
+
+async function runP1DeadlineTests(): Promise<void> {
+  // A. Lead parity: SQL and runner agree on which collections are due with a per-collection lead.
+  const { subfeedLeadMs } = await import("../services/refreshPriority.js");
+  const { subfeedDueSql } = await import("../services/priceRefreshScheduler.js");
+  const leadId = await seedSubfeedRetailer("leadstore", Array.from({ length: 12 }, (_, i) => ({
+    endpoint_url: `https://leadstore.invalid/collections/c${i}/products.json`, collection_handle: `c${i}`, collection_title: `C ${i}`,
+    reported_products_count: 10, scan_status: "EXHAUSTED", next_page: 1, page_size: 250,
+  })));
+  // Pass starts spread between 21.5 and 24 hours ago: with a 30..150 min lead some are due, some not.
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '21 hours 30 minutes' - (id % 12) * interval '12 minutes',
+                    last_synced_at = now() - interval '21 hours'
+                    WHERE retailer_id = $1 AND collection_handle <> '__root_head__'`, [leadId]);
+  const sqlDue = new Map((await pool.query(
+    `SELECT sf.id::text AS id, ${subfeedDueSql({ lead: { minMinutes: 30, maxMinutes: 150 } })} AS due
+     FROM catalog_subfeed_checkpoints sf JOIN retailers r ON r.id = sf.retailer_id
+     WHERE r.id = $1 AND sf.collection_handle <> '__root_head__'`, [leadId])).rows.map(r => [r.id, r.due as boolean]));
+  const nowMs = Date.now();
+  const subs = (await loadCatalogSubfeeds(leadId, pool)).filter(sf => sf.collectionHandle !== "__root_head__");
+  let dueCount = 0;
+  for (const sf of subs) {
+    const jsDue = subfeedDeadlineMs(sf, 24 * 3_600_000, nowMs)! - subfeedLeadMs(sf.id, 30, 150) <= nowMs;
+    // Skip values within 2 s of the boundary (clock difference between the two evaluations).
+    const margin = Math.abs(subfeedDeadlineMs(sf, 24 * 3_600_000, nowMs)! - subfeedLeadMs(sf.id, 30, 150) - nowMs);
+    if (margin > 2000) assert.equal(sqlDue.get(sf.id), jsDue, `parity for ${sf.collectionHandle}`);
+    if (jsDue) dueCount++;
+  }
+  assert.ok(dueCount > 0 && dueCount < subs.length, `a mix of due and not-yet-due collections (${dueCount}/${subs.length})`);
+  console.log("PASS per-collection lead: planner SQL and runner agree; collections fall due before their deadline, spread apart");
+
+  // B. Deadline mode orders retailers by inventory at risk, with a fairness slot.
+  const ids: Record<string, string> = {};
+  for (const [slug, stale] of [["dl-big", 50], ["dl-mid", 20], ["dl-small", 2], ["dl-old", 1]] as const) {
+    ids[slug] = await seedRetailer(`${slug} store`, slug, 24);
+    // dl-old has waited longest since it fell due (next_refresh_at), and has the least inventory at risk.
+    await pool.query(`UPDATE retailers SET country_code = 'US', next_refresh_at = now() - make_interval(hours => $2),
+                      last_refreshed_at = now() - make_interval(hours => $2) WHERE id = $1`, [ids[slug], slug === "dl-old" ? 100 : 30]);
+    // Stale in-stock listings cloned from a real row so every constraint holds.
+    await pool.query(
+      `INSERT INTO listings OVERRIDING SYSTEM VALUE
+       SELECT (jsonb_populate_record(l, jsonb_build_object(
+         'id', (SELECT max(id) FROM listings) + g, 'retailer_id', $1::bigint, 'offer_key', 'seed:' || $2 || ':' || g,
+         'is_active', true, 'latest_in_stock', true, 'latest_currency', 'USD',
+         'first_seen_at', now() - interval '40 hours', 'last_checked_at', now() - interval '30 hours'))).*
+       FROM listings l, generate_series(1, $3::int) g
+       WHERE l.id = (SELECT min(id) FROM listings WHERE is_active AND latest_currency = 'USD')`,
+      [ids[slug], slug, stale],
+    );
+  }
+  const plan = await runPriceRefreshCycle({
+    pool, dryRun: true, retailerSlugs: Object.keys(ids), maxRetailers: 4, schedulingMode: "DEADLINE",
+    deadline: { fairnessEvery: 2, rotation: 0, pressureTtlSeconds: 0 },
+  });
+  const order = plan.results.length > 0 ? plan.results.map(r => r.slug) : plan.plan.filter(p => p.action === "ENQUEUE").map(p => p.slug);
+  assert.equal(plan.schedulingMode, "DEADLINE");
+  assert.equal(order.length, 4);
+  const listingRows = (await pool.query(`SELECT r.slug, count(l.*)::int n FROM retailers r LEFT JOIN listings l ON l.retailer_id = r.id
+                                         WHERE r.slug LIKE 'dl-%' GROUP BY 1`)).rows;
+  assert.ok(listingRows.length === 4 && listingRows.every(r => r.n > 0), JSON.stringify(listingRows));
+  // Every seeded listing is stale, so all four are equally far behind their own size; the fairness
+  // slot (every second slot) then goes to the longest wait.
+  assert.deepEqual(order, ["dl-big", "dl-old", "dl-mid", "dl-small"]);
+  // Rotation shifts the fairness slot: with rotation 1 it is the first slot.
+  const rotated = await runPriceRefreshCycle({
+    pool, dryRun: true, retailerSlugs: Object.keys(ids), maxRetailers: 4, schedulingMode: "DEADLINE",
+    deadline: { fairnessEvery: 2, rotation: 1, pressureTtlSeconds: 0 },
+  });
+  const rotatedOrder = rotated.results.length > 0 ? rotated.results.map(r => r.slug) : rotated.plan.filter(p => p.action === "ENQUEUE").map(p => p.slug);
+  assert.deepEqual(rotatedOrder, ["dl-old", "dl-big", "dl-mid", "dl-small"]);
+  // P0 would have put the longest-waiting retailer first regardless of inventory at risk.
+  const p0 = await runPriceRefreshCycle({ pool, dryRun: true, retailerSlugs: Object.keys(ids), maxRetailers: 4 });
+  assert.equal(p0.schedulingMode, "P0");
+  assert.equal(p0.plan.filter(p => p.action === "ENQUEUE")[0]?.slug, "dl-old");
+  console.log(`PASS deadline mode orders due retailers by inventory at risk with a fairness slot (${order.join(", ")})`);
+
+  // C. The cached demand summary gives the same candidates, values and order as the inline scans.
+  const inline = await loadRetailerRefreshCandidates(pool, { usOnly: true });
+  const summary = await loadRetailerDemandSummary(pool, { ttlSeconds: 0 });
+  assert.equal(summary.cached, false);
+  assert.ok([...summary.byRetailer.values()].some(d => d.stock > 0), "the fixture has stale in-stock demand");
+  const viaSummary = await loadRetailerRefreshCandidates(pool, { usOnly: true, demand: summary.byRetailer });
+  assert.deepEqual(viaSummary.map(c => c.retailerId), inline.map(c => c.retailerId), "same order");
+  assert.deepEqual(
+    viaSummary.map(c => [c.staleInStockDemand, c.staleComparableDemand, c.hasDueSubfeeds]),
+    inline.map(c => [c.staleInStockDemand, c.staleComparableDemand, c.hasDueSubfeeds]),
+    "same demand values and due flags",
+  );
+  // Within the TTL the summary is reused (no rescan); after it, recomputed.
+  const t0 = Date.now() + 86_400_000; // past the previous computation's TTL
+  assert.equal((await loadRetailerDemandSummary(pool, { ttlSeconds: 600, nowMs: t0 })).cached, false);
+  assert.equal((await loadRetailerDemandSummary(pool, { ttlSeconds: 600, nowMs: t0 + 599_000 })).cached, true);
+  assert.equal((await loadRetailerDemandSummary(pool, { ttlSeconds: 600, nowMs: t0 + 601_000 })).cached, false);
+  // A whole dry-run cycle plans the same with and without the summary.
+  const planOf = (r: Awaited<ReturnType<typeof runPriceRefreshCycle>>) => r.plan.map(p => `${p.slug}:${p.action}`);
+  const cycleInline = await runPriceRefreshCycle({ pool, dryRun: true, maxRetailers: 10 });
+  const cycleSummary = await runPriceRefreshCycle({ pool, dryRun: true, maxRetailers: 10, demandSummaryTtlSeconds: 1 });
+  assert.deepEqual(planOf(cycleSummary), planOf(cycleInline));
+  console.log(`PASS cached demand summary: identical candidates, order and plan to the inline scans (${inline.length} candidates)`);
+}
+
 try {
   await runTests();
   await runDeadlineTests();
@@ -1581,6 +1931,9 @@ try {
   await runRateLimitTests();
   await runP0SchedulingTests();
   await runReleaseReviewTests();
+  await runP1CoverageTests();
+  await runP1InStockTests();
+  await runP1DeadlineTests();
 } finally {
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   const check = await pool.query<{ leftover: string | null }>(
