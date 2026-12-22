@@ -937,15 +937,18 @@ export async function initOrValidateCatalogCheckpoint(
 
   // Starting a routine refresh pass after EXHAUSTED / EMPTY:
   // Ensure conditional requests (pageEtags) cannot skip offers absent from DB.
-  const { rows: persistedScopeRows } = await db.query<{ count: string }>(
-    `SELECT count(*)::text AS count
-     FROM listings
-     WHERE retailer_id = $1::bigint
-       AND listing_domain = 'TCG'
-       AND catalog_scope = $2`,
+  // Existence only: EXISTS stops at the first row. count(*) scanned every listing of the scope (a
+  // full sequential scan of listings, 5.6-10 s on the production copy, at each pass start).
+  const { rows: persistedScopeRows } = await db.query<{ present: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM listings
+       WHERE retailer_id = $1::bigint
+         AND listing_domain = 'TCG'
+         AND catalog_scope = $2
+     ) AS present`,
     [input.retailerId, input.catalogUrl],
   );
-  const hasPersistedListings = Number(persistedScopeRows[0]?.count ?? "0") > 0;
+  const hasPersistedListings = persistedScopeRows[0]?.present === true;
   if (!hasPersistedListings && (await hasOptionalTable("catalog_checkpoint_pages", db))) {
     await db.query(
       `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,

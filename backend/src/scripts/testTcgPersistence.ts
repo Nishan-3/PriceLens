@@ -146,6 +146,7 @@ try {
   applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
   applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
   applySqlFile(psql, baseUrl, schema, "migrations/018_collection_coverage_plan.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/019_listing_index_reduction.sql");
 
   const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
     `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
@@ -1021,6 +1022,49 @@ try {
   )).rows[0].n, 1, "decisions are limited to the four scheduling values");
   console.log("PASS migration 018 applies, rolls back to the 017 schema and re-applies idempotently");
 
+  // 019 removes index overhead only: rows are untouched; down restores the original indexes.
+  const listingIndexes = async () => (await pool.query(
+    `SELECT string_agg(indexname || ':' || indexdef, '|' ORDER BY indexname) AS d FROM pg_indexes
+     WHERE schemaname = current_schema() AND tablename = 'listings'`,
+  )).rows[0].d as string;
+  const listingFingerprint = async () => (await pool.query(
+    `SELECT count(*)::int AS n, md5(coalesce(string_agg(id::text || ':' || offer_key, ',' ORDER BY id), '')) AS h FROM listings`,
+  )).rows[0];
+  const with019 = await listingIndexes();
+  const rowsWith019 = await listingFingerprint();
+  assert.ok(!with019.includes("idx_listings_retailer_url:"), "the unused (retailer_id, url) index is gone");
+  assert.ok(!with019.includes("idx_listings_reference:"), "the full reference index is replaced");
+  assert.match(with019, /idx_listings_reference_not_null:[^|]*WHERE \(reference_listing_id IS NOT NULL\)/);
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS n FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+     WHERE c.relname LIKE 'idx_listings_%' AND NOT i.indisvalid`,
+  )).rows[0].n, 0, "no INVALID index left by the concurrent build");
+  applySqlFile(psql, baseUrl, schema, "migrations/rollback/019_listing_index_reduction.down.sql");
+  const after019Down = await listingIndexes();
+  assert.ok(after019Down.includes("idx_listings_retailer_url:") && after019Down.includes("idx_listings_reference:"));
+  assert.ok(!after019Down.includes("idx_listings_reference_not_null:"));
+  applySqlFile(psql, baseUrl, schema, "migrations/019_listing_index_reduction.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/019_listing_index_reduction.sql");
+  assert.equal(await listingIndexes(), with019, "019 re-applies idempotently");
+  assert.deepEqual(await listingFingerprint(), rowsWith019, "listing ids and offer keys unchanged");
+  // The self-referencing foreign key's RESTRICT check looks up "reference_listing_id = $1", which
+  // implies NOT NULL, so the partial index serves it (planner forced off sequential scans to prove it).
+  const fkPlan = await pool.connect();
+  try {
+    await fkPlan.query("SET enable_seqscan = off");
+    const plan = (await fkPlan.query(`EXPLAIN SELECT 1 FROM listings WHERE reference_listing_id = 42`)).rows
+      .map(r => Object.values(r)[0] as string).join("\n");
+    assert.match(plan, /idx_listings_reference_not_null/, plan);
+    assert.equal((await fkPlan.query(
+      `SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid = 'listings'::regclass AND contype = 'f'
+         AND pg_get_constraintdef(oid) LIKE '%(reference_listing_id) REFERENCES%'`,
+    )).rows[0].n, 1, "the self-referencing foreign key is unchanged");
+  } finally {
+    await fkPlan.query("RESET enable_seqscan");
+    fkPlan.release();
+  }
+  console.log("PASS migration 019 drops only unused index overhead, rolls back and re-applies; rows and FK intact");
+
   const post014Batch = await persistTcgOfferBatchInTransaction(
     {
       retailerId: baxterRetailer.id,
@@ -1168,6 +1212,14 @@ try {
   assert.deepEqual(await findPriceHistoryByListingId(correctedId, pool), historyBefore);
   console.log("PASS scoped corrected single preview, simulation, journaled re-match and guarded rollback preserve price history");
   console.log("PASS checkpoint resume, mutable-page reconciliation, pageSize invalidation, 304/unchanged dedup, safe delisting, and set-collision prevention");
+  // Invariant over every scenario above (including concurrent and conflicting canonical inserts): a
+  // TCG product always has its tcg_items row. Production has 68 such orphans from before 1d08e1c.
+  const orphanProducts = (await pool.query(
+    `SELECT count(*)::int AS n FROM products p
+     WHERE p.product_type = 'TCG' AND NOT EXISTS (SELECT 1 FROM tcg_items t WHERE t.product_id = p.id)`,
+  )).rows[0].n;
+  assert.equal(orphanProducts, 0, "no orphan canonical products after all persistence scenarios");
+  console.log("PASS no orphan TCG products remain after conflicting canonical inserts");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);

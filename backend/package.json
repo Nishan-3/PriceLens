@@ -45,9 +45,11 @@
     "compare:tcg": "node --import tsx src/scripts/comparePersistedOffers.ts",
     "soak:freshness": "node --import tsx src/scripts/soakFreshness.ts",
     "test:soak": "node --import tsx src/scripts/testSoakFreshness.ts",
+    "test:merchant-feed": "node --import tsx src/scripts/testMerchantFeedAdapter.ts",
     "test:paging": "node --import tsx src/scripts/testAdaptivePaging.ts",
     "remediate:placeholders": "node --import tsx src/scripts/remediatePlaceholderListings.ts",
-    "probe:placeholders": "node --import tsx src/scripts/probePlaceholderLeaks.ts"
+    "probe:placeholders": "node --import tsx src/scripts/probePlaceholderLeaks.ts",
+    "test:merchant-feed:db": "node --import tsx src/scripts/testMerchantFeedDb.ts"
   },
   "keywords": [],
   "author": "",
@@ -58,6 +60,7 @@
     "express": "^5.3.0",
     "parse5": "^8.1.1",
     "pg": "^8.23.1",
+    "saxes": "^6.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
