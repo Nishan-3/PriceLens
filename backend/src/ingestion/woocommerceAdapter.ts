@@ -18,6 +18,8 @@ import {
 
 interface WooStorePrice {
   price?: string;
+  /** Present for variable products; min and max differ when variations are priced differently. */
+  price_range?: { min_amount?: string; max_amount?: string } | null;
   currency_code?: string;
   currency_minor_unit?: number;
 }
@@ -35,6 +37,7 @@ interface WooStoreProduct {
   id: number | string;
   name: string;
   permalink: string;
+  type?: string;
   sku?: string | null;
   short_description?: string | null;
   description?: string | null;
@@ -86,6 +89,7 @@ export class WooCommerceAdapter {
     let errorCode: TcgHttpErrorCode | null = null;
     let retryAfterMs: number | null = null;
     let blockedByAccessRestriction = false;
+    let ambiguousPriceSkips = 0;
     let currentPage = startPage;
 
     for (let fetched = 0; fetched < maxPages; fetched++) {
@@ -95,7 +99,9 @@ export class WooCommerceAdapter {
         break;
       }
       const requestUrl = buildWcPageUrl(options.endpointUrl, currentPage, pageSize);
-      const pageKey = `wc:page:${currentPage}`;
+      // "wc2": page caches written before the variable-price fix still list skipped offer keys; a new key
+      // namespace makes the first run refetch (200) instead of reviving them through 304 reuse.
+      const pageKey = `wc2:page:${currentPage}`;
       const previousCache = pageEtags[pageKey];
 
       try {
@@ -186,6 +192,15 @@ export class WooCommerceAdapter {
         for (const p of products) {
           const rawMinor = Number(p.prices?.price ?? "");
           if (!Number.isSafeInteger(rawMinor) || rawMinor < 0) continue;
+          // A variable product's `price` is the cheapest variation (a "from" price, e.g. the most played
+          // condition of a single). The Store API listing carries no per-variation prices, so a product
+          // whose variations are priced differently has no single honest price: skip it rather than
+          // store a price for a condition nobody chose. Uniformly priced variable products are kept.
+          const range = p.prices?.price_range;
+          if (range && range.min_amount !== undefined && range.max_amount !== undefined && range.min_amount !== range.max_amount) {
+            ambiguousPriceSkips++;
+            continue;
+          }
           const minorUnit = p.prices?.currency_minor_unit ?? 2;
           const priceCents = minorUnit === 2 ? rawMinor : Math.round(rawMinor * 10 ** (2 - minorUnit));
           const currency = p.prices?.currency_code ?? options.currency;
@@ -275,6 +290,18 @@ export class WooCommerceAdapter {
       }
     }
 
+    if (ambiguousPriceSkips > 0) {
+      // One structured line per pass (same JSON-line format as the daemon's other events) so skipped
+      // differently-priced variable products are visible in operations logs, not only in the return value.
+      console.log(JSON.stringify({
+        event: "woocommerce_ambiguous_price_skips",
+        at: new Date().toISOString(),
+        retailer: retailer.slug,
+        endpointUrl: options.endpointUrl,
+        skipped: ambiguousPriceSkips,
+      }));
+    }
+
     return {
       endpointUrl: options.endpointUrl,
       effectivePageSize: pageSize,
@@ -294,6 +321,7 @@ export class WooCommerceAdapter {
       retryAfterMs,
       blockedByAccessRestriction,
       offers: [...offersByKey.values()],
+      ambiguousPriceSkips,
     };
   }
 }

@@ -69,7 +69,7 @@ function buildCollectionProductsJson(catalogUrl: string | null): string | null {
   }
 }
 
-function detectPlatformFromHints(url: string, html: string): { platform: PlatformType; detail: string } {
+export function detectPlatformFromHints(url: string, html: string): { platform: PlatformType; detail: string } {
   if (/\.crystalcommerce\.com/i.test(url) || /crystalcommerce/i.test(html)) {
     return { platform: "CRYSTALCOMMERCE", detail: "CRYSTALCOMMERCE" };
   }
@@ -90,6 +90,13 @@ function detectPlatformFromHints(url: string, html: string): { platform: Platfor
   }
   if (/squarespace\.com|static1\.squarespace/i.test(html)) {
     return { platform: "SQUARESPACE", detail: "SQUARESPACE" };
+  }
+  // Detected so they are classified, not adapted: no adapter exists for these storefronts.
+  if (/editmysite\.com|square\.site|squareup\.com\/online|data-square-online/i.test(html)) {
+    return { platform: "CUSTOM", detail: "SQUARE_ONLINE" };
+  }
+  if (/webshopapp\.com|lightspeed(hq)?\.(com|app)|ecom\.lightspeed/i.test(html)) {
+    return { platform: "CUSTOM", detail: "LIGHTSPEED" };
   }
   if (/\/_next\/static\//i.test(html)) {
     return { platform: "NEXTJS_CUSTOM", detail: "NEXTJS_CUSTOM" };

@@ -52,7 +52,10 @@
     "test:merchant-feed:db": "node --import tsx src/scripts/testMerchantFeedDb.ts",
     "test:checkpoint": "node --import tsx src/scripts/testCheckpointContinuation.ts",
     "test:market-policy": "node --import tsx src/scripts/testMarketPolicy.ts",
-    "test:collection-overlap": "node --import tsx src/scripts/testCollectionOverlap.ts"
+    "test:collection-overlap": "node --import tsx src/scripts/testCollectionOverlap.ts",
+    "test:structured-offers": "node --import tsx src/scripts/testStructuredOfferExtractor.ts",
+    "test:retailer-verifier": "node --import tsx src/scripts/testRetailerCandidateVerifier.ts",
+    "test:woocommerce": "node --import tsx src/scripts/testWooCommerceAdapter.ts"
   },
   "keywords": [],
   "author": "",

@@ -248,6 +248,8 @@ export interface FetchedDocument {
   etag: string | null;
   lastModified: string | null;
   linkHeader: string | null;
+  /** WordPress/WooCommerce total-items header (X-WP-Total), when sent: the catalog size at no extra request. */
+  totalCountHeader?: string | null;
   body: string;
 }
 
@@ -1073,6 +1075,7 @@ export class PoliteHttpClient {
               etag: response.headers.get("etag") ?? merged.ifNoneMatch ?? null,
               lastModified: response.headers.get("last-modified") ?? merged.ifModifiedSince ?? null,
               linkHeader: response.headers.get("link"),
+              totalCountHeader: response.headers.get("x-wp-total"),
               body: "",
             };
           }
@@ -1172,6 +1175,7 @@ export class PoliteHttpClient {
             etag: response.headers.get("etag"),
             lastModified: response.headers.get("last-modified"),
             linkHeader: response.headers.get("link"),
+            totalCountHeader: response.headers.get("x-wp-total"),
             body,
           };
         } catch (cause) {

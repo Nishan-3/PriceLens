@@ -131,6 +131,8 @@ export interface ShopifyPageResult {
   pageSizeReductions?: number;
   /** True when a response exceeded the byte limit even at MIN_RESPONSE_PAGE_SIZE. */
   responseTooLargeAtMinimum?: boolean;
+  /** WooCommerce: variable products skipped because their variations have different prices. */
+  ambiguousPriceSkips?: number;
 }
 
 function buildPagedUrl(baseEndpoint: string, page: number, limit: number): string {

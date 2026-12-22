@@ -50,6 +50,9 @@ jobs:
           npm run test:paging
           npm run test:shipping
           npm run test:metrics
+          npm run test:structured-offers
+          npm run test:retailer-verifier
+          npm run test:woocommerce
           npm run metrics:validate
 
   frontend:

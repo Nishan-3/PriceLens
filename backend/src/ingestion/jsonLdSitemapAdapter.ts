@@ -1,4 +1,5 @@
 import { extractJsonLd } from "../extractors/jsonLdExtractor.js";
+import { extractStructuredOfferCandidates } from "../extractors/structuredOfferExtractor.js";
 import {
   normalizeGenericCatalogProduct,
   normalizeShopifyProduct,
@@ -81,8 +82,12 @@ function flattenJsonLdProducts(nodes: unknown[]): Array<Record<string, unknown>>
 
 function parseAvailability(raw: unknown): boolean | null {
   if (typeof raw !== "string") return null;
-  if (/InStock|LimitedAvailability|OnlineOnly/i.test(raw)) return true;
-  if (/OutOfStock|SoldOut|Discontinued/i.test(raw)) return false;
+  // Negative signals first, so "Not in stock" / "out of stock" never match the in-stock phrase.
+  // "oos" only as a whole word.
+  if (/OutOfStock|SoldOut|Discontinued|out of stock|not in stock|unavailable|\boos\b/i.test(raw)) return false;
+  // PreOrder/BackOrder stay unknown (null): schema.org treats them as purchasable, and existing JSON-LD stores
+  // must keep their current stock semantics.
+  if (/InStock|LimitedAvailability|OnlineOnly|\bin stock\b|instock/i.test(raw)) return true;
   return null;
 }
 
@@ -96,16 +101,43 @@ function mapJsonLdToOffers(
   const ldBlocks = extractJsonLd(html);
   const products = flattenJsonLdProducts(ldBlocks);
   const offers: TcgOffer[] = [];
+  let sawAmbiguousAggregate = false;
 
   for (const prod of products) {
     const title = typeof prod.name === "string" ? prod.name.trim() : "";
     if (!title) continue;
 
-    const rawOffers = Array.isArray(prod.offers)
+    const declaredOffers = Array.isArray(prod.offers)
       ? prod.offers
       : prod.offers && typeof prod.offers === "object"
         ? [prod.offers]
         : [];
+    // AggregateOffer summarises several offers. Its nested offers are used when present; a single-valued
+    // aggregate (lowPrice == highPrice, or an explicit price) is one offer; a true price range is ambiguous and
+    // is skipped, never priced at one end of the range.
+    const rawOffers: unknown[] = [];
+    for (const o of declaredOffers) {
+      const rec = o as Record<string, unknown>;
+      if (!rec || typeof rec !== "object" || !/AggregateOffer/i.test(String(rec["@type"] ?? ""))) {
+        rawOffers.push(o);
+        continue;
+      }
+      const nested = Array.isArray(rec.offers) ? rec.offers : rec.offers && typeof rec.offers === "object" ? [rec.offers] : [];
+      if (nested.length > 0) {
+        rawOffers.push(...nested.map(n => ({ priceCurrency: rec.priceCurrency, availability: rec.availability, ...(n as object) })));
+        continue;
+      }
+      const low = parsePriceCents(rec.lowPrice);
+      const high = parsePriceCents(rec.highPrice);
+      const rangeIsSingle = low === undefined || high === undefined || low === high;
+      if (rec.price !== undefined && parsePriceCents(rec.price) !== undefined && rangeIsSingle) {
+        rawOffers.push(rec);
+      } else if (rec.price === undefined && low !== undefined && low === high) {
+        rawOffers.push({ ...rec, price: rec.lowPrice });
+      } else {
+        sawAmbiguousAggregate = true;
+      }
+    }
     const prodSku = typeof prod.sku === "string" ? prod.sku : null;
     const prodGtin =
       typeof prod.gtin13 === "string"
@@ -166,7 +198,65 @@ function mapJsonLdToOffers(
     );
   }
 
-  return offers;
+  if (offers.length > 0) return offers;
+  // The page's JSON-LD declared a real price range: do not let Microdata/OpenGraph pick one price from it.
+  if (sawAmbiguousAggregate) return [];
+
+  // Fallback for storefronts (e.g., BigCommerce Stencil themes) that omit JSON-LD
+  // but publish schema.org Microdata or OpenGraph product metadata.
+  const structured = extractStructuredOfferCandidates(html);
+  if (structured.length === 0) return [];
+
+  const pathKey = new URL(productUrl).pathname.replace(/^\/+|\/+$/g, "") || "product";
+  // A page can carry several Product scopes (the product plus "related products" cards). Only the page's own
+  // product is kept: the scope whose URL is this page, else the first one; other scopes are kept only when they
+  // share its SKU (variants of the same product). Related cards must never become variants of this product.
+  const samePage = (u: string | null): boolean => {
+    if (!u) return false;
+    try {
+      const a = new URL(u, productUrl), b = new URL(productUrl);
+      return a.host === b.host && a.pathname.replace(/\/+$/, "") === b.pathname.replace(/\/+$/, "");
+    } catch {
+      return false;
+    }
+  };
+  const primary = structured.find(c => samePage(c.url)) ?? structured[0]!;
+  const own = structured.filter(c => c === primary || samePage(c.url) || (c.sku !== null && c.sku === primary.sku));
+  const variants: GenericCatalogVariantInput[] = [];
+  for (let idx = 0; idx < own.length; idx++) {
+    const c = own[idx]!;
+    // Comma-decimal amounts ("12,50") are ambiguous with thousands separators; skip rather than misprice 100x.
+    if (/^\s*\d{1,3},\d{1,2}\s*$/.test(c.priceRaw)) continue;
+    const priceCents = parsePriceCents(c.priceRaw);
+    if (priceCents === undefined || priceCents <= 0) continue;
+    const offerUrl = c.url && /^https?:\/\//i.test(c.url) ? c.url : productUrl;
+    variants.push({
+      externalVariantId: c.sku ?? String(idx + 1),
+      title: null,
+      sku: c.sku,
+      barcode: c.gtin,
+      priceCents,
+      currency: c.currency ?? fallbackCurrency,
+      inStock: parseAvailability(c.availabilityRaw),
+      variantUrl: offerUrl,
+      imageUrl: c.imageUrl,
+    });
+  }
+  if (variants.length === 0) return [];
+
+  return normalizeGenericCatalogProduct({
+    retailerSlug: retailer.slug,
+    retailerName: retailer.name,
+    // Same prefix and key scheme as the JSON-LD path (SKU, else URL path; variant SKU, else position), so a
+    // page that switches between JSON-LD and Microdata/OpenGraph keeps its offer keys: no delist/re-insert churn.
+    offerKeyPrefix: "jsonld",
+    externalProductId: primary.sku ?? pathKey,
+    title: primary.title,
+    productUrl,
+    fallbackCurrency,
+    extractedAt,
+    variants,
+  });
 }
 
 /**
