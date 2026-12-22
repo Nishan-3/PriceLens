@@ -1285,10 +1285,17 @@ async function runP0SchedulingTests(): Promise<void> {
     }
     throw new Error("cooldown never started");
   };
+  // Deterministic ordering (FRESH-FIX-1221): the 429s that start the cooldown are answered only once
+  // st-slow has sent its first request, so st-slow is provably running when the cooldown begins.
+  // Before, whether st-slow had registered as running depended on connection-pool timing.
+  let markSlowStarted!: () => void;
+  const slowStarted = new Promise<void>(resolve => { markSlowStarted = resolve; });
   const stopHttp = new PoliteHttpClient({
     minHostDelayMs: 0, maxRetries: 0,
     fetcher: async (input, init) => {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.hostname === "st-slow.invalid") markSlowStarted();
+      else await Promise.race([slowStarted, new Promise(r => setTimeout(r, 5_000))]);
       if (url.hostname === "st-slow.invalid" && url.pathname === "/products.json") await waitForCooldown();
       return catalogFetch(stopLog, u =>
         u.hostname === "st-slow.invalid"
@@ -1318,14 +1325,21 @@ async function runP0SchedulingTests(): Promise<void> {
   await pool.query(`UPDATE retailers SET country_code = 'US' WHERE id = $1`, [usId]);
   await pool.query(`UPDATE retailers SET country_code = 'CA' WHERE id = $1`, [caId]);
   const unfiltered = await runPriceRefreshCycle({ pool, dryRun: true, maxRetailers: 500 });
-  const planned = new Set(unfiltered.plan.map(p => p.slug));
+  const runnable = (plan: typeof unfiltered.plan) => new Set(plan.filter(p => p.action === "ENQUEUE" || p.action === "RECLAIM_PENDING").map(p => p.slug));
+  const planned = runnable(unfiltered.plan);
   assert.ok(planned.has("mk-us"));
-  assert.ok(!planned.has("mk-ca") && !planned.has("mk-unknown"), "non-US and unverified retailers are not scheduled by default");
+  // FRESH-FIX-1221: default TARGET_FIRST shares one slot among non-target retailers (P0 excluded them).
+  assert.ok(Number(planned.has("mk-ca")) + Number(planned.has("mk-unknown")) <= 1,
+    "non-US and unverified retailers share at most one slot per cycle by default");
+  assert.equal(unfiltered.marketPolicyMode, "TARGET_FIRST");
+  const targetOnly = runnable((await runPriceRefreshCycle({ pool, dryRun: true, maxRetailers: 500, marketPolicy: { mode: "TARGET_ONLY" } })).plan);
+  assert.ok(targetOnly.has("mk-us") && !targetOnly.has("mk-ca") && !targetOnly.has("mk-unknown"),
+    "TARGET_ONLY keeps the P0 rule: other markets are never scheduled");
   const optIn = new Set((await runPriceRefreshCycle({ pool, dryRun: true, maxRetailers: 500, includeNonUsRetailers: true })).plan.map(p => p.slug));
   assert.ok(optIn.has("mk-ca") && optIn.has("mk-unknown"));
   const explicit = await runPriceRefreshCycle({ pool, dryRun: true, retailerSlug: "mk-ca" });
   assert.deepEqual(explicit.plan.map(p => p.slug), ["mk-ca"], "an explicit retailer target is always honoured");
-  console.log("PASS unfiltered cycles schedule US retailers only; explicit targets and opt-in still apply");
+  console.log("PASS unfiltered cycles: target-first shares one non-target slot, target-only excludes, explicit targets and opt-in apply");
 
   // D. Newly-fresh accounting and refresh-deadline metrics (mk-us is the only US retailer in this schema).
   const usHttp = new PoliteHttpClient({

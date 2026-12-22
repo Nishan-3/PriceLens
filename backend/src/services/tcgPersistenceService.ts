@@ -57,6 +57,12 @@ export interface CatalogScanCheckpoint {
   boundaryProductIds: string[];
   lastError: string | null;
   invalidated?: boolean;
+  /**
+   * Generation at which the current full catalog traversal started (migration 020). Resumed passes
+   * keep it; a new traversal (first scan, invalidation, refresh after completion) sets it. Null when
+   * the column is absent or the traversal began before migration 020.
+   */
+  traversalGeneration?: number | null;
 }
 
 export interface BatchPersistenceSummary {
@@ -840,7 +846,7 @@ export async function initOrValidateCatalogCheckpoint(
                  last_error AS "lastError"`,
       [input.retailerId, input.catalogUrl, input.pageSize],
     );
-    return { ...created[0]!, invalidated: false };
+    return withTraversalStart({ ...created[0]!, invalidated: false }, input.retailerId, db);
   }
 
   const invalidated =
@@ -893,7 +899,7 @@ export async function initOrValidateCatalogCheckpoint(
                  last_error AS "lastError"`,
       [input.retailerId, input.catalogUrl, input.pageSize],
     );
-    return { ...reset[0]!, invalidated: true };
+    return withTraversalStart({ ...reset[0]!, invalidated: true }, input.retailerId, db);
   }
 
   if (
@@ -932,7 +938,7 @@ export async function initOrValidateCatalogCheckpoint(
     );
     const cp = resumed[0]!;
     cp.pageEtags = await loadCheckpointPageEtags(input.retailerId, cp.catalogUrl, db, cp.pageEtags);
-    return { ...cp, invalidated: false };
+    return withTraversalResume({ ...cp, invalidated: false }, input.retailerId, db);
   }
 
   // Starting a routine refresh pass after EXHAUSTED / EMPTY:
@@ -995,7 +1001,58 @@ export async function initOrValidateCatalogCheckpoint(
   refreshedCp.pageEtags = hasPersistedListings
     ? await loadCheckpointPageEtags(input.retailerId, refreshedCp.catalogUrl, db, refreshedCp.pageEtags)
     : {};
-  return { ...refreshedCp, invalidated: false };
+  return withTraversalStart({ ...refreshedCp, invalidated: false }, input.retailerId, db);
+}
+
+// --- Catalog traversal generation (migration 020) -----------------------------------------------
+// Optional column: code deployed before the migration keeps working; callers then treat the
+// traversal start as unknown and never delist across resumed passes.
+const traversalColumnCache = new WeakMap<object, Promise<boolean>>();
+
+export async function hasCatalogTraversalColumn(db: QueryExecutor): Promise<boolean> {
+  const key = db as unknown as object;
+  let cached = traversalColumnCache.get(key);
+  if (!cached) {
+    cached = db
+      .query<{ present: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM pg_attribute
+           WHERE attrelid = to_regclass('catalog_scan_checkpoints')
+             AND attname = 'traversal_generation' AND NOT attisdropped
+         ) AS present`,
+      )
+      .then(r => r.rows[0]?.present === true);
+    traversalColumnCache.set(key, cached);
+    cached.catch(() => traversalColumnCache.delete(key));
+  }
+  return cached;
+}
+
+async function withTraversalStart(
+  cp: CatalogScanCheckpoint,
+  retailerId: string,
+  db: QueryExecutor,
+): Promise<CatalogScanCheckpoint> {
+  if (!(await hasCatalogTraversalColumn(db))) return { ...cp, traversalGeneration: null };
+  await db.query(
+    `UPDATE catalog_scan_checkpoints SET traversal_generation = $2::bigint WHERE retailer_id = $1::bigint`,
+    [retailerId, cp.scanGeneration],
+  );
+  return { ...cp, traversalGeneration: cp.scanGeneration };
+}
+
+async function withTraversalResume(
+  cp: CatalogScanCheckpoint,
+  retailerId: string,
+  db: QueryExecutor,
+): Promise<CatalogScanCheckpoint> {
+  if (!(await hasCatalogTraversalColumn(db))) return { ...cp, traversalGeneration: null };
+  const { rows } = await db.query<{ g: string | null }>(
+    `SELECT traversal_generation::text AS g FROM catalog_scan_checkpoints WHERE retailer_id = $1::bigint`,
+    [retailerId],
+  );
+  const g = rows[0]?.g;
+  return { ...cp, traversalGeneration: g === null || g === undefined ? null : Number(g) };
 }
 
 export async function updateCatalogCheckpointInTransaction(

@@ -43,6 +43,42 @@ import {
 import type { PoliteHttpClient, TcgHttpErrorCode } from "./tcgHttpClient.js";
 import { WooCommerceAdapter } from "./woocommerceAdapter.js";
 
+/**
+ * Checkpoint identity vs request budget (FRESH-FIX-1221).
+ *
+ * A checkpoint's page_size describes how next_page is numbered, so it is part of the catalog
+ * identity: if it changes, stored positions and validators no longer line up and the scan must
+ * restart. The per-run request budget (maxPages / sitemap URL budget) only bounds how far one
+ * pass may go and must never reset progress.
+ *
+ * - JSON-LD sitemap: next_page is a 1-based product-URL index, so one checkpoint "page" is one
+ *   product URL regardless of how many URLs a pass may fetch.
+ * - WooCommerce Store API: pages are numbered at per_page, which the API caps at 100.
+ * - Shopify: pages are numbered at the requested page size (adaptive step-down is persisted by the
+ *   adapter and fed back through the scheduler's effective page size).
+ */
+export const JSON_LD_CHECKPOINT_UNIT = 1;
+export const WOOCOMMERCE_MAX_PAGE_SIZE = 100;
+
+export type CatalogEndpointKind = "WOOCOMMERCE" | "JSON_LD_SITEMAP" | "SHOPIFY";
+
+export function catalogEndpointKind(endpointUrl: string): CatalogEndpointKind {
+  if (endpointUrl.includes("/wp-json/wc/store/")) return "WOOCOMMERCE";
+  if (!endpointUrl.includes("products.json")) return "JSON_LD_SITEMAP";
+  return "SHOPIFY";
+}
+
+export function catalogCheckpointPageSize(endpointUrl: string, requestedPageSize: number): number {
+  switch (catalogEndpointKind(endpointUrl)) {
+    case "JSON_LD_SITEMAP":
+      return JSON_LD_CHECKPOINT_UNIT;
+    case "WOOCOMMERCE":
+      return Math.min(requestedPageSize, WOOCOMMERCE_MAX_PAGE_SIZE);
+    default:
+      return requestedPageSize;
+  }
+}
+
 export interface CatalogRunOptions {
   retailerId?: string;
   cachedDiscovery?: CachedRetailerDiscovery | null;
@@ -356,6 +392,11 @@ export async function runRetailerCatalogIngestion(
   }
 
   const endpointUrl = verification.discoveryEndpoint;
+  const endpointKind = catalogEndpointKind(endpointUrl);
+  const isWcApi = endpointKind === "WOOCOMMERCE";
+  const isSitemapAdapter = endpointKind === "JSON_LD_SITEMAP";
+  // Identity used to validate and persist the checkpoint; never the per-run request budget.
+  const checkpointPageSize = catalogCheckpointPageSize(endpointUrl, options.pageSize);
   let startPage = 1;
   let startCursor: string | null = null;
   let existingPageEtags: Record<string, PageEtagEntry> = {};
@@ -364,13 +405,14 @@ export async function runRetailerCatalogIngestion(
   let resumedMidScan = false;
   let resumeStartPage: number | null = null;
   let checkpointInvalidated = false;
+  let traversalGeneration: number | null = null;
 
   if (options.pool && options.retailerId && !options.dryRun) {
     const checkpoint = await initOrValidateCatalogCheckpoint(
       {
         retailerId: options.retailerId,
         catalogUrl: endpointUrl,
-        pageSize: options.pageSize,
+        pageSize: checkpointPageSize,
         forceRestart: Boolean(options.forceRestart),
       },
       options.pool,
@@ -384,6 +426,7 @@ export async function runRetailerCatalogIngestion(
     resumedMidScan = checkpoint.resumedMidScan;
     resumeStartPage = checkpoint.resumeStartPage;
     checkpointInvalidated = Boolean(checkpoint.invalidated);
+    traversalGeneration = checkpoint.traversalGeneration ?? null;
   }
 
   const runningEtags: Record<string, PageEtagEntry> = { ...existingPageEtags };
@@ -392,8 +435,6 @@ export async function runRetailerCatalogIngestion(
   const categoryCounts: Record<string, number> = {};
   const gameCounts: Record<string, number> = {};
 
-  const isWcApi = endpointUrl.includes("/wp-json/wc/store/");
-  const isSitemapAdapter = !isWcApi && !endpointUrl.includes("products.json");
   const activeAdapter = isWcApi
     ? new WooCommerceAdapter(http)
     : isSitemapAdapter
@@ -401,7 +442,7 @@ export async function runRetailerCatalogIngestion(
       : shopify;
 
   const adapterMaxPages = isSitemapAdapter ? Math.min(options.maxPages, 15) : options.maxPages;
-  const adapterPageSize = isWcApi ? Math.min(options.pageSize, 100) : options.pageSize;
+  const adapterPageSize = isWcApi ? checkpointPageSize : options.pageSize;
   // Stored validators describe pages at adapterPageSize; once the adapter shrinks pages they are
   // invalidated exactly once, in the same transaction as the first page at the new size.
   let storedValidatorsInvalidated = false;
@@ -448,7 +489,7 @@ export async function runRetailerCatalogIngestion(
           batch,
           pageEtags: runningEtags,
           boundaryProductIds: latestBoundaryIds,
-          pageSize: batchPageSize,
+          pageSize: isSitemapAdapter ? JSON_LD_CHECKPOINT_UNIT : batchPageSize,
           invalidateStoredValidators: invalidate,
         });
         if (invalidate) storedValidatorsInvalidated = true;
@@ -565,11 +606,27 @@ export async function runRetailerCatalogIngestion(
           ? reconcileErrorMessage
           : feed.errorMessage;
 
-      if (finalStatus === "EXHAUSTED" && reconciliationSucceeded && !options.preserveExistingInventory) {
+      // Delisting removes listings not observed during the completed traversal. Numbered-page
+      // feeds re-observe earlier pages through reconciliation above, so the final generation is
+      // correct for them. Sitemap traversals span several budgeted passes without reconciliation:
+      // they must compare against the generation at which the traversal began, and when that is
+      // unknown (pre-020 schema or traversal begun before it) a multi-pass completion skips
+      // delisting rather than deactivating every product seen in earlier passes.
+      const delistGeneration = !isSitemapAdapter
+        ? scanGeneration
+        : startPage === 1 && !resumedMidScan
+          ? scanGeneration
+          : traversalGeneration;
+      if (
+        finalStatus === "EXHAUSTED" &&
+        reconciliationSucceeded &&
+        !options.preserveExistingInventory &&
+        delistGeneration !== null
+      ) {
         persistence.delistedCount += await delistMissingScopeOffersInTransaction(
           options.retailerId,
           endpointUrl,
-          scanGeneration,
+          delistGeneration,
           client,
         );
         persistence.dbStatements++;
@@ -591,16 +648,21 @@ export async function runRetailerCatalogIngestion(
           resumedMidScan: finalStatus === "EXHAUSTED" ? false : resumedMidScan,
           resumeStartPage: finalStatus === "EXHAUSTED" ? null : resumeStartPage,
           completed: finalStatus === "EXHAUSTED" || finalStatus === "EMPTY",
-          pageSize: finalStatus !== "EXHAUSTED" && reconcileResumePage !== null && reconcilePageSize !== null
-            ? reconcilePageSize
-            : feed.effectivePageSize,
+          // Sitemap adapters report their URL budget as effectivePageSize; that is a request limit,
+          // not the checkpoint's numbering unit, so it must not be persisted as page_size.
+          pageSize: isSitemapAdapter
+            ? JSON_LD_CHECKPOINT_UNIT
+            : finalStatus !== "EXHAUSTED" && reconcileResumePage !== null && reconcilePageSize !== null
+              ? reconcilePageSize
+              : feed.effectivePageSize,
           ...(feed.responseTooLargeAtMinimum
             ? { lastError: `${RESPONSE_TOO_LARGE_AT_MINIMUM}: ${finalErrorMessage ?? "response exceeds size limit"}` }
             : {}),
         },
         client,
       );
-      if (feed.effectivePageSize !== adapterPageSize && !storedValidatorsInvalidated) {
+      // Sitemap validators are keyed by product URL and stay valid whatever the URL budget.
+      if (!isSitemapAdapter && feed.effectivePageSize !== adapterPageSize && !storedValidatorsInvalidated) {
         await client.query(
           `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
           [options.retailerId, endpointUrl],
@@ -732,6 +794,10 @@ export interface SubfeedBatchRunResult {
   aliasedSubfeedsSkipped: number;
   /** Due collections not fetched because the coverage plan defers them (redundant or reconciling). */
   coverageDeferredSkipped?: number;
+  /** Offers on fetched pages whose key an earlier collection of this run already returned. */
+  crossCollectionRepeats?: number;
+  /** Of those, identical repeats whose redundant listing upsert was skipped (already observed). */
+  repeatWritesSkipped?: number;
   /** Coverage plan recomputed in this run (null when the stored plan was current or coverage is off). */
   coveragePlan?: StoredCoveragePlanSummary | null;
 }
@@ -1052,6 +1118,14 @@ export async function runShopifyCollectionSubfeedsIngestion(
   let pagesFetched = 0;
   let notModifiedPages = 0;
   let offersProcessedCount = 0;
+  // Overlap measurement and repeat-write suppression across this run's collections (FRESH-FIX-1221).
+  // An offer returned by two collections in the same run with an identical snapshot was already
+  // persisted at this run's checkedAt: re-upserting it changes neither freshness nor price history.
+  // Sub-feeds never delist, and every page still records its full key list as coverage evidence.
+  // Only committed pages count as observed.
+  const observedThisRun = new Map<string, string>();
+  let crossCollectionRepeats = 0;
+  let repeatWritesSkipped = 0;
   let lastErrorCode: TcgHttpErrorCode | null = null;
   let lastErrorMessage: string | null = null;
   let blockedByAccessRestriction = false;
@@ -1148,6 +1222,18 @@ export async function runShopifyCollectionSubfeedsIngestion(
           );
           if (!claim) throw new Error(`Failed to claim subfeed scrape job for ${batch.requestUrl}`);
 
+          const pageOffers: TcgOffer[] = [];
+          let pageRepeats = 0;
+          let pageSkipped = 0;
+          for (const offer of batch.offers) {
+            const fingerprint = JSON.stringify(offer);
+            const previous = observedThisRun.get(offer.offerKey);
+            if (previous !== undefined) {
+              pageRepeats++;
+              if (previous === fingerprint) { pageSkipped++; continue; }
+            }
+            pageOffers.push(offer);
+          }
           const batchSummary = await persistTcgOfferBatchInTransaction(
             {
               retailerId: options.retailerId,
@@ -1155,7 +1241,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
               catalogScope: sf.endpointUrl,
               scanGeneration: generation,
               checkedAt,
-              offers: batch.offers,
+              offers: pageOffers,
               ...(batch.notModified ? { notModifiedOfferKeys: batch.cachedOfferKeys } : {}),
             },
             client,
@@ -1196,6 +1282,9 @@ export async function runShopifyCollectionSubfeedsIngestion(
           await finalizeScrapeJob(claim, client);
           await client.query("COMMIT");
           if (invalidate) validatorsInvalidated = true;
+          for (const offer of pageOffers) observedThisRun.set(offer.offerKey, JSON.stringify(offer));
+          crossCollectionRepeats += pageRepeats;
+          repeatWritesSkipped += pageSkipped;
           mergePersistenceSummary(persistence, batchSummary);
         } catch (error) {
           await client.query("ROLLBACK").catch(() => { discard = true; });
@@ -1338,5 +1427,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
     aliasedSubfeedsSkipped,
     coverageDeferredSkipped,
     coveragePlan,
+    crossCollectionRepeats,
+    repeatWritesSkipped,
   };
 }

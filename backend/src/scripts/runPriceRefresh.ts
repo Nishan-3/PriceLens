@@ -42,8 +42,20 @@ const concurrency = Math.min(4, intFlag("--concurrency", 2));
 const maxPagesPerRetailer = intFlag("--max-pages", 5);
 const maxRequestsPerRetailer = intFlag("--max-requests", 15);
 const maxConsecutiveFailures = intFlag("--max-consecutive-failures", 3);
-// Non-US retailers are outside the freshness denominator; they are scheduled only on request.
+// Market policy (FRESH-FIX-1221): target-first by default. US/USD retailers fill each cycle; other
+// markets share one slot at most every --non-target-gap-minutes (default 60). --market-policy
+// target-only restores P0 (never schedule other markets); all, or legacy --include-non-us, disables
+// market gating.
 const includeNonUsRetailers = args.includes("--include-non-us");
+const marketPolicyArg = stringFlag("--market-policy")?.toUpperCase().replace(/-/g, "_");
+if (marketPolicyArg && !["TARGET_FIRST", "TARGET_ONLY", "ALL"].includes(marketPolicyArg)) {
+  throw new Error("--market-policy must be target-first, target-only or all");
+}
+const nonTargetGapArg = stringFlag("--non-target-gap-minutes");
+const marketPolicy = {
+  ...(marketPolicyArg ? { mode: marketPolicyArg as "TARGET_FIRST" | "TARGET_ONLY" | "ALL" } : {}),
+  ...(nonTargetGapArg !== undefined ? { nonTargetMinGapMinutes: Math.max(0, Number(nonTargetGapArg)) } : {}),
+};
 // Optional JSONL file with one line per request sent (redacted URL, status, bytes, timing; never
 // headers or bodies). Size-bounded: rotates to <file>.1 at --request-log-max-mb (default 50 MB).
 const requestLogPath = stringFlag("--request-log");
@@ -128,6 +140,7 @@ if (schedulingModeArg && schedulingModeArg !== "P0" && schedulingModeArg !== "DE
 }
 const sharedCycleOptions = {
   ...(includeNonUsRetailers ? { includeNonUsRetailers } : {}),
+  ...(Object.keys(marketPolicy).length > 0 ? { marketPolicy } : {}),
   ...(onRequest ? { onRequest } : {}),
   ...(collectionCoverage ? { collectionCoverage } : {}),
   ...(schedulingModeArg === "DEADLINE" ? { schedulingMode: "DEADLINE" as const } : {}),
@@ -166,6 +179,10 @@ try {
           listingsNewlyFresh: sum(r => r.listingsNewlyFresh ?? 0),
           deferredByCooldown: summary.deferredByCooldown, rateLimitedHeldBack: summary.rateLimitedRetailersHeldBack,
           stoppedByCooldown: summary.stoppedByCooldown, deferredForRecoveryProbe: summary.deferredForRecoveryProbe,
+          marketPolicy: summary.marketPolicyMode, nonTargetDeferred: summary.nonTargetDeferred,
+          nonTargetGranted: summary.nonTargetGranted,
+          crossCollectionRepeats: summary.crossCollectionRepeats, repeatWritesSkipped: summary.repeatWritesSkipped,
+          coverageDeferredCollections: summary.coverageDeferredCollections,
           recoveryProbes: summary.recoveryProbes, requestStats: summary.requestStats,
           platformCooldowns: summary.platformCooldowns,
           rssMb: Math.round(process.memoryUsage().rss / 1048576), cpuSeconds: Math.round(process.cpuUsage().user / 1e6),

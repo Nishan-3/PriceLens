@@ -31,6 +31,16 @@ import {
   type ScrapeJob,
 } from "../repositories/scrapeJobRepository.js";
 import type { DatabaseExecutor, QueryExecutor } from "../repositories/productRepository.js";
+import {
+  applyMarketPolicy,
+  DEFAULT_MARKET_POLICY_MODE,
+  DEFAULT_NON_TARGET_MIN_GAP_MINUTES,
+  isTargetMarket,
+  loadLastNonTargetJobAt,
+  nonTargetSlotOpen,
+  type MarketPolicyMode,
+  type MarketPolicyOptions,
+} from "./marketRefreshPolicy.js";
 import type { CachedRetailerDiscovery } from "./tcgPersistenceService.js";
 import type { CollectionCoverageOptions } from "./collectionCoverageService.js";
 import {
@@ -138,6 +148,8 @@ export function createRefreshHttpClient(options: { retryJitterRatio?: number; ra
 
 export interface RetailerRefreshCandidate {
   retailerId: string;
+  /** ISO country of the retailer (null when unverified). */
+  countryCode?: string | null;
   name: string;
   slug: string;
   baseUrl: string | null;
@@ -181,7 +193,7 @@ export interface RefreshPlanEntry {
   slug: string;
   name: string;
   targetUrl: string | null;
-  action: "ENQUEUE" | "RECLAIM_PENDING" | "SKIP_PAUSED" | "SKIP_NOT_DUE" | "SKIP_ACTIVE_JOB" | "SKIP_NOT_INDEXABLE";
+  action: "ENQUEUE" | "RECLAIM_PENDING" | "SKIP_PAUSED" | "SKIP_NOT_DUE" | "SKIP_ACTIVE_JOB" | "SKIP_NOT_INDEXABLE" | "SKIP_MARKET_POLICY";
   reason: string;
   refreshIntervalHours: number;
   nextRefreshAt: string | null;
@@ -236,6 +248,12 @@ export interface PriceRefreshCycleSummary {
   stoppedByCooldown: number;
   /** Due retailers held back because their platform is waiting for a single recovery probe. */
   deferredForRecoveryProbe: number;
+  /** Market policy applied to this cycle (explicit retailer filters bypass it: "ALL"). */
+  marketPolicyMode?: MarketPolicyMode;
+  /** Due non-target retailers held back by the market policy. */
+  nonTargetDeferred?: number;
+  /** Non-target retailer granted the shared slot this cycle. */
+  nonTargetGranted?: string | null;
   /** Recovery probes sent this cycle (at most one per platform) and what they showed. */
   recoveryProbes: Array<{ platform: string; slug: string; outcome: RecoveryProbeOutcome }>;
   /** Requests sent this cycle, keyed "platform:route". */
@@ -245,6 +263,10 @@ export interface PriceRefreshCycleSummary {
   /** P1: coverage plans recomputed and due collections deferred by stored coverage decisions. */
   coveragePlansRecomputed: number;
   coverageDeferredCollections: number;
+  /** Offers returned by more than one collection of the same retailer run (overlap measurement). */
+  crossCollectionRepeats?: number;
+  /** Identical cross-collection repeats whose redundant listing upsert was skipped. */
+  repeatWritesSkipped?: number;
   plan: RefreshPlanEntry[];
   results: RetailerRefreshExecutionResult[];
 }
@@ -279,10 +301,15 @@ export interface PriceRefreshSchedulerOptions {
   /** At most this many retailers still recovering from HTTP 429 per cycle (default: maxRetailers / 4, at least 1). */
   maxRateLimitedRetailersPerCycle?: number;
   /**
-   * Schedule retailers outside the US market too. Off by default: they are outside the official
-   * freshness denominator and only consumed requests. An explicit retailer filter always applies.
+   * Legacy switch: equivalent to marketPolicy.mode "ALL" (no market gating). Kept for operators;
+   * an explicit marketPolicy takes precedence. An explicit retailer filter always applies.
    */
   includeNonUsRetailers?: boolean;
+  /**
+   * Explicit target-market policy (default TARGET_FIRST): US/USD retailers fill each cycle and
+   * non-target retailers share one slot at most every nonTargetMinGapMinutes. See marketRefreshPolicy.ts.
+   */
+  marketPolicy?: MarketPolicyOptions;
   /** Receives every request sent (for an operator request log). Errors thrown here are ignored. */
   onRequest?: (event: RefreshRequestEvent) => void;
   /**
@@ -670,6 +697,7 @@ export async function loadRetailerRefreshCandidates(
     discovery_status: string;
     discovery_endpoint: string | null;
     discovery_currency: string | null;
+    country_code: string | null;
     discovery_reason: string | null;
     preferred_page_size: number | null;
     max_response_page_size: number | null;
@@ -706,6 +734,7 @@ export async function loadRetailerRefreshCandidates(
        r.discovery_status,
        r.discovery_endpoint,
        r.discovery_currency,
+       r.country_code,
        r.discovery_reason,
        coalesce(c.page_size, r.preferred_page_size) AS preferred_page_size,
        r.max_response_page_size,
@@ -761,6 +790,7 @@ export async function loadRetailerRefreshCandidates(
 
   return rows.map(row => ({
     retailerId: row.retailer_id,
+    countryCode: row.country_code,
     name: row.name,
     slug: row.slug,
     baseUrl: row.base_url,
@@ -1200,6 +1230,11 @@ export async function runPriceRefreshCycle(
   const leadMaxMinutes = options.deadline?.leadMaxMinutes ?? DEFAULT_DEADLINE_LEAD_MAX_MINUTES;
   const explicitTarget = options.retailerId !== undefined || options.retailerSlug !== undefined ||
     (options.retailerSlugs !== undefined && options.retailerSlugs.length > 0);
+  // An operator naming retailers always gets them; otherwise the explicit market policy applies.
+  const marketMode: MarketPolicyMode = explicitTarget
+    ? "ALL"
+    : options.marketPolicy?.mode ?? (options.includeNonUsRetailers ? "ALL" : DEFAULT_MARKET_POLICY_MODE);
+  const nonTargetGapMinutes = Math.max(0, options.marketPolicy?.nonTargetMinGapMinutes ?? DEFAULT_NON_TARGET_MIN_GAP_MINUTES);
   // P1 (off by default): reuse the demand summary for demandSummaryTtlSeconds on unfiltered loads.
   const demandTtl = options.demandSummaryTtlSeconds ?? 0;
   const demand = demandTtl > 0 && !explicitTarget
@@ -1210,7 +1245,9 @@ export async function runPriceRefreshCycle(
     retailerId: options.retailerId,
     retailerSlug: options.retailerSlug,
     retailerSlugs: options.retailerSlugs,
-    usOnly: !explicitTarget && !options.includeNonUsRetailers,
+    // TARGET_ONLY excludes other markets in SQL (P0 behaviour); other modes load every market and
+    // gate non-target retailers below.
+    usOnly: !explicitTarget && marketMode === "TARGET_ONLY",
     subfeedDue: {
       honourCoverage: Boolean(options.collectionCoverage),
       ...(schedulingMode === "DEADLINE" ? { lead: { minMinutes: leadMinMinutes, maxMinutes: leadMaxMinutes } } : {}),
@@ -1273,8 +1310,19 @@ export async function runPriceRefreshCycle(
     );
     orderedDueEntries = [...probes, ...rest];
   }
+  const isTarget = (id: string) => {
+    const c = candidateById.get(id);
+    return c ? isTargetMarket({ countryCode: c.countryCode ?? null, discoveryCurrency: c.discoveryCurrency }) : true;
+  };
+  const slotOpen = marketMode !== "TARGET_FIRST" || !orderedDueEntries.some(e => !isTarget(e.retailerId))
+    ? true
+    : nonTargetSlotOpen(await loadLastNonTargetJobAt(pool), now, nonTargetGapMinutes);
+  const market = applyMarketPolicy(orderedDueEntries, isTarget, { mode: marketMode, maxRetailers, nonTargetSlotOpen: slotOpen });
+  const marketHeld = new Set(
+    marketMode === "ALL" ? [] : orderedDueEntries.filter(e => !isTarget(e.retailerId) && e.retailerId !== market.nonTargetGranted).map(e => e.retailerId),
+  );
   const { selected: dueEntries, heldBack: rateLimitedRetailersHeldBack } =
-    selectCycleEntries(orderedDueEntries, candidateById, maxRetailers, Math.max(maxRateLimitedPerCycle, probeRetailerIds.size));
+    selectCycleEntries(market.entries, candidateById, maxRetailers, Math.max(maxRateLimitedPerCycle, probeRetailerIds.size));
 
   const summary: PriceRefreshCycleSummary = {
     dryRun,
@@ -1297,12 +1345,19 @@ export async function runPriceRefreshCycle(
     platformCooldowns: Object.fromEntries([...cooldowns].map(([k, v]) => [k, v.toISOString()])),
     stoppedByCooldown: 0,
     deferredForRecoveryProbe,
+    marketPolicyMode: marketMode,
+    nonTargetDeferred: market.nonTargetDeferred,
+    nonTargetGranted: market.nonTargetGranted,
     recoveryProbes: [],
     requestStats: {},
     schedulingMode,
     coveragePlansRecomputed: 0,
     coverageDeferredCollections: 0,
-    plan: fullPlan,
+    crossCollectionRepeats: 0,
+    repeatWritesSkipped: 0,
+    plan: fullPlan.map(p => marketHeld.has(p.retailerId)
+      ? { ...p, action: "SKIP_MARKET_POLICY" as const, reason: `Market policy ${marketMode}: outside the US/USD target market; ${marketMode === "TARGET_ONLY" ? "not scheduled" : `one shared non-target slot per ${nonTargetGapMinutes} min`}` }
+      : p),
     results: [],
   };
 
@@ -1641,6 +1696,8 @@ export async function runPriceRefreshCycle(
         });
         if (subRes.coveragePlan) summary.coveragePlansRecomputed++;
         summary.coverageDeferredCollections += subRes.coverageDeferredSkipped ?? 0;
+        summary.crossCollectionRepeats = (summary.crossCollectionRepeats ?? 0) + (subRes.crossCollectionRepeats ?? 0);
+        summary.repeatWritesSkipped = (summary.repeatWritesSkipped ?? 0) + (subRes.repeatWritesSkipped ?? 0);
         const subHttp = scopedHttp.getMetrics();
         if (subRes.blockedByAccessRestriction) {
           const pausedUntilDate = new Date(nowFn().getTime() + accessDenialPauseHours * 3_600_000);
