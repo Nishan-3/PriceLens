@@ -1670,3 +1670,73 @@ Unique US/USD listings refreshed by the supervised daemon were 48,514 from 21:33
 - *Conditions:* active US/USD listings were 4.11M (previously 3.05M), and the host load average was 9–12 on 8 cores.
 - *Sequential timings:* price_asc 147–179 ms, about 100 ms of which counts the 124k-item filtered set.
 - *Freshness:* rose from 86.23% (22:18Z) to 98.21% (00:03Z), and the clean 72-hour soak armed automatically at 00:03:48Z. The 72-hour result remains unmeasured.
+
+### 2026-12-19 reliability fixes (commits 640c744, 2d9e534; not deployed)
+
+- *Soak evidence (read-only re-evaluation):* both 2026-12-18 runs fail the new continuity rule. `clean-20261218T221758Z` had a 463-minute gap and 9.55 h of continuous coverage; `freshness-20261218T213236Z` had a 479-minute gap and 11.8 h. The cause was host Low Power Sleep from 09:37Z to 17:04Z.
+- *Backup:* 487,457,989-byte custom dump in 52.8 s, SHA-256 verified; full restore in 157.6 s (7,316,789 listings, 7,552,530 history rows, 9.4 GB).
+- *Migration 016 on the full restore:* 55 ms up, 61 ms down, idempotent re-apply.
+- *Placeholder remediation rehearsal:*
+  - 192 CardsHQ listings active at registered placeholder prices were deactivated in 8.1 s, including tool start-up.
+  - `price_history` count and sum were unchanged and rollup drift was 0.
+  - Rollback restored 192 of 192, and the integrity snapshot was byte-identical to the baseline.
+- *Card 34664:* the public offer and history maximum at 999,999,900¢ became 0 offers and 0 history points.
+- *Throughput model:* about 11,098 page requests per pass; the pre-outage daemon ran 790–920 requests/h. T = 20 h needs 555 requests/h, 1.53× headroom.
+- *Per-retailer cap:* about 60 pages/h under unchanged request limits. Flipside needs 2,507 sub-feed pages (about 41.8 h) and Constellation 1,220 (about 20.3 h).
+- *Live WAL, one 3-minute read-only sample:* about 2.5 GB/h while refreshing. Only 9 of 7,134,387 `listings` updates were HOT.
+- *Tests:* 19 backend suites passed on a disposable PostgreSQL 18 cluster with 016. That includes the new `test:paging` and the DB-backed deadline, step-down and unsupported-backoff tests. A mutation that restores the old completion formula fails the deadline test (1,440 minutes instead of about 240).
+- *Unmeasured:* live canary, post-rollout throughput, the 20 h interval in practice, and the 72-hour clean soak.
+
+### 2026-12-19 capacity analysis and placeholder guard (local commits; not deployed)
+
+- *Resources on the M1 host, during live refresh:*
+  - daemon 70.2 CPU-minutes in 21 h 53 min (5.3% of one core), 76 MB RSS;
+  - over 5 × 60 s of top samples: PostgreSQL 11.3% of one core, node 3.5%, host 80–89% idle;
+  - PostgreSQL runs on default `shared_buffers` 128 MB.
+- *Disk:* live data directory 23 GB (`pricelens_db` 11 GB, superseded rehearsal databases 11.6 GB, `pg_wal` 784 MB).
+- *Refresh throughput, from logs:* 790–1,556 requests/h; 794–1,062 requests/h in steady state, 17–19Z.
+- *`stats?market=ALL`:* exceeds the 15 s statement timeout on the full restore; `market=US` takes 286 ms.
+- *Migration 016 with the guard trigger:* 67 ms up, 52 ms down. The guard costs 4.2–5.0 µs per price-changing row and is not called on `last_checked_at` refreshes.
+- *Leak probe on the restore (30 products, 249 requests):* old code leaked on 120 endpoints; new code after remediation leaked on 0.
+- *Rehearsals:* remediation and scheduling reset rehearsed with exact rollback. 19 of 19 suites pass.
+- *2 vCPU / 12 GB / 50 GB:* judged viable for a low-traffic launch under stated conditions. The API ceiling of 12–18 mixed req/s is an **estimate** and is unmeasured in the cloud.
+
+### 2026-12-19 local reliability rollout and build verification
+
+- [Deployment evidence](RELIABILITY_ROLLOUT_20261219.md#deployment-and-verification) for `56d1c69` covers 184/184 matching compiled files, 192 ledgered deactivations, 7,584,886 prior observations preserved by count and sum, and zero leaks in each 249-request live probe.
+- Freshness measured 91.32% at cutover verification and 63.86% at the first pre-arm sample. The uninterrupted 72-hour gate remains open.
+
+### 2026-12-20 freshness regression fixes (commits 400b559, ae879f5, a8c00b5; not deployed)
+
+- *Root cause (read-only production evidence):* freshness fell from 91.32% to 53.05% (15:58–20:33 CST).
+  - 22 collections over Shopify's 25,000-product page-number limit were excluded after HTTP 400 at page 101. They held 2,175,886 active listings (33.2%); 1,572,922 were stale.
+  - From 00:37Z, HTTP 429s were retried about every 60 s and occupied every scheduler slot. Offers per 10-minute sample fell from 4k–75k to 0–2k.
+- *Fixes:*
+  - depth-limit stops become completed capped passes, with the boundary from the effective page size;
+  - persisted per-retailer 429 backoff (10 min doubling to 6 h, ±20%, at least Retry-After);
+  - a platform cooldown when 3 retailers are throttled within 10 min (15 min doubling to 2 h);
+  - fair sub-feed priority (accessible products × waiting time);
+  - exact-duplicate collection deduplication.
+- *Migration 017 on the 7.3M-listing restore:* 80 ms up, 43 ms down, idempotent.
+- *Capped-pass rehearsal on the restore (HTTP mocked from restored listings):*
+  - 100 requests (pages 1–100, none past the limit) refreshed 396,005 listings in 38.3 s, with 720 MB WAL.
+  - No listings were added or deactivated and no price history was written.
+  - 6,100 listings beyond the limit were unchanged, and the integrity snapshot was identical.
+- *Planner:* 19 of 22 production depth rows become due with no data change (0 under the old rule); the other 3 are due at 15:45 CST. Planner query about 12 s on the cold copy for both old and new code.
+- *Demand vs capacity (estimate):* about 15,600 pages/day against 32k–34.5k requests/day at the measured post-deploy rate.
+- *Tests:* 19 of 19 suites pass on a disposable PostgreSQL 18 cluster with 001–017. Coverage includes depth boundaries at 7 page sizes, 400/429 classification, Retry-After, cooldown persistence and escalation, concurrent workers, interruption recovery, history preservation, and planner/runner parity.
+- *Unmeasured:* live canary, recovery time once throttling ends (estimated 5–7 h), and the 72-hour clean soak.
+
+### 2026-12-20 live rollout of the 017 fixes (local host)
+
+- *Backup:* 503 MB dump, checksum-verified; full restore in 194 s with clean integrity.
+- *Rollout:*
+  - migration 017 applied;
+  - build from `a8c00b5` differs from the prior deployment in exactly 9 modules;
+  - worker drained with 0 running jobs and restarted at 03:25:44Z.
+- *Live evidence:*
+  - a stored page-101 `HTTP 400` collection restarted at page 1;
+  - each 429 was answered with no retry, a pause of at least `Retry-After`, and headers recorded;
+  - 3 throttled Shopify stores started a 15-minute platform cooldown, with zero Shopify jobs during it;
+  - listing and price-history integrity identical across the canaries.
+- *Unmeasured:* freshness recovery (46.55% at 03:30Z while Shopify throttling continues) and the 72-hour soak.

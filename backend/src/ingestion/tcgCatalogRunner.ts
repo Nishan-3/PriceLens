@@ -14,6 +14,7 @@ import {
   upsertCatalogSubfeeds,
   type BatchPersistenceSummary,
   type CachedRetailerDiscovery,
+  type CatalogSubfeedCheckpoint,
 } from "../services/tcgPersistenceService.js";
 import type { TcgOffer } from "../types/tcgListing.js";
 import { JsonLdSitemapAdapter } from "./jsonLdSitemapAdapter.js";
@@ -28,7 +29,10 @@ import {
   ShopifyAdapter,
   type PageEtagEntry,
   type PaginationStatus,
-  type ShopifyPageBatch, SHOPIFY_STEP_DOWN_PAGE_SIZE } from "./shopifyAdapter.js";
+  type ShopifyPageBatch, SHOPIFY_STEP_DOWN_PAGE_SIZE,
+  SHOPIFY_PAGINATION_DEPTH_LIMIT,
+  isBeyondShopifyDepthLimit,
+  shopifyLastAccessiblePage } from "./shopifyAdapter.js";
 import type { PoliteHttpClient, TcgHttpErrorCode } from "./tcgHttpClient.js";
 import { WooCommerceAdapter } from "./woocommerceAdapter.js";
 
@@ -79,7 +83,30 @@ export interface CatalogRunOutcome {
   categoryCounts: Record<string, number>;
   gameCounts: Record<string, number>;
   persistence: BatchPersistenceSummary;
+  /** Page-size reductions made because a response exceeded the byte limit. */
+  pageSizeReductions?: number;
+  /** A response exceeded the byte limit even at the minimum page size. */
+  responseTooLargeAtMinimum?: boolean;
 }
+
+/** last_error prefix for a feed that exceeds the response size limit at the minimum page size. */
+export const RESPONSE_TOO_LARGE_AT_MINIMUM = "RESPONSE_TOO_LARGE_AT_MINIMUM_PAGE_SIZE";
+
+/** How long a feed that is too large even at the minimum page size waits before it is retried. */
+export const RESPONSE_TOO_LARGE_RETRY_MS = 24 * 3_600_000;
+
+/**
+ * last_error prefix recorded on a collection whose pass ended at Shopify's pagination depth limit.
+ * Informational: the pass is complete (EXHAUSTED) for everything the platform lets us read, and
+ * listings beyond the accessible range are kept as they are, never deactivated.
+ */
+export const DEPTH_LIMIT_REACHED = "DEPTH_LIMIT_REACHED";
+
+/**
+ * A duplicate collection (same products, same order, both last passes complete) is refreshed through
+ * its leader only, but still fetched itself at least this often to confirm it is still a duplicate.
+ */
+export const ALIAS_REVERIFY_MS = 7 * 24 * 3_600_000;
 
 function emptyPersistenceSummary(): BatchPersistenceSummary {
   return {
@@ -128,6 +155,10 @@ async function persistPageAtomically(
     boundaryProductIds: string[];
     forceScanStatus?: "IN_PROGRESS" | "EXHAUSTED" | "CAPPED" | "INTERRUPTED" | "BLOCKED" | "EMPTY";
     lastError?: string | null;
+    /** Page size the batch's page numbers are in; written with next_page so both always agree. */
+    pageSize?: number;
+    /** Drop stored page validators first: they were recorded at a different page size. */
+    invalidateStoredValidators?: boolean;
   },
 ): Promise<BatchPersistenceSummary> {
   const { batch } = params;
@@ -142,6 +173,12 @@ async function persistPageAtomically(
         [params.retailerId, params.scanGeneration],
       );
       if (!lock.rowCount) throw new Error("Catalog scan superseded");
+      if (params.invalidateStoredValidators) {
+        await client.query(
+          `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+          [params.retailerId, params.endpointUrl],
+        );
+      }
       // Keep job creation inside the page transaction so rollback leaves zero dangling jobs.
       const scheduledAt = new Date(Date.now() - 10 - batch.pageNumber);
       const job = await createScrapeJob(
@@ -200,6 +237,7 @@ async function persistPageAtomically(
           boundaryProductIds: params.boundaryProductIds,
           lastError: params.lastError ?? null,
           completed: status === "EXHAUSTED" || status === "EMPTY",
+          ...(params.pageSize !== undefined ? { pageSize: params.pageSize } : {}),
         },
         client,
       );
@@ -355,6 +393,9 @@ export async function runRetailerCatalogIngestion(
 
   const adapterMaxPages = isSitemapAdapter ? Math.min(options.maxPages, 15) : options.maxPages;
   const adapterPageSize = isWcApi ? Math.min(options.pageSize, 100) : options.pageSize;
+  // Stored validators describe pages at adapterPageSize; once the adapter shrinks pages they are
+  // invalidated exactly once, in the same transaction as the first page at the new size.
+  let storedValidatorsInvalidated = false;
 
   const feed = await activeAdapter.ingestFeed(entry, {
     endpointUrl,
@@ -387,6 +428,8 @@ export async function runRetailerCatalogIngestion(
         latestBoundaryIds = batch.productIds.slice(-10);
       }
       if (options.pool && options.retailerId && !options.dryRun) {
+        const batchPageSize = batch.pageSize ?? adapterPageSize;
+        const invalidate = batchPageSize !== adapterPageSize && !storedValidatorsInvalidated;
         const pageSummary = await persistPageAtomically(options.pool, {
           retailerId: options.retailerId,
           workerId,
@@ -396,7 +439,10 @@ export async function runRetailerCatalogIngestion(
           batch,
           pageEtags: runningEtags,
           boundaryProductIds: latestBoundaryIds,
+          pageSize: batchPageSize,
+          invalidateStoredValidators: invalidate,
         });
+        if (invalidate) storedValidatorsInvalidated = true;
         mergePersistenceSummary(persistence, pageSummary);
       }
     },
@@ -424,6 +470,7 @@ export async function runRetailerCatalogIngestion(
   let reconciledPages = 0;
   let reconciliationSucceeded = true;
   let reconcileResumePage: number | null = null;
+  let reconcilePageSize: number | null = null;
   let reconcileErrorCode: TcgHttpErrorCode | null = null;
   let reconcileErrorMessage: string | null = null;
 
@@ -435,7 +482,9 @@ export async function runRetailerCatalogIngestion(
     !feed.usedContinuationToken
   ) {
     reconciliationRan = true;
-    const pagesToReconcile = startPage - 1;
+    // Earlier pages were counted at the starting page size; cover the same products at the
+    // (possibly smaller) effective size.
+    const pagesToReconcile = Math.ceil(((startPage - 1) * adapterPageSize) / feed.effectivePageSize);
     const recFeed = await activeAdapter.ingestFeed(entry, {
       endpointUrl,
       currency: verification.currency,
@@ -459,6 +508,7 @@ export async function runRetailerCatalogIngestion(
             pageEtags: feed.pageEtags,
             boundaryProductIds: latestBoundaryIds,
             forceScanStatus: "IN_PROGRESS",
+            pageSize: batch.pageSize ?? feed.effectivePageSize,
           });
           mergePersistenceSummary(persistence, recSummary);
         }
@@ -470,6 +520,7 @@ export async function runRetailerCatalogIngestion(
     ) {
       reconciliationSucceeded = false;
       reconcileResumePage = recFeed.nextPage;
+      reconcilePageSize = recFeed.effectivePageSize;
       reconcileErrorCode = recFeed.errorCode ?? null;
       reconcileErrorMessage = recFeed.errorMessage;
     }
@@ -531,9 +582,40 @@ export async function runRetailerCatalogIngestion(
           resumedMidScan: finalStatus === "EXHAUSTED" ? false : resumedMidScan,
           resumeStartPage: finalStatus === "EXHAUSTED" ? null : resumeStartPage,
           completed: finalStatus === "EXHAUSTED" || finalStatus === "EMPTY",
+          pageSize: finalStatus !== "EXHAUSTED" && reconcileResumePage !== null && reconcilePageSize !== null
+            ? reconcilePageSize
+            : feed.effectivePageSize,
+          ...(feed.responseTooLargeAtMinimum
+            ? { lastError: `${RESPONSE_TOO_LARGE_AT_MINIMUM}: ${finalErrorMessage ?? "response exceeds size limit"}` }
+            : {}),
         },
         client,
       );
+      if (feed.effectivePageSize !== adapterPageSize && !storedValidatorsInvalidated) {
+        await client.query(
+          `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+          [options.retailerId, endpointUrl],
+        );
+        storedValidatorsInvalidated = true;
+      }
+      if ((feed.pageSizeReductions ?? 0) > 0 || feed.responseTooLargeAtMinimum) {
+        // Learned limit: the largest size known to fit. Unsupported marker: set when even the
+        // minimum size is too large (the scheduler clears it after a successful refresh).
+        await client.query(
+          `UPDATE retailers
+           SET max_response_page_size = CASE WHEN $2::int IS NULL THEN max_response_page_size
+                                             ELSE LEAST(COALESCE(max_response_page_size, 250), $2::int) END,
+               response_size_unsupported_at = CASE WHEN $3 THEN clock_timestamp() ELSE response_size_unsupported_at END,
+               updated_at = clock_timestamp()
+           WHERE id = $1::bigint`,
+          [
+            options.retailerId,
+            feed.responseTooLargeAtMinimum ? null : feed.effectivePageSize,
+            Boolean(feed.responseTooLargeAtMinimum),
+          ],
+        );
+        persistence.dbStatements++;
+      }
       await client.query(
         `UPDATE retailers
          SET retailer_lifecycle_status = $2,
@@ -601,6 +683,8 @@ export async function runRetailerCatalogIngestion(
     errorCode: returnErrorCode,
     retryAfterMs: feed.retryAfterMs ?? null,
     blockedByAccessRestriction: feed.blockedByAccessRestriction,
+    pageSizeReductions: feed.pageSizeReductions ?? 0,
+    responseTooLargeAtMinimum: Boolean(feed.responseTooLargeAtMinimum),
     offers: feed.offers,
     offersProcessedCount: options.collectOffers === false ? offersProcessedCount : feed.offers.length,
     categoryCounts,
@@ -624,6 +708,204 @@ export interface SubfeedBatchRunResult {
   blockedByAccessRestriction: boolean;
   retryAfterMs: number | null;
   persistence: BatchPersistenceSummary;
+  /**
+   * Earliest refresh deadline among the retailer's schedulable sub-feeds after this run: now (or
+   * earlier) when work remains, otherwise the first moment a completed sub-feed is due again. Null
+   * when no sub-feed can be scheduled (all blocked or beyond Shopify's pagination limit).
+   */
+  nextDueAt: Date | null;
+  /** True when at least one schedulable sub-feed is still due after this run. */
+  hasDueWork: boolean;
+  responseTooLargeAtMinimum: boolean;
+  /** Collection passes completed at Shopify's pagination depth limit in this run. */
+  depthLimitedPasses: number;
+  /** Due duplicate collections skipped because their leader refreshes the same products. */
+  aliasedSubfeedsSkipped: number;
+}
+
+type SubfeedLike = Pick<
+  CatalogSubfeedCheckpoint,
+  "scanStatus" | "lastError" | "fitsUnder25kLimit" | "lastSyncedAt" | "scanStartedAt" | "updatedAt" |
+  "nextPage" | "pageSize" | "nextCursor"
+> & Partial<Pick<CatalogSubfeedCheckpoint, "createdAt" | "collectionHandle" | "reportedProductsCount">>;
+
+/** Why an INTERRUPTED sub-feed stopped, which decides when it is due again. */
+export type SubfeedInterruption = "DEPTH_LIMIT" | "CLIENT_ERROR" | "RESPONSE_TOO_LARGE" | "RETRYABLE";
+
+/**
+ * Classifies an INTERRUPTED sub-feed. Shopify answers HTTP 400 when a page-number request starts past
+ * its 25,000th product; such a stop at a position beyond the accessible depth for the checkpoint's own
+ * page size is a *complete* pass over every product the platform serves (DEPTH_LIMIT). Any other
+ * HTTP 400 is an unrelated client error (CLIENT_ERROR). Rate limits, timeouts, server errors and
+ * shutdowns are RETRYABLE.
+ */
+export function classifySubfeedInterruption(
+  sf: Pick<SubfeedLike, "lastError" | "nextPage" | "pageSize" | "nextCursor">,
+): SubfeedInterruption {
+  const error = sf.lastError ?? "";
+  if (error.startsWith(RESPONSE_TOO_LARGE_AT_MINIMUM)) return "RESPONSE_TOO_LARGE";
+  if (/^HTTP 400\b/.test(error)) {
+    return sf.nextCursor === null && isBeyondShopifyDepthLimit(sf.nextPage, sf.pageSize) ? "DEPTH_LIMIT" : "CLIENT_ERROR";
+  }
+  return "RETRYABLE";
+}
+
+/** True for a stored checkpoint whose last pass ended at the platform's depth limit (pre-fix rows). */
+export function isDepthLimitInterruption(sf: Pick<SubfeedLike, "scanStatus" | "lastError" | "nextPage" | "pageSize" | "nextCursor">): boolean {
+  return sf.scanStatus === "INTERRUPTED" && classifySubfeedInterruption(sf) === "DEPTH_LIMIT";
+}
+
+function completedPassDeadline(sf: SubfeedLike, intervalMs: number): number {
+  const anchor = sf.scanStartedAt ?? sf.lastSyncedAt;
+  return anchor ? anchor.getTime() + intervalMs : Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * Independent refresh deadline for one sub-feed (epoch ms), or null when it must not be scheduled.
+ *
+ * - A completed pass is due one interval after that pass *started*: its first pages were refreshed
+ *   then, so anchoring on completion would let them exceed the freshness window by the pass length.
+ *   A pass that ended at Shopify's pagination depth limit is a completed pass.
+ * - An unfinished pass (pending, in progress, capped, retryable interruption) is due now.
+ * - An unrelated HTTP 400 is retried once per interval: neither every cycle nor never.
+ * - A feed too large even at the minimum page size is retried after RESPONSE_TOO_LARGE_RETRY_MS.
+ * - Blocked feeds are never scheduled.
+ *
+ * The planner SQL in loadRetailerRefreshCandidates mirrors this; keep them in step.
+ */
+export function subfeedDeadlineMs(sf: SubfeedLike, intervalMs: number, nowMs: number): number | null {
+  if (sf.scanStatus === "BLOCKED") return null;
+  if (sf.scanStatus === "INTERRUPTED") {
+    switch (classifySubfeedInterruption(sf)) {
+      case "DEPTH_LIMIT":
+        return completedPassDeadline(sf, intervalMs);
+      case "CLIENT_ERROR":
+        return (sf.updatedAt?.getTime() ?? 0) + intervalMs;
+      case "RESPONSE_TOO_LARGE":
+        return (sf.updatedAt?.getTime() ?? 0) + RESPONSE_TOO_LARGE_RETRY_MS;
+      case "RETRYABLE":
+        return nowMs;
+    }
+  }
+  if (sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY") return completedPassDeadline(sf, intervalMs);
+  return nowMs;
+}
+
+/** A pass that is part-way through and resumes where it stopped. */
+function isMidPass(sf: SubfeedLike): boolean {
+  if (sf.scanStatus === "IN_PROGRESS" || sf.scanStatus === "CAPPED") return true;
+  return sf.scanStatus === "INTERRUPTED" && classifySubfeedInterruption(sf) === "RETRYABLE" && (sf.nextPage > 1 || sf.nextCursor !== null);
+}
+const MID_PASS_RANK: Record<string, number> = { IN_PROGRESS: 0, CAPPED: 1, INTERRUPTED: 2 };
+
+/** Longest wait counted towards priority; older backlogs do not grow their weight further. */
+const MAX_COUNTED_WAIT_MS = 7 * 24 * 3_600_000;
+
+/**
+ * Products a pass over this sub-feed refreshes: the reported collection size, bounded by the depth
+ * the platform serves. The root head is read up to the depth limit; an unknown size counts as one page.
+ */
+function accessibleProducts(sf: SubfeedLike): number {
+  const reported = sf.reportedProductsCount ?? (sf.collectionHandle === "__root_head__" ? SHOPIFY_PAGINATION_DEPTH_LIMIT : 250);
+  return Math.max(1, Math.min(SHOPIFY_PAGINATION_DEPTH_LIMIT, reported));
+}
+
+/**
+ * Refresh priority of a due sub-feed that is not mid-pass: inventory waiting × time it has waited.
+ * A never-scanned sub-feed has waited since discovery; a completed one since its deadline. Every
+ * due sub-feed's priority grows while it waits, so none is starved, and a small new collection can no
+ * longer hold back a large overdue catalog.
+ */
+export function subfeedPriority(sf: SubfeedLike, deadlineMs: number, nowMs: number): number {
+  const waitingSince = sf.scanStatus === "PENDING"
+    ? (sf.createdAt?.getTime() ?? nowMs - MAX_COUNTED_WAIT_MS)
+    : Number.isFinite(deadlineMs) ? deadlineMs : (sf.createdAt?.getTime() ?? nowMs - MAX_COUNTED_WAIT_MS);
+  // One minute of credit so sub-feeds that became due this instant still rank by size.
+  const waitedMs = Math.min(MAX_COUNTED_WAIT_MS, Math.max(0, nowMs - waitingSince)) + 60_000;
+  return waitedMs * accessibleProducts(sf);
+}
+
+/**
+ * Due sub-feeds in processing order: passes already under way first (finishing a pass bounds how long
+ * its later pages age), then every other due sub-feed by subfeedPriority, highest first. Sub-feeds not
+ * yet due are excluded, so a completed sub-feed never delays a due one.
+ */
+export function orderDueSubfeeds<T extends SubfeedLike>(
+  subfeeds: readonly T[],
+  intervalMs: number,
+  nowMs: number,
+  deadlineOf: (sf: T) => number | null = sf => subfeedDeadlineMs(sf, intervalMs, nowMs),
+): T[] {
+  return subfeeds
+    .map(sf => ({ sf, deadline: deadlineOf(sf) }))
+    .filter((x): x is { sf: T; deadline: number } => x.deadline !== null && x.deadline <= nowMs)
+    .map(x => ({ ...x, midPass: isMidPass(x.sf), priority: subfeedPriority(x.sf, x.deadline, nowMs) }))
+    .sort((a, b) => {
+      if (a.midPass !== b.midPass) return a.midPass ? -1 : 1;
+      if (a.midPass) {
+        const ra = MID_PASS_RANK[a.sf.scanStatus] ?? 9;
+        const rb = MID_PASS_RANK[b.sf.scanStatus] ?? 9;
+        if (ra !== rb) return ra - rb;
+      }
+      if (a.priority !== b.priority) return b.priority - a.priority;
+      return a.deadline - b.deadline;
+    })
+    .map(x => x.sf);
+}
+
+/**
+ * Finds duplicate collections: two or more complete sub-feeds of one retailer whose last passes
+ * returned exactly the same offers on every page, in the same order, at the same page size. Only the
+ * leader (lowest id) is refreshed on schedule; each follower's own deadline moves to
+ * ALIAS_REVERIFY_MS after its last pass, when it is fetched once to confirm it is still a duplicate.
+ * Returns follower id -> leader id.
+ */
+export async function findDuplicateSubfeeds(
+  retailerId: string,
+  subfeeds: readonly CatalogSubfeedCheckpoint[],
+  db: pg.Pool | pg.PoolClient,
+): Promise<Map<string, string>> {
+  const complete = subfeeds.filter(sf =>
+    sf.collectionHandle !== "__root_head__" && sf.scanStatus === "EXHAUSTED" && sf.nextCursor === null);
+  const byShape = new Map<string, CatalogSubfeedCheckpoint[]>();
+  for (const sf of complete) {
+    const key = `${sf.reportedProductsCount ?? "?"}|${sf.pageSize}`;
+    byShape.set(key, [...(byShape.get(key) ?? []), sf]);
+  }
+  const candidates = [...byShape.values()].filter(group => group.length > 1).flat();
+  const aliases = new Map<string, string>();
+  if (candidates.length === 0) return aliases;
+
+  // Fingerprint each candidate's stored pages. A page set counts only when it is contiguous from
+  // page 1 and ends either on the recorded last page or exactly at the depth limit.
+  const { rows } = await db.query<{ catalog_url: string; fingerprint: string | null; pages: number; max_page: number; last_pages: number; empty_pages: number }>(
+    `SELECT catalog_url,
+            md5(string_agg(array_to_string(offer_keys, chr(31)), chr(30) ORDER BY substr(page_key, 6)::int)) AS fingerprint,
+            count(*)::int AS pages,
+            max(substr(page_key, 6)::int) AS max_page,
+            count(*) FILTER (WHERE is_last_page)::int AS last_pages,
+            count(*) FILTER (WHERE coalesce(cardinality(offer_keys), 0) = 0)::int AS empty_pages
+     FROM catalog_checkpoint_pages
+     WHERE retailer_id = $1::bigint AND catalog_url = ANY($2::text[]) AND page_key ~ '^page:[0-9]+$'
+     GROUP BY catalog_url`,
+    [retailerId, candidates.map(sf => sf.endpointUrl)],
+  );
+  const pagesByUrl = new Map(rows.map(r => [r.catalog_url, r]));
+  const groups = new Map<string, CatalogSubfeedCheckpoint[]>();
+  for (const sf of candidates) {
+    const p = pagesByUrl.get(sf.endpointUrl);
+    if (!p?.fingerprint || p.pages !== p.max_page || p.empty_pages > 0) continue;
+    const endsAtDepthLimit = p.last_pages === 0 && p.max_page === shopifyLastAccessiblePage(sf.pageSize);
+    if (p.last_pages > 1 || (p.last_pages === 0 && !endsAtDepthLimit)) continue;
+    const key = `${sf.pageSize}|${p.pages}|${p.fingerprint}`;
+    groups.set(key, [...(groups.get(key) ?? []), sf]);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const [leader, ...followers] = [...group].sort((a, b) => Number(a.id) - Number(b.id));
+    for (const follower of followers) aliases.set(follower.id, leader!.id);
+  }
+  return aliases;
 }
 
 /**
@@ -682,23 +964,32 @@ export async function runShopifyCollectionSubfeedsIngestion(
     subfeeds = await loadCatalogSubfeeds(options.retailerId, options.pool);
   }
 
-  const refreshCutoffMs = Date.now() - options.refreshIntervalHours * 3_600_000;
+  const intervalMs = options.refreshIntervalHours * 3_600_000;
   // Collections stored before the merchandise exclusions grew (toys, puzzles, scents...) are skipped
   // at schedule time too, unless the retailer has no eligible collection to fall back on.
   const isEligibleSubfeed = (sf: (typeof subfeeds)[number]) =>
     sf.collectionHandle === "__root_head__" || isEligibleTcgCollectionFeed(sf.collectionHandle ?? "", sf.collectionTitle ?? "");
   const hasEligibleSubfeed = subfeeds.some(sf => sf.collectionHandle !== "__root_head__" && isEligibleSubfeed(sf));
-  const dueSubfeeds = subfeeds.filter(sf => {
-    if (sf.scanStatus === "BLOCKED") return false;
-    if (hasEligibleSubfeed && !isEligibleSubfeed(sf)) return false;
-    if (sf.scanStatus === "INTERRUPTED" && sf.lastError?.includes("HTTP 400") && !sf.fitsUnder25kLimit) {
-      return false;
-    }
-    if (sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY") {
-      return !sf.lastSyncedAt || sf.lastSyncedAt.getTime() < refreshCutoffMs;
-    }
-    return true;
-  });
+  const schedulable = (sf: (typeof subfeeds)[number]) => !hasEligibleSubfeed || isEligibleSubfeed(sf);
+  // Duplicate collections are refreshed through their leader only (see findDuplicateSubfeeds).
+  const aliases = await findDuplicateSubfeeds(options.retailerId, subfeeds.filter(schedulable), options.pool);
+  const scheduledIds = new Set(subfeeds.filter(schedulable).map(sf => sf.id));
+  const deadlineFor = (atMs: number) => (sf: (typeof subfeeds)[number]): number | null => {
+    const own = subfeedDeadlineMs(sf, intervalMs, atMs);
+    const leaderId = aliases.get(sf.id);
+    if (own === null || leaderId === undefined || !scheduledIds.has(leaderId)) return own;
+    const anchor = sf.scanStartedAt ?? sf.lastSyncedAt;
+    return anchor ? Math.max(own, anchor.getTime() + ALIAS_REVERIFY_MS) : own;
+  };
+  const startMs = Date.now();
+  const dueSubfeeds = orderDueSubfeeds(subfeeds.filter(schedulable), intervalMs, startMs, deadlineFor(startMs));
+  const aliasedSubfeedsSkipped = subfeeds.filter(sf => {
+    if (!scheduledIds.has(sf.id) || !aliases.has(sf.id)) return false;
+    const own = subfeedDeadlineMs(sf, intervalMs, startMs);
+    return own !== null && own <= startMs && !dueSubfeeds.includes(sf);
+  }).length;
+  let responseTooLargeAtMinimum = false;
+  let learnedPageSize: number | null = null;
 
   let processedSubfeeds = 0;
   let pagesFetched = 0;
@@ -708,38 +999,55 @@ export async function runShopifyCollectionSubfeedsIngestion(
   let lastErrorMessage: string | null = null;
   let blockedByAccessRestriction = false;
   let retryAfterMs: number | null = null;
+  let depthLimitedPasses = 0;
 
   for (const sf of dueSubfeeds) {
     if (options.signal?.aborted) break;
 
     // Fence both page commits and the final cursor update when a worker takes over.
-    const claimed = await options.pool.query<{ generation: number }>(
-      `UPDATE catalog_subfeed_checkpoints
-       SET scan_generation = scan_generation + 1
-       WHERE id = $1 AND scan_generation = $2 AND next_page = $3
-         AND next_cursor IS NOT DISTINCT FROM $4 AND scan_status = $5
-       RETURNING scan_generation::int AS generation`,
-      [sf.id, sf.scanGeneration, sf.nextPage, sf.nextCursor, sf.scanStatus],
-    );
-    const generation = claimed.rows[0]?.generation;
-    if (generation === undefined) continue;
     const isRootHead = sf.collectionHandle === "__root_head__";
     const effectiveSubPageSize = Math.min(250, Math.max(1, options.pageSize));
-    const rootPageCap = Math.max(1, Math.floor(25_000 / effectiveSubPageSize));
     const pageSizeChanged =
       (sf.scanStatus === "IN_PROGRESS" || sf.scanStatus === "CAPPED" || sf.scanStatus === "INTERRUPTED") &&
       sf.pageSize !== effectiveSubPageSize;
-    const restartCompleted = pageSizeChanged || sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY";
+    // A pass that ended at the depth limit (stored as INTERRUPTED before this fix) is complete: the
+    // next pass starts again at page 1. So does a retry, one interval later, after an unrelated
+    // HTTP 400: resuming at the rejected page would leave every earlier page unrefreshed forever.
+    const restartCompleted =
+      pageSizeChanged || sf.scanStatus === "EXHAUSTED" || sf.scanStatus === "EMPTY" ||
+      (sf.scanStatus === "INTERRUPTED" && classifySubfeedInterruption(sf) !== "RETRYABLE" &&
+        classifySubfeedInterruption(sf) !== "RESPONSE_TOO_LARGE");
     const startPage = restartCompleted ? 1 : sf.nextPage;
     const startCursor = restartCompleted ? null : sf.nextCursor;
-    const existingPageEtags = pageSizeChanged
+    // Claiming fences concurrent workers (generation) and, for a pass starting at page 1, records
+    // the pass start that anchors this sub-feed's next deadline.
+    const claimed = await options.pool.query<{ generation: number }>(
+      `UPDATE catalog_subfeed_checkpoints
+       SET scan_generation = scan_generation + 1,
+           scan_started_at = CASE WHEN $6 THEN clock_timestamp() ELSE scan_started_at END
+       WHERE id = $1 AND scan_generation = $2 AND next_page = $3
+         AND next_cursor IS NOT DISTINCT FROM $4 AND scan_status = $5
+       RETURNING scan_generation::int AS generation`,
+      [sf.id, sf.scanGeneration, sf.nextPage, sf.nextCursor, sf.scanStatus, startPage === 1 && startCursor === null],
+    );
+    const generation = claimed.rows[0]?.generation;
+    if (generation === undefined) continue;
+    let validatorsInvalidated = false;
+    // A new collection pass at a different page size than its stored pages describe: never send
+    // those validators (they describe other product ranges); each fetched page overwrites its record.
+    const collectionResized = !isRootHead && restartCompleted && sf.pageSize !== effectiveSubPageSize;
+    const existingPageEtags = pageSizeChanged || collectionResized
       ? {}
       : await loadCheckpointPageEtags(options.retailerId, sf.endpointUrl, options.pool);
     const seedProductIds = restartCompleted ? [] : sf.boundaryProductIds;
     let latestBoundaryIds = [...seedProductIds];
 
-    const subfeedMaxPages = isRootHead
-      ? Math.min(Math.max(1, rootPageCap - startPage + 1), options.maxPagesPerSubfeed)
+    // Page-number pagination stops at the last page inside Shopify's depth limit for the page size
+    // in use, so a request that can only be rejected with HTTP 400 is never sent. Cursor pagination
+    // has no such limit.
+    const pageNumberPaging = isRootHead || startCursor === null;
+    const subfeedMaxPages = pageNumberPaging
+      ? Math.min(Math.max(1, shopifyLastAccessiblePage(effectiveSubPageSize) - startPage + 1), options.maxPagesPerSubfeed)
       : options.maxPagesPerSubfeed;
 
     const feedRes = await shopify.ingestFeed(entry, {
@@ -764,6 +1072,14 @@ export async function runShopifyCollectionSubfeedsIngestion(
         let discard = false;
         try {
           await client.query("BEGIN");
+          const batchPageSize = batch.pageSize ?? effectiveSubPageSize;
+          const invalidate = batchPageSize !== effectiveSubPageSize && !validatorsInvalidated;
+          if (invalidate) {
+            await client.query(
+              `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+              [options.retailerId, sf.endpointUrl],
+            );
+          }
           const scheduledAt = new Date(Date.now() - 10 - batch.pageNumber);
           const job = await createScrapeJob(
             { retailerId: options.retailerId, targetUrl: batch.requestUrl, scheduledAt },
@@ -800,7 +1116,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
               endpointUrl: sf.endpointUrl,
               scanStatus: pageStatus,
               nextPage: batch.hasMorePages ? batch.pageNumber + 1 : batch.pageNumber,
-              pageSize: Math.min(250, Math.max(1, options.pageSize)),
+              pageSize: batchPageSize,
               nextCursor: batch.nextCursor,
               pagesFetchedDelta: 1,
               rawProductsDelta: batch.rawProductsCount,
@@ -822,6 +1138,7 @@ export async function runShopifyCollectionSubfeedsIngestion(
           );
           await finalizeScrapeJob(claim, client);
           await client.query("COMMIT");
+          if (invalidate) validatorsInvalidated = true;
           mergePersistenceSummary(persistence, batchSummary);
         } catch (error) {
           await client.query("ROLLBACK").catch(() => { discard = true; });
@@ -836,15 +1153,35 @@ export async function runShopifyCollectionSubfeedsIngestion(
     pagesFetched += feedRes.pagesFetched;
     notModifiedPages += feedRes.notModifiedPages;
 
+    // A pass that reached the last accessible page is complete. Also accept the platform's own
+    // HTTP 400 at a position beyond the depth limit (e.g. a store with a slightly lower limit).
+    const beyondDepth = (feedRes.nextCursor === null || isRootHead) &&
+      isBeyondShopifyDepthLimit(feedRes.nextPage, feedRes.effectivePageSize);
+    const depthLimitCompleted =
+      !feedRes.blockedByAccessRestriction &&
+      feedRes.errorCode !== "BUDGET_EXCEEDED" &&
+      beyondDepth &&
+      (feedRes.paginationStatus === "CAPPED" ||
+        (feedRes.paginationStatus === "INTERRUPTED" && feedRes.errorCode === "HTTP" && /^HTTP 400\b/.test(feedRes.errorMessage ?? "")));
     const rootCompleted =
       isRootHead &&
       !feedRes.blockedByAccessRestriction &&
       feedRes.errorCode !== "BUDGET_EXCEEDED" &&
-      (feedRes.paginationStatus === "EXHAUSTED" ||
-        (feedRes.paginationStatus === "CAPPED" && feedRes.nextPage > rootPageCap));
+      (feedRes.paginationStatus === "EXHAUSTED" || depthLimitCompleted);
+    const passCompleted = rootCompleted || depthLimitCompleted;
+    if (feedRes.responseTooLargeAtMinimum) responseTooLargeAtMinimum = true;
+    if ((feedRes.pageSizeReductions ?? 0) > 0 && !feedRes.responseTooLargeAtMinimum) {
+      learnedPageSize = Math.min(learnedPageSize ?? 250, feedRes.effectivePageSize);
+    }
+    if (feedRes.effectivePageSize !== effectiveSubPageSize && !validatorsInvalidated) {
+      await options.pool.query(
+        `DELETE FROM catalog_checkpoint_pages WHERE retailer_id = $1::bigint AND catalog_url = $2`,
+        [options.retailerId, sf.endpointUrl],
+      );
+    }
     const finalSubStatus = feedRes.blockedByAccessRestriction
       ? "BLOCKED"
-      : rootCompleted
+      : passCompleted
         ? "EXHAUSTED"
         : feedRes.errorCode === "BUDGET_EXCEEDED"
           ? "CAPPED"
@@ -856,19 +1193,27 @@ export async function runShopifyCollectionSubfeedsIngestion(
         retailerId: options.retailerId,
         endpointUrl: sf.endpointUrl,
         scanStatus: finalSubStatus,
-        nextPage: rootCompleted ? 1 : feedRes.nextPage,
+        nextPage: passCompleted ? 1 : feedRes.nextPage,
         pageSize: feedRes.effectivePageSize,
-        nextCursor: rootCompleted ? null : feedRes.nextCursor,
+        nextCursor: passCompleted ? null : feedRes.nextCursor,
         pagesFetchedDelta: 0,
         rawProductsDelta: 0,
         uniqueOffersDelta: 0,
         boundaryProductIds: latestBoundaryIds,
-        lastError: feedRes.errorMessage,
+        lastError: feedRes.responseTooLargeAtMinimum
+          ? `${RESPONSE_TOO_LARGE_AT_MINIMUM}: ${feedRes.errorMessage ?? "response exceeds size limit"}`
+          : depthLimitCompleted && !isRootHead
+            ? `${DEPTH_LIMIT_REACHED}: pass covered pages 1-${feedRes.nextPage - 1} at ${feedRes.effectivePageSize} per page ` +
+              `(${(feedRes.nextPage - 1) * feedRes.effectivePageSize} products); later products are kept unchanged`
+            : passCompleted
+              ? null
+              : feedRes.errorMessage,
         completed: finalSubStatus === "EXHAUSTED" || finalSubStatus === "EMPTY",
       },
       options.pool,
     );
 
+    if (depthLimitCompleted && !isRootHead) depthLimitedPasses++;
     if (feedRes.blockedByAccessRestriction) {
       blockedByAccessRestriction = true;
       lastErrorCode = feedRes.errorCode ?? "ANTI_BOT_BLOCKED";
@@ -888,7 +1233,25 @@ export async function runShopifyCollectionSubfeedsIngestion(
     }
   }
 
+  if (learnedPageSize !== null || responseTooLargeAtMinimum) {
+    await options.pool.query(
+      `UPDATE retailers
+       SET max_response_page_size = CASE WHEN $2::int IS NULL THEN max_response_page_size
+                                         ELSE LEAST(COALESCE(max_response_page_size, 250), $2::int) END,
+           response_size_unsupported_at = CASE WHEN $3 THEN clock_timestamp() ELSE response_size_unsupported_at END,
+           updated_at = clock_timestamp()
+       WHERE id = $1::bigint`,
+      [options.retailerId, learnedPageSize, responseTooLargeAtMinimum],
+    );
+  }
+
   const latestSubfeeds = await loadCatalogSubfeeds(options.retailerId, options.pool);
+  const afterMs = Date.now();
+  const deadlines = latestSubfeeds
+    .filter(schedulable)
+    .map(deadlineFor(afterMs))
+    .filter((d): d is number => d !== null);
+  const nextDueMs = deadlines.length > 0 ? Math.min(...deadlines) : null;
   const remainingPendingSubfeeds = latestSubfeeds.filter(
     sf => sf.scanStatus === "PENDING" || sf.scanStatus === "IN_PROGRESS" || sf.scanStatus === "CAPPED",
   ).length;
@@ -911,5 +1274,10 @@ export async function runShopifyCollectionSubfeedsIngestion(
     blockedByAccessRestriction,
     retryAfterMs,
     persistence,
+    nextDueAt: nextDueMs === null ? null : new Date(Math.max(0, Number.isFinite(nextDueMs) ? nextDueMs : 0)),
+    hasDueWork: nextDueMs !== null && nextDueMs <= afterMs,
+    responseTooLargeAtMinimum,
+    depthLimitedPasses,
+    aliasedSubfeedsSkipped,
   };
 }

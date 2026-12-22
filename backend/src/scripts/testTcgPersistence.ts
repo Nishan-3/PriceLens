@@ -10,6 +10,11 @@ import pg from "pg";
 import { importRetailerDirectoryToDb, loadRetailerDirectory } from "../ingestion/retailerDirectory.js";
 import { ShopifyAdapter } from "../ingestion/shopifyAdapter.js";
 import { runRetailerCatalogIngestion, runShopifyCollectionSubfeedsIngestion } from "../ingestion/tcgCatalogRunner.js";
+import {
+  applyPlaceholderRemediation,
+  planPlaceholderRemediation,
+  rollbackPlaceholderRemediation,
+} from "./remediatePlaceholderListings.js";
 import { PoliteHttpClient } from "../ingestion/tcgHttpClient.js";
 import { normalizeShopifyProduct, type ShopifyProductInput } from "../normalizers/tcgNormalizer.js";
 import { findLatestPricesByListingIds, findPriceHistoryByListingId } from "../repositories/priceHistoryRepository.js";
@@ -137,6 +142,9 @@ try {
   applySqlFile(psql, baseUrl, schema, "migrations/012_checkpoint_pages_subfeeds_and_safeguards.sql");
 
   applySqlFile(psql, baseUrl, schema, "migrations/013_serialize_market_rollup_refresh.sql");
+  // Code from 016 on requires its columns (scan deadlines, learned page size, placeholder registry).
+  applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
 
   const { rows: preservedRows } = await pool.query<{ listing_domain: string; game: string | null; product_category: string | null }>(
     `SELECT listing_domain, game, product_category FROM listings ORDER BY listing_domain`,
@@ -714,6 +722,93 @@ try {
   }
   console.log("PASS two overlapping listing transactions preserve the product rollup");
 
+  // Confirmed source placeholders are quarantined at write time; the raw observation is kept.
+  await pool.query(
+    `INSERT INTO retailer_price_placeholders (retailer_id, currency, price_cents, reason, evidence)
+     VALUES ($1::bigint, 'USD', 999999900, 'test placeholder', 'test') ON CONFLICT DO NOTHING`, [baxterRetailer.id],
+  );
+  const placeholderJobs = await Promise.all([1, 2].map(n => createScrapeJob({
+    retailerId: baxterRetailer.id, targetUrl: endpointUrl + "/placeholder", scheduledAt: new Date(1700000100000 + n),
+  }, pool)));
+  const usRollupFor = async (listingId: string) => (await pool.query(
+    `SELECT coalesce(m.us_active_offer_count,0) AS actual,
+            (SELECT count(*)::int FROM listings l JOIN retailers r ON r.id=l.retailer_id
+             JOIN tcg_item_variants v ON v.variant_id=l.variant_id WHERE v.product_id=t.product_id
+             AND r.country_code='US' AND r.is_active AND l.is_active AND l.match_status='MATCH'
+             AND l.latest_currency='USD' AND l.listing_domain='TCG') AS expected
+     FROM listings src JOIN tcg_item_variants t ON t.variant_id=src.variant_id
+     LEFT JOIN tcg_item_market_rollups m ON m.product_id=t.product_id WHERE src.id=$1`, [listingId],
+  )).rows[0];
+  const placeholderWrite = await persistTcgOfferBatchInTransaction({
+    retailerId: baxterRetailer.id, scrapeJobId: placeholderJobs[0]!.id, catalogScope: endpointUrl + "/root",
+    scanGeneration: 9, checkedAt: "2026-12-17T12:00:00Z",
+    offers: [{ ...latest, extractedAt: "2026-12-17T12:00:00Z", priceCents: 999_999_900 }],
+  }, pool);
+  assert.equal(placeholderWrite.listingsUpserted, 1);
+  const quarantined = (await pool.query(
+    `SELECT is_active, latest_price_cents FROM listings WHERE retailer_id=$1 AND offer_key=$2`,
+    [baxterRetailer.id, latest.offerKey],
+  )).rows[0];
+  assert.equal(quarantined.is_active, false, "a confirmed placeholder never becomes a public offer");
+  assert.equal(Number(quarantined.latest_price_cents), 999_999_900, "the raw observed value is preserved");
+  const quarantinedId = (await pool.query(
+    `SELECT id FROM listings WHERE retailer_id=$1 AND offer_key=$2`, [baxterRetailer.id, latest.offerKey],
+  )).rows[0].id;
+  const rollupQ = await usRollupFor(quarantinedId);
+  assert.equal(rollupQ.actual, rollupQ.expected, "rollups exclude the quarantined offer");
+  const evidence = await pool.query(
+    `SELECT count(*)::int AS n FROM price_history WHERE listing_id=$1 AND price_cents=999999900`, [quarantinedId],
+  );
+  assert.equal(evidence.rows[0].n, 1, "raw evidence is recorded");
+  await persistTcgOfferBatchInTransaction({
+    retailerId: baxterRetailer.id, scrapeJobId: placeholderJobs[1]!.id, catalogScope: endpointUrl + "/root",
+    scanGeneration: 10, checkedAt: "2026-12-17T13:00:00Z",
+    offers: [{ ...latest, extractedAt: "2026-12-17T13:00:00Z", priceCents: 4400 }],
+  }, pool);
+  const restored = (await pool.query(`SELECT is_active FROM listings WHERE id=$1`, [quarantinedId])).rows[0];
+  assert.equal(restored.is_active, true, "a real price re-activates the offer");
+  const rollupR = await usRollupFor(quarantinedId);
+  assert.equal(rollupR.actual, rollupR.expected);
+  console.log("PASS confirmed source placeholders are quarantined at write time with raw evidence preserved");
+
+  // Pre-016 rows: a listing already active at a placeholder is quarantined only by the ledgered,
+  // reversible remediation; history is untouched and the run reverts exactly.
+  // The 016 guard refuses this activation from every writer...
+  await pool.query(`UPDATE listings SET latest_price_cents=999999900 WHERE id=$1`, [quarantinedId]);
+  await pool.query(`UPDATE listings SET is_active=TRUE WHERE id=$1`, [quarantinedId]);
+  assert.equal((await pool.query(`SELECT is_active FROM listings WHERE id=$1`, [quarantinedId])).rows[0].is_active, false,
+    "the database guard keeps a placeholder-priced listing inactive whatever the writer");
+  // ...so a pre-016 legacy row can only be simulated with the explicit transaction-local bypass.
+  const legacy = await pool.connect();
+  try {
+    await legacy.query("BEGIN");
+    await legacy.query("SET LOCAL pricelens.allow_placeholder_activation = 'on'");
+    await legacy.query(`UPDATE listings SET is_active=TRUE WHERE id=$1`, [quarantinedId]);
+    await legacy.query("COMMIT");
+  } finally {
+    legacy.release();
+  }
+  const placeholderHistoryBefore = await findPriceHistoryByListingId(quarantinedId, pool);
+  const plan = await planPlaceholderRemediation(pool);
+  assert.deepEqual(plan.map(p => [p.priceCents, p.listings]), [[999_999_900, 1]]);
+  await assert.rejects(applyPlaceholderRemediation(pool, 2), /Expected 2 listings but found 1/);
+  assert.equal((await pool.query(`SELECT is_active FROM listings WHERE id=$1`, [quarantinedId])).rows[0].is_active, true);
+  const run = await applyPlaceholderRemediation(pool, 1);
+  assert.equal(run.deactivated, 1);
+  assert.equal((await pool.query(`SELECT is_active FROM listings WHERE id=$1`, [quarantinedId])).rows[0].is_active, false);
+  assert.equal((await planPlaceholderRemediation(pool)).length, 0, "re-running finds nothing: idempotent");
+  const rollupAfterRun = await usRollupFor(quarantinedId);
+  assert.equal(rollupAfterRun.actual, rollupAfterRun.expected);
+  assert.deepEqual(await findPriceHistoryByListingId(quarantinedId, pool), placeholderHistoryBefore, "price history is never modified");
+  const reverted = await rollbackPlaceholderRemediation(pool, run.runId);
+  assert.deepEqual(reverted, { restored: 1, leftUnchanged: 0 });
+  assert.equal((await pool.query(`SELECT is_active FROM listings WHERE id=$1`, [quarantinedId])).rows[0].is_active, true);
+  const rerun = await applyPlaceholderRemediation(pool, 1);
+  await pool.query(`UPDATE listings SET latest_price_cents=4400, is_active=TRUE WHERE id=$1`, [quarantinedId]);
+  assert.deepEqual(await rollbackPlaceholderRemediation(pool, rerun.runId), { restored: 0, leftUnchanged: 1 },
+    "a listing re-observed since the run keeps its newer state");
+  console.log("PASS ledgered placeholder remediation is exact, idempotent and reversible without touching history");
+
   // 5. Conditional ETags must clear when the target scope has 0 listings in DB.
   const allCheckpoints = await loadAllCatalogCheckpoints(pool);
   assert.ok(allCheckpoints.has(baxterRetailer.id));
@@ -870,6 +965,40 @@ try {
   applySqlFile(psql, baseUrl, schema, "migrations/015_listings_autovacuum.sql");
   assert.ok((await listingsOptions())?.includes("autovacuum_vacuum_threshold=10000"));
   console.log("PASS migration 015 sets, resets and re-applies listings autovacuum thresholds");
+
+  // 016 is additive: up, down (exact 015 schema), up again; the CardsHQ registry seed is idempotent.
+  const columnExists = async (table: string, column: string) => (await pool.query(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`,
+    [table, column],
+  )).rowCount === 1;
+  applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
+  assert.ok(await columnExists("catalog_subfeed_checkpoints", "scan_started_at"));
+  assert.ok(await columnExists("retailers", "max_response_page_size"));
+  applySqlFile(psql, baseUrl, schema, "migrations/rollback/016_refresh_deadlines_page_size_and_price_placeholders.down.sql");
+  assert.equal(await columnExists("retailers", "max_response_page_size"), false);
+  assert.equal(await columnExists("catalog_subfeed_checkpoints", "scan_started_at"), false);
+  assert.equal((await pool.query(`SELECT to_regclass('retailer_price_placeholders') AS t`)).rows[0].t, null);
+  applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/016_refresh_deadlines_page_size_and_price_placeholders.sql");
+  assert.ok(await columnExists("catalog_subfeed_checkpoints", "scan_started_at"));
+  console.log("PASS migration 016 applies, rolls back to the 015 schema and re-applies idempotently");
+
+  // 017 is additive: up (already applied), down (exact 016 schema), up twice.
+  assert.ok(await columnExists("retailers", "rate_limited_until"));
+  const retailerColumnsWith017 = (await pool.query(
+    `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'retailers'`,
+  )).rows[0].n;
+  applySqlFile(psql, baseUrl, schema, "migrations/rollback/017_rate_limit_cooldowns.down.sql");
+  assert.equal(await columnExists("retailers", "rate_limited_until"), false);
+  assert.equal(await columnExists("retailers", "rate_limit_strikes"), false);
+  assert.equal((await pool.query(`SELECT to_regclass('rate_limit_events') AS t`)).rows[0].t, null);
+  assert.equal((await pool.query(`SELECT to_regclass('platform_rate_limit_cooldowns') AS t`)).rows[0].t, null);
+  applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
+  applySqlFile(psql, baseUrl, schema, "migrations/017_rate_limit_cooldowns.sql");
+  assert.equal((await pool.query(
+    `SELECT count(*)::int AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'retailers'`,
+  )).rows[0].n, retailerColumnsWith017);
+  console.log("PASS migration 017 applies, rolls back to the 016 schema and re-applies idempotently");
 
   const post014Batch = await persistTcgOfferBatchInTransaction(
     {

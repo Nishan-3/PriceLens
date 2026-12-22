@@ -102,6 +102,8 @@ try {
           requestsSent: sum(r => r.requestsSent), failedRequests: sum(r => r.failedRequests), http304: sum(r => r.http304Count),
           offersProcessed: sum(r => r.offersProcessed), priceHistoryWritten: sum(r => r.priceHistoryWritten),
           unchangedSnapshotsSkipped: sum(r => r.unchangedSnapshotsSkipped), jobErrorCodes: errorCodes,
+          deferredByCooldown: summary.deferredByCooldown, rateLimitedHeldBack: summary.rateLimitedRetailersHeldBack,
+          platformCooldowns: summary.platformCooldowns,
           rssMb: Math.round(process.memoryUsage().rss / 1048576), cpuSeconds: Math.round(process.cpuUsage().user / 1e6),
           ...snapshot,
         }));

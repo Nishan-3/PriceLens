@@ -107,6 +107,11 @@ export interface UpdateCheckpointInput {
   resumedMidScan?: boolean;
   resumeStartPage?: number | null;
   completed?: boolean;
+  /**
+   * Page size that `nextPage` is expressed in. Set when the adapter changed page size mid-scan so the
+   * checkpoint's page_size and next_page always describe the same product offset.
+   */
+  pageSize?: number;
 }
 
 export type SubfeedScanStatus =
@@ -137,6 +142,11 @@ export interface CatalogSubfeedCheckpoint {
   boundaryProductIds: string[];
   lastError: string | null;
   lastSyncedAt: Date | null;
+  /** When the current (or last completed) pass started at page 1; null before migration 016 data. */
+  scanStartedAt: Date | null;
+  updatedAt: Date | null;
+  /** When the sub-feed was discovered: a never-scanned sub-feed has been waiting since then. */
+  createdAt: Date | null;
 }
 
 export interface CachedRetailerDiscovery {
@@ -426,6 +436,30 @@ async function getOrCreateTcgItemAndVariant(
 /**
  * Legacy single-offer persistence (used by 003 tests and offline baseline comparison).
  */
+/** Key for a retailer placeholder price: currency and exact minor-unit amount. */
+export function placeholderPriceKey(currency: string | null | undefined, priceCents: number): string {
+  return `${(currency ?? "").toUpperCase()}:${priceCents}`;
+}
+
+/**
+ * Confirmed source-specific placeholder prices for one retailer (migration 016). An offer at one of
+ * these exact values is persisted for evidence but kept inactive, exactly like a zero price, so it
+ * never reaches search, offers, rollups or comparisons. Schemas without the registry have none.
+ */
+export async function loadRetailerPricePlaceholders(retailerId: string, db: QueryExecutor): Promise<Set<string>> {
+  if (!(await hasOptionalTable("retailer_price_placeholders", db))) return new Set();
+  const { rows } = await db.query<{ currency: string; price_cents: string }>(
+    `SELECT currency, price_cents::text AS price_cents FROM retailer_price_placeholders WHERE retailer_id = $1::bigint`,
+    [retailerId],
+  );
+  return new Set(rows.map(r => placeholderPriceKey(r.currency, Number(r.price_cents))));
+}
+
+/** A price may become an active, public price only if it is positive and not a known placeholder. */
+export function isPublishablePrice(priceCents: number, currency: string | null | undefined, placeholders: ReadonlySet<string>): boolean {
+  return Number.isSafeInteger(priceCents) && priceCents > 0 && !placeholders.has(placeholderPriceKey(currency, priceCents));
+}
+
 export async function persistTcgOfferInTransaction(
   claim: ScrapeJob,
   offer: TcgOffer,
@@ -444,7 +478,8 @@ export async function persistTcgOfferInTransaction(
 
   const directUrl = offer.variantUrl ?? offer.productUrl;
   const cardCondition = resolveCardConditionForDb(offer);
-  const isActive = !isAccessoryOrUnknown && offer.priceCents > 0;
+  const placeholders = await loadRetailerPricePlaceholders(claim.retailerId, db);
+  const isActive = !isAccessoryOrUnknown && isPublishablePrice(offer.priceCents, offer.currency, placeholders);
   const matchStatus = canMatch && resolved ? "MATCH" : "PENDING";
 
   const { rows: listingRows } = await db.query<{ id: string }>(
@@ -992,6 +1027,7 @@ export async function updateCatalogCheckpointInTransaction(
          resumed_mid_scan = COALESCE($11, resumed_mid_scan),
          resume_start_page = CASE WHEN $12::int IS NULL THEN resume_start_page ELSE $12::int END,
          completed_at = CASE WHEN $13 THEN clock_timestamp() ELSE completed_at END,
+         page_size = COALESCE($14::int, page_size),
          updated_at = clock_timestamp()
      WHERE retailer_id = $1::bigint`,
     [
@@ -1008,6 +1044,7 @@ export async function updateCatalogCheckpointInTransaction(
       input.resumedMidScan ?? null,
       input.resumeStartPage ?? null,
       Boolean(input.completed),
+      input.pageSize ?? null,
     ],
   );
 }
@@ -1077,7 +1114,10 @@ export async function upsertCatalogSubfeeds(
                unique_offers_seen::int AS "uniqueOffersSeen",
                boundary_product_ids AS "boundaryProductIds",
                last_error AS "lastError",
-               last_synced_at AS "lastSyncedAt"`,
+               last_synced_at AS "lastSyncedAt",
+               scan_started_at AS "scanStartedAt",
+               updated_at AS "updatedAt",
+               created_at AS "createdAt"`,
     [retailerId, payload],
   );
   return rows;
@@ -1108,7 +1148,10 @@ export async function loadCatalogSubfeeds(
             unique_offers_seen::int AS "uniqueOffersSeen",
             boundary_product_ids AS "boundaryProductIds",
             last_error AS "lastError",
-            last_synced_at AS "lastSyncedAt"
+            last_synced_at AS "lastSyncedAt",
+            scan_started_at AS "scanStartedAt",
+            updated_at AS "updatedAt",
+            created_at AS "createdAt"
      FROM catalog_subfeed_checkpoints
      WHERE retailer_id = $1::bigint
      ORDER BY CASE
@@ -1643,6 +1686,8 @@ export async function persistTcgOfferBatchInTransaction(
     return { offer, isExcluded, unresolvedReasons, canMatch };
   });
 
+  const placeholders = await loadRetailerPricePlaceholders(input.retailerId, db);
+  summary.dbStatements++;
   const matchableOffers = classified.filter(c => c.canMatch).map(c => c.offer);
   const { itemIds, variantIds, statements } = await batchResolveTcgItemsAndVariants(matchableOffers, db);
   summary.dbStatements += statements;
@@ -1707,7 +1752,7 @@ export async function persistTcgOfferBatchInTransaction(
       url: offer.variantUrl ?? offer.productUrl,
       imageUrl: offer.imageUrl,
       matchStatus: canMatch && variantId ? "MATCH" : "PENDING",
-      isActive: !isExcluded && offer.priceCents > 0,
+      isActive: !isExcluded && isPublishablePrice(offer.priceCents, offer.currency, placeholders),
       extractedAt: offer.extractedAt,
       priceCents: offer.priceCents,
       shippingCents: offer.shippingCents,

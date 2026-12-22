@@ -14,7 +14,51 @@ import {
 } from "./tcgHttpClient.js";
 
 /** Page size the adapter falls back to after a server rejects a full page; the only learned page size. */
+/**
+ * Shopify's storefront products.json rejects page-number requests past its 25,000th product
+ * (HTTP 400). Cursor (page_info) pagination is not subject to this depth limit.
+ */
+export const SHOPIFY_PAGINATION_DEPTH_LIMIT = 25_000;
+
+/** Last page number whose products all lie inside the accessible depth at this page size. */
+export function shopifyLastAccessiblePage(pageSize: number): number {
+  return Math.max(1, Math.floor(SHOPIFY_PAGINATION_DEPTH_LIMIT / Math.max(1, Math.floor(pageSize))));
+}
+
+/** True when a page-number position lies beyond the accessible depth at its own page size. */
+export function isBeyondShopifyDepthLimit(nextPage: number, pageSize: number): boolean {
+  return nextPage > shopifyLastAccessiblePage(pageSize);
+}
+
 export const SHOPIFY_STEP_DOWN_PAGE_SIZE = 100;
+
+/**
+ * Page sizes tried, in order, after a response exceeds the HTTP client's byte limit. Each size
+ * divides the one before it, so a numbered-page position maps exactly onto the smaller size: no
+ * product is skipped and none is fetched twice. The last entry is the smallest size attempted.
+ */
+export const RESPONSE_SIZE_PAGE_LADDER: readonly number[] = [250, 125, 25, 5];
+export const MIN_RESPONSE_PAGE_SIZE = RESPONSE_SIZE_PAGE_LADDER[RESPONSE_SIZE_PAGE_LADDER.length - 1]!;
+
+/** Next smaller ladder size below `current`, or null when `current` is already at the minimum. */
+export function nextSmallerResponsePageSize(current: number): number | null {
+  return RESPONSE_SIZE_PAGE_LADDER.find(size => size < current) ?? null;
+}
+
+/**
+ * First page at `newSize` that contains the product at the start of `page` at `oldSize`. Exact
+ * when oldSize is a multiple of newSize (the ladder); otherwise it starts earlier, never later, so
+ * a few products may be re-read (offers are idempotent by offer key) but none is skipped.
+ */
+export function rebasePageNumber(page: number, oldSize: number, newSize: number): number {
+  return Math.floor(((Math.max(1, page) - 1) * oldSize) / newSize) + 1;
+}
+
+function withPageLimit(url: string, limit: number): string {
+  const parsed = new URL(url);
+  parsed.searchParams.set("limit", String(limit));
+  return parsed.href;
+}
 
 export type PaginationStatus = "EXHAUSTED" | "CAPPED" | "INTERRUPTED" | "EMPTY";
 
@@ -40,6 +84,11 @@ export interface ShopifyPageBatch {
   repeatedPageDetected: boolean;
   hasMorePages: boolean;
   offers: TcgOffer[];
+  /**
+   * Page size this page was fetched at; pageNumber and the next page are in these units. Set by the
+   * Shopify adapter; other adapters omit it and their runs keep the requested size.
+   */
+  pageSize?: number;
 }
 
 export interface ShopifyIngestOptions {
@@ -78,6 +127,10 @@ export interface ShopifyPageResult {
   retryAfterMs?: number | null;
   blockedByAccessRestriction: boolean;
   offers: TcgOffer[];
+  /** Times the page size was reduced in this run because a response exceeded the byte limit. */
+  pageSizeReductions?: number;
+  /** True when a response exceeded the byte limit even at MIN_RESPONSE_PAGE_SIZE. */
+  responseTooLargeAtMinimum?: boolean;
 }
 
 function buildPagedUrl(baseEndpoint: string, page: number, limit: number): string {
@@ -178,6 +231,8 @@ export class ShopifyAdapter {
     let currentCursor: string | null = options.startCursor ?? null;
     let currentPage = startPage;
     let stepDownTried = false;
+    let pageSizeReductions = 0;
+    let responseTooLargeAtMinimum = false;
 
     for (let fetched = 0; fetched < maxPages; fetched++) {
       if (options.signal?.aborted) {
@@ -232,6 +287,7 @@ export class ShopifyAdapter {
               repeatedPageDetected: false,
               hasMorePages,
               offers: [],
+              pageSize,
             });
           }
 
@@ -267,6 +323,7 @@ export class ShopifyAdapter {
               repeatedPageDetected: false,
               hasMorePages: false,
               offers: [],
+              pageSize,
             });
           }
           break;
@@ -356,6 +413,7 @@ export class ShopifyAdapter {
             repeatedPageDetected: false,
             hasMorePages,
             offers: pageOffers,
+            pageSize,
           });
         }
 
@@ -376,6 +434,27 @@ export class ShopifyAdapter {
 
         paginationStatus = fetched + 1 === maxPages ? "CAPPED" : "EXHAUSTED";
       } catch (error) {
+        // Oversized response: retry the same position at the next smaller page size. Bounded by the
+        // ladder length (and by the request budget, which counts every attempt). The response size
+        // limit itself is never relaxed.
+        if (error instanceof TcgHttpError && error.code === "BODY_TOO_LARGE" && !options.signal?.aborted) {
+          const smaller = nextSmallerResponsePageSize(pageSize);
+          if (smaller !== null) {
+            if (currentCursor) {
+              currentCursor = withPageLimit(currentCursor, smaller);
+            } else {
+              currentPage = rebasePageNumber(currentPage, pageSize, smaller);
+            }
+            pageSize = smaller;
+            pageSizeReductions++;
+            // Validators and cached offer keys were recorded at the old size and describe different
+            // product ranges; never send or trust them at the new size.
+            for (const key of Object.keys(pageEtags)) delete pageEtags[key];
+            fetched--;
+            continue;
+          }
+          responseTooLargeAtMinimum = true;
+        }
         if (
           !stepDownTried &&
           startPage === 1 && !currentCursor && Object.keys(pageEtags).length === 0 &&
@@ -421,6 +500,8 @@ export class ShopifyAdapter {
       retryAfterMs,
       blockedByAccessRestriction,
       offers: [...offersByKey.values()],
+      pageSizeReductions,
+      responseTooLargeAtMinimum,
     };
   }
 }

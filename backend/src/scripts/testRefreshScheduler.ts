@@ -21,9 +21,15 @@ const {
   configureRetailerRefreshPolicy,
   effectiveRefreshPageSize,
   loadRetailerRefreshCandidates,
+  responseTooLargePauseHours,
   runAutomatedRefreshScheduler,
   runPriceRefreshCycle,
+  SUBFEED_DUE_SQL,
+  maybeStartPlatformCooldown,
 } = await import("../services/priceRefreshScheduler.js");
+const { ShopifyAdapter } = await import("../ingestion/shopifyAdapter.js");
+const { runShopifyCollectionSubfeedsIngestion, subfeedDeadlineMs, DEPTH_LIMIT_REACHED } = await import("../ingestion/tcgCatalogRunner.js");
+const { loadCatalogSubfeeds } = await import("../services/tcgPersistenceService.js");
 
 async function setupIsolatedSchema(): Promise<void> {
   await pool.query(`CREATE SCHEMA ${schema}`);
@@ -111,6 +117,15 @@ async function setupIsolatedSchema(): Promise<void> {
       CONSTRAINT uq_catalog_subfeed_retailer_endpoint UNIQUE (retailer_id, endpoint_url),
       FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
     );
+    CREATE TABLE ${schema}.platform_rate_limit_cooldowns (
+      LIKE public.platform_rate_limit_cooldowns INCLUDING ALL
+    );
+    CREATE TABLE ${schema}.rate_limit_events (
+      LIKE public.rate_limit_events INCLUDING ALL EXCLUDING INDEXES,
+      PRIMARY KEY (id),
+      FOREIGN KEY (retailer_id) REFERENCES ${schema}.retailers(id) ON DELETE CASCADE
+    );
+    CREATE INDEX ON ${schema}.rate_limit_events (platform, observed_at DESC);
   `);
 }
 
@@ -633,8 +648,545 @@ async function runTests(): Promise<void> {
   void j2;
 }
 
+// ---- Independent sub-feed deadlines, response-size adaptation and unsupported backoff ----
+interface FetchLog { url: string }
+function cardProduct(id: number, pad = "") {
+  return {
+    id,
+    title: `Mock Card ${id} [SVI-${String(id).padStart(3, "0")}] - Near Mint`,
+    handle: `mock-card-${id}`,
+    product_type: "Pokemon Single",
+    tags: ["Pokemon", "Single"],
+    body_html: pad,
+    variants: [{ id: id * 10, title: "Near Mint", price: "2.00", available: true, sku: `MC-${id}` }],
+  };
+}
+function catalogFetch(log: FetchLog[], catalog: (url: URL) => Response | null): typeof fetch {
+  return async input => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nAllow: /\n", { status: 200, headers: { "content-type": "text/plain" } });
+    }
+    log.push({ url });
+    return catalog(new URL(url)) ?? jsonResponse({ products: [] });
+  };
+}
+const minutesFromNow = (d: Date | null) => (d ? (d.getTime() - Date.now()) / 60_000 : Number.NaN);
+
+async function runDeadlineTests(): Promise<void> {
+  // A. Stomping Grounds: root feed beyond Shopify's 25k depth limit, refreshed by sub-feeds.
+  const stompId = await seedRetailer("Stomp Store", "stomp", 24);
+  const stompLog: FetchLog[] = [];
+  const stompHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1,
+    fetcher: catalogFetch(stompLog, url =>
+      url.searchParams.get("page") === "1" || url.pathname.includes("/collections/")
+        ? jsonResponse({ products: [cardProduct(url.pathname.includes("/collections/") ? 7 : 5)] })
+        : null),
+  });
+  await runPriceRefreshCycle({ pool, httpClient: stompHttp, retailerSlug: "stomp", force: true });
+  await pool.query(
+    `UPDATE catalog_scan_checkpoints SET scan_status='INTERRUPTED', next_page=101, page_size=250, next_cursor=NULL,
+       last_error='HTTP 400: HTTP' WHERE retailer_id=$1`, [stompId],
+  );
+  const rootEndpoint = "https://stomp.invalid/products.json";
+  const collectionEndpoint = "https://stomp.invalid/collections/pokemon-singles/products.json";
+  await pool.query(
+    `INSERT INTO catalog_subfeed_checkpoints
+       (retailer_id, endpoint_url, collection_handle, collection_title, reported_products_count, scan_status, page_size,
+        scan_started_at, last_synced_at)
+     VALUES ($1, $2, '__root_head__', 'Primary catalog head pages', 25000, 'EXHAUSTED', 250,
+             now() - interval '25 hours', now() - interval '24 hours 30 minutes'),
+            ($1, $3, 'pokemon-singles', 'Pokemon Singles', 300, 'EXHAUSTED', 250,
+             now() - interval '20 hours', now() - interval '19 hours 55 minutes')`,
+    [stompId, rootEndpoint, collectionEndpoint],
+  );
+  // The bug: the retailer was parked until "last sub-feed completion + 24 h" while the root head was overdue.
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id=$1`, [stompId]);
+  stompLog.length = 0;
+  const due = await runPriceRefreshCycle({ pool, httpClient: stompHttp, retailerSlug: "stomp", enableShopifySubfeeds: true });
+  assert.equal(due.results[0]?.status, "SUCCEEDED");
+  assert.ok(stompLog.some(l => l.url.startsWith(rootEndpoint)), "the overdue root head is refreshed");
+  assert.ok(!stompLog.some(l => l.url.startsWith(collectionEndpoint)), "a completed sub-feed that is not due is not refetched");
+  const afterA = (await pool.query(
+    `SELECT r.next_refresh_at, r.retailer_lifecycle_status,
+            (SELECT scan_started_at FROM catalog_subfeed_checkpoints WHERE retailer_id=r.id AND collection_handle='__root_head__') AS head_started
+     FROM retailers r WHERE r.id=$1`, [stompId],
+  )).rows[0];
+  assert.ok(Math.abs(minutesFromNow(afterA.head_started)) < 2, "a new pass records its start");
+  // Next due when the collection is (started 20 h ago, 24 h interval), not 24 h after this completion.
+  assert.ok(Math.abs(minutesFromNow(afterA.next_refresh_at) - 240) < 3, `next_refresh_at in ~4 h, got ${minutesFromNow(afterA.next_refresh_at)} min`);
+  assert.equal(afterA.retailer_lifecycle_status, "COMPLETED");
+  const idle = await runPriceRefreshCycle({ pool, retailerSlug: "stomp", dryRun: true, enableShopifySubfeeds: true });
+  assert.equal(idle.plannedCount, 0, "nothing due: no empty job");
+
+  // Time passes: the collection becomes due while the freshly refreshed root head is not.
+  await pool.query(
+    `UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '24 hours 1 minute'
+     WHERE retailer_id=$1 AND collection_handle='pokemon-singles'`, [stompId],
+  );
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 second' WHERE id=$1`, [stompId]);
+  stompLog.length = 0;
+  const second = await runPriceRefreshCycle({ pool, httpClient: stompHttp, retailerSlug: "stomp", enableShopifySubfeeds: true });
+  assert.equal(second.results[0]?.status, "SUCCEEDED");
+  assert.ok(stompLog.some(l => l.url.startsWith(collectionEndpoint)), "the due collection is refreshed");
+  assert.ok(!stompLog.some(l => l.url.startsWith(rootEndpoint)), "the root head is not refetched before its deadline");
+  const afterB = (await pool.query(`SELECT next_refresh_at FROM retailers WHERE id=$1`, [stompId])).rows[0];
+  assert.ok(Math.abs(minutesFromNow(afterB.next_refresh_at) - 24 * 60) < 5, "next due with the root head's own deadline");
+  console.log("PASS sub-feeds keep independent deadlines: completed feeds neither delay nor repeat due ones");
+
+  // B. Mid-scan response-size step-down through the scheduler, then exact resume at the learned size.
+  const mediumId = await seedRetailer("Medium Store", "medium", 24);
+  const pad = "y".repeat(900);
+  const productBytes = JSON.stringify(cardProduct(1, pad)).length;
+  const mediumLog: FetchLog[] = [];
+  const mediumHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1, maxBytes: productBytes * 27,
+    fetcher: catalogFetch(mediumLog, url => {
+      const limit = Number(url.searchParams.get("limit") ?? "250");
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const ids = Array.from({ length: 30 }, (_, i) => 100 + i).slice((page - 1) * limit, page * limit);
+      return jsonResponse({ products: ids.map(id => cardProduct(id, pad)) });
+    }),
+  });
+  const firstMedium = await runPriceRefreshCycle({
+    pool, httpClient: mediumHttp, retailerSlug: "medium", force: true, defaultPageSize: 250, maxPagesPerRetailer: 1,
+  });
+  assert.equal(firstMedium.results[0]?.status, "PARTIAL");
+  const mediumCheckpoint = (await pool.query(
+    `SELECT c.page_size, c.next_page, c.started_at, r.max_response_page_size
+     FROM catalog_scan_checkpoints c JOIN retailers r ON r.id=c.retailer_id WHERE r.id=$1`, [mediumId],
+  )).rows[0];
+  assert.equal(mediumCheckpoint.page_size, 25, "the checkpoint records the size its page numbers are in");
+  assert.equal(mediumCheckpoint.next_page, 2);
+  assert.equal(mediumCheckpoint.max_response_page_size, 25, "the supported size is learned");
+  mediumLog.length = 0;
+  const secondMedium = await runPriceRefreshCycle({
+    pool, httpClient: mediumHttp, retailerSlug: "medium", force: true, defaultPageSize: 250, maxPagesPerRetailer: 5,
+  });
+  assert.equal(secondMedium.results[0]?.status, "SUCCEEDED");
+  const resumeUrl = new URL(mediumLog[0]!.url);
+  assert.equal(resumeUrl.searchParams.get("page"), "2", "resumes without restarting the pass");
+  assert.equal(resumeUrl.searchParams.get("limit"), "25");
+  const mediumListings = (await pool.query(
+    `SELECT count(*)::int AS n, count(DISTINCT offer_key)::int AS distinct_n FROM listings WHERE retailer_id=$1`, [mediumId],
+  )).rows[0];
+  assert.equal(mediumListings.n, 30, "every product persisted");
+  assert.equal(mediumListings.distinct_n, 30, "no duplicates");
+  const mediumAfter = (await pool.query(
+    `SELECT r.next_refresh_at, c.started_at FROM retailers r JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id WHERE r.id=$1`,
+    [mediumId],
+  )).rows[0];
+  assert.equal(mediumAfter.started_at.getTime(), mediumCheckpoint.started_at.getTime(), "the same pass continued");
+  assert.equal(mediumAfter.next_refresh_at.getTime(), mediumCheckpoint.started_at.getTime() + 24 * 3_600_000,
+    "a completed pass is next due one interval after it started");
+  console.log("PASS oversized responses step down mid-scan, resume at the learned size and anchor the next deadline");
+
+  // C. Too large even at the minimum page size: terminal job, retailer paused with backoff.
+  const hugeId = await seedRetailer("Huge Store", "huge", 24);
+  const hugeLog: FetchLog[] = [];
+  const hugeHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1, maxBytes: 4_000,
+    fetcher: catalogFetch(hugeLog, () => jsonResponse({ products: [cardProduct(900, "z".repeat(5_000))] })),
+  });
+  const huge = await runPriceRefreshCycle({ pool, httpClient: hugeHttp, retailerSlug: "huge", force: true });
+  assert.equal(huge.results[0]?.status, "FAILED");
+  assert.equal(hugeLog.length, 4, "one bounded attempt per ladder size");
+  const hugeRow = (await pool.query(
+    `SELECT r.retailer_lifecycle_status, r.refresh_paused_until, r.response_size_unsupported_at, r.consecutive_failures,
+            c.scan_status, c.last_error, j.status AS job_status
+     FROM retailers r JOIN catalog_scan_checkpoints c ON c.retailer_id=r.id
+     JOIN scrape_jobs j ON j.retailer_id=r.id WHERE r.id=$1 ORDER BY j.id DESC LIMIT 1`, [hugeId],
+  )).rows[0];
+  assert.equal(hugeRow.retailer_lifecycle_status, "UNSUPPORTED");
+  assert.ok(Math.abs(minutesFromNow(hugeRow.refresh_paused_until) - 24 * 60) < 5);
+  assert.ok(hugeRow.response_size_unsupported_at);
+  assert.equal(hugeRow.consecutive_failures, 1);
+  assert.equal(hugeRow.job_status, "FAILED");
+  assert.equal(hugeRow.scan_status, "INTERRUPTED");
+  assert.ok(String(hugeRow.last_error).startsWith("RESPONSE_TOO_LARGE_AT_MINIMUM_PAGE_SIZE"));
+  const paused = await runPriceRefreshCycle({ pool, retailerSlug: "huge", dryRun: true });
+  assert.equal(paused.plan[0]?.action, "SKIP_PAUSED", "no retry storm while paused");
+  assert.equal(responseTooLargePauseHours(0), 24);
+  assert.equal(responseTooLargePauseHours(1), 48);
+  assert.equal(responseTooLargePauseHours(9), 168);
+  console.log("PASS response too large at the minimum size fails the job and pauses the retailer with backoff");
+
+  // D. Learned page size is honoured; unrelated stale checkpoint sizes are not.
+  assert.equal(effectiveRefreshPageSize(25, 250, 25), 25);
+  assert.equal(effectiveRefreshPageSize(250, 250, 25), 25);
+  assert.equal(effectiveRefreshPageSize(5, 250, 125), 5);
+  assert.equal(effectiveRefreshPageSize(20, 250, 125), 125, "a non-ladder stored size is not a learned limit");
+  assert.equal(effectiveRefreshPageSize(null, 250, null), 250);
+  console.log("PASS learned response page size drives the next refresh");
+}
+
+
+// ---- Capped collections, fair ordering, duplicate collections and HTTP 429 policy ----
+function fillerProduct(id: number) {
+  return { id, title: `Filler ${id}`, handle: `filler-${id}`, product_type: "Accessory", tags: [], variants: [] };
+}
+/** A Shopify collection of `total` products that rejects page-number requests past product 25,000. */
+function deepCollection(total: number, cards: ReadonlySet<number>, price: () => string, opts: { failAtPage?: () => number | null } = {}) {
+  return (url: URL): Response => {
+    const limit = Number(url.searchParams.get("limit") ?? "250");
+    const page = Number(url.searchParams.get("page") ?? "1");
+    if ((page - 1) * limit >= 25_000) return new Response("Bad Request", { status: 400, headers: { "content-type": "text/plain" } });
+    if (opts.failAtPage?.() === page) return new Response("Bad Gateway", { status: 503, headers: { "content-type": "text/plain" } });
+    const ids = Array.from({ length: Math.max(0, Math.min(limit, total - (page - 1) * limit)) }, (_, i) => (page - 1) * limit + i + 1);
+    return jsonResponse({
+      products: ids.map(id => cards.has(id)
+        ? { ...cardProduct(id), variants: [{ id: id * 10, title: "Near Mint", price: price(), available: true, sku: `MC-${id}` }] }
+        : fillerProduct(id)),
+    });
+  };
+}
+const pagesRequested = (log: FetchLog[], endpoint: string) =>
+  log.filter(l => l.url.startsWith(endpoint)).map(l => ({ page: Number(new URL(l.url).searchParams.get("page")), limit: Number(new URL(l.url).searchParams.get("limit")) }));
+
+async function seedSubfeedRetailer(slug: string, rows: Array<Record<string, unknown>>): Promise<string> {
+  const id = await seedRetailer(`${slug} store`, slug, 24);
+  await pool.query(
+    `INSERT INTO catalog_scan_checkpoints (retailer_id, catalog_url, scan_status, next_page, page_size, last_error)
+     VALUES ($1, $2, 'INTERRUPTED', 101, 250, 'HTTP 400: HTTP')`,
+    [id, `https://${slug}.invalid/products.json`],
+  );
+  await pool.query(
+    `INSERT INTO catalog_subfeed_checkpoints (retailer_id, endpoint_url, collection_handle, collection_title, reported_products_count,
+       scan_status, page_size, scan_started_at, last_synced_at)
+     VALUES ($1, $2, '__root_head__', 'Primary catalog head pages', NULL, 'EXHAUSTED', 250, now() - interval '1 hour', now() - interval '50 minutes')`,
+    [id, `https://${slug}.invalid/products.json`],
+  );
+  for (const row of rows) {
+    const cols = Object.keys(row);
+    await pool.query(
+      `INSERT INTO catalog_subfeed_checkpoints (retailer_id, ${cols.join(", ")}) VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(", ")})`,
+      [id, ...cols.map(c => row[c])],
+    );
+  }
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [id]);
+  return id;
+}
+
+async function runCappedCollectionTests(): Promise<void> {
+  // E. The production shape: an over-25k collection stored as INTERRUPTED 'HTTP 400: HTTP' at page 101.
+  const endpoint = "https://deep.invalid/collections/mtg-singles-all-products/products.json";
+  const cards = new Set([1, 2, 24_999, 25_000]);
+  let price = "3.00";
+  const log: FetchLog[] = [];
+  let failAt: number | null = null;
+  const http = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1,
+    fetcher: catalogFetch(log, url => url.pathname.includes("/collections/") ? deepCollection(26_000, cards, () => price, { failAtPage: () => failAt })(url) : null) });
+  const deepId = await seedSubfeedRetailer("deep", [{
+    endpoint_url: endpoint, collection_handle: "mtg-singles-all-products", collection_title: "MTG Singles - All Products",
+    reported_products_count: 26_000, fits_under_25k_limit: false, scan_status: "INTERRUPTED", next_page: 101, page_size: 250,
+    last_error: "HTTP 400: HTTP", scan_started_at: null, last_synced_at: null,
+  }]);
+  const before = (await loadCatalogSubfeeds(deepId, pool)).find(sf => sf.endpointUrl === endpoint)!;
+  assert.equal(subfeedDeadlineMs(before, 24 * 3_600_000, Date.now()), Number.NEGATIVE_INFINITY, "the stored row is eligible as it is");
+  const planned = await runPriceRefreshCycle({ pool, retailerSlug: "deep", dryRun: true });
+  assert.equal(planned.plan[0]?.action, "ENQUEUE", "the planner schedules the retailer without any checkpoint edit");
+
+  const cycle = { pool, httpClient: http, retailerSlug: "deep", maxPagesPerRetailer: 300, defaultMaxRequestsPerRetailer: 300, enableShopifySubfeeds: true };
+  const first = await runPriceRefreshCycle(cycle);
+  assert.equal(first.results[0]?.status, "SUCCEEDED");
+  const pages250 = pagesRequested(log, endpoint);
+  assert.deepEqual(pages250.map(p => p.page), Array.from({ length: 100 }, (_, i) => i + 1), "pages 1-100 once each, restarted at page 1");
+  assert.ok(pages250.every(p => p.limit === 250));
+  assert.ok(!log.some(l => l.url.startsWith(endpoint) && new URL(l.url).searchParams.get("page") === "101"), "page 101 is never requested");
+  let sf = (await pool.query(`SELECT * FROM catalog_subfeed_checkpoints WHERE endpoint_url = $1`, [endpoint])).rows[0];
+  assert.equal(sf.scan_status, "EXHAUSTED");
+  assert.equal(sf.next_page, 1);
+  assert.ok(String(sf.last_error).startsWith(`${DEPTH_LIMIT_REACHED}: pass covered pages 1-100 at 250 per page (25000 products)`));
+  assert.ok(Math.abs(minutesFromNow(sf.scan_started_at)) < 3 && Math.abs(minutesFromNow(sf.last_synced_at)) < 3);
+  const listings = await pool.query(`SELECT offer_key, is_active, last_checked_at FROM listings WHERE retailer_id = $1 ORDER BY offer_key`, [deepId]);
+  assert.equal(listings.rowCount, 4, "every accessible card persisted, including products 24,999 and 25,000");
+  let retailer = (await pool.query(`SELECT next_refresh_at, retailer_lifecycle_status FROM retailers WHERE id = $1`, [deepId])).rows[0];
+  assert.equal(retailer.retailer_lifecycle_status, "COMPLETED");
+  assert.ok(Math.abs(minutesFromNow(retailer.next_refresh_at) - 23 * 60) < 5, "next due with the root head (23 h), not every 5 minutes");
+  console.log("PASS an over-25k collection stored as HTTP 400 at page 101 is refreshed from page 1 to the depth limit and completes");
+
+  // Inventory beyond the accessible range: an existing listing the platform no longer lets us read.
+  const keep = (await pool.query(`SELECT id FROM listings WHERE retailer_id = $1 ORDER BY id DESC LIMIT 1`, [deepId])).rows[0].id;
+  await pool.query(`CREATE TEMP TABLE beyond AS SELECT * FROM listings WHERE id = $1`, [keep]);
+  await pool.query(`UPDATE beyond SET id = (SELECT max(id) + 1000 FROM listings), offer_key = 'shopify:beyond-25k:1',
+                      last_checked_at = now() - interval '30 hours', url = url || '?beyond'`);
+  await pool.query(`INSERT INTO listings OVERRIDING SYSTEM VALUE SELECT * FROM beyond`);
+  await pool.query(`CREATE TEMP TABLE beyond_ph AS SELECT * FROM price_history WHERE listing_id = $1`, [keep]);
+  await pool.query(`UPDATE beyond_ph SET id = (SELECT max(id) + 1000 FROM price_history), listing_id = (SELECT id FROM beyond)`);
+  await pool.query(`INSERT INTO price_history OVERRIDING SYSTEM VALUE SELECT * FROM beyond_ph`);
+  const beyondBefore = (await pool.query(`SELECT l.*, (SELECT count(*)::int FROM price_history WHERE listing_id = l.id) AS ph FROM listings l WHERE offer_key = 'shopify:beyond-25k:1'`)).rows[0];
+  const historyBefore = (await pool.query(`SELECT count(*)::int AS n FROM price_history WHERE retailer_id = $1`, [deepId])).rows[0].n;
+
+  // Second pass at a learned page size of 125: boundary at page 200. A server error at page 40 interrupts it.
+  await pool.query(`UPDATE retailers SET max_response_page_size = 125, next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [deepId]);
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '24 hours 1 minute' WHERE endpoint_url = $1`, [endpoint]);
+  price = "4.00";
+  failAt = 40;
+  log.length = 0;
+  const interrupted = await runPriceRefreshCycle(cycle);
+  assert.notEqual(interrupted.results[0]?.status, "SUCCEEDED");
+  sf = (await pool.query(`SELECT * FROM catalog_subfeed_checkpoints WHERE endpoint_url = $1`, [endpoint])).rows[0];
+  assert.equal(sf.scan_status, "INTERRUPTED");
+  assert.equal(sf.next_page, 40);
+  assert.equal(sf.page_size, 125);
+  const passStart = sf.scan_started_at as Date;
+  failAt = null;
+  log.length = 0;
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [deepId]);
+  const resumed = await runPriceRefreshCycle(cycle);
+  assert.equal(resumed.results[0]?.status, "SUCCEEDED");
+  const pages125 = pagesRequested(log, endpoint);
+  assert.equal(pages125[0]?.page, 40, "recovery resumes at the interrupted page, not page 1");
+  assert.equal(Math.max(...pages125.map(p => p.page)), 200, "the boundary follows the effective page size");
+  assert.ok(pages125.every(p => p.limit === 125 && p.page <= 200));
+  sf = (await pool.query(`SELECT * FROM catalog_subfeed_checkpoints WHERE endpoint_url = $1`, [endpoint])).rows[0];
+  assert.equal(sf.scan_status, "EXHAUSTED");
+  assert.equal(sf.scan_started_at.getTime(), passStart.getTime(), "the resumed pass keeps its start");
+  assert.ok(String(sf.last_error).includes("pages 1-200 at 125 per page (25000 products)"));
+  const beyondAfter = (await pool.query(`SELECT l.*, (SELECT count(*)::int FROM price_history WHERE listing_id = l.id) AS ph FROM listings l WHERE offer_key = 'shopify:beyond-25k:1'`)).rows[0];
+  assert.equal(beyondAfter.is_active, true, "inventory beyond the accessible range is never deactivated");
+  assert.equal(beyondAfter.last_checked_at.getTime(), beyondBefore.last_checked_at.getTime(), "and is not falsely marked fresh");
+  assert.equal(beyondAfter.latest_price_cents, beyondBefore.latest_price_cents);
+  assert.equal(beyondAfter.ph, beyondBefore.ph, "its price history is untouched");
+  const historyAfter = (await pool.query(`SELECT count(*)::int AS n FROM price_history WHERE retailer_id = $1`, [deepId])).rows[0].n;
+  assert.equal(historyAfter, historyBefore + 4, "each accessible card appends exactly one new observation; old history is kept");
+  const prices = await pool.query(`SELECT count(*)::int AS n FROM listings WHERE retailer_id = $1 AND offer_key <> 'shopify:beyond-25k:1' AND latest_price_cents = 400 AND is_active`, [deepId]);
+  assert.equal(prices.rows[0].n, 4);
+  console.log("PASS capped pass at page size 125 stops at page 200, recovers from interruption and preserves out-of-range inventory and history");
+
+  // F. Unrelated HTTP 400 inside the accessible range: retried once per interval from page 1, never a hot loop.
+  const badEndpoint = "https://badreq.invalid/collections/pokemon-singles/products.json";
+  const badLog: FetchLog[] = [];
+  let reject400 = true;
+  const badHttp = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1,
+    fetcher: catalogFetch(badLog, url => {
+      if (!url.pathname.includes("/collections/")) return null;
+      const page = Number(url.searchParams.get("page") ?? "1");
+      if (reject400 && page === 3) return new Response("Bad Request", { status: 400, headers: { "content-type": "text/plain" } });
+      return deepCollection(1_000, new Set([1]), () => "1.00")(url);
+    }) });
+  const badId = await seedSubfeedRetailer("badreq", [{
+    endpoint_url: badEndpoint, collection_handle: "pokemon-singles", collection_title: "Pokemon Singles", reported_products_count: 1_000,
+    fits_under_25k_limit: true, scan_status: "PENDING", next_page: 1, page_size: 250,
+  }]);
+  const badCycle = { pool, httpClient: badHttp, retailerSlug: "badreq", maxPagesPerRetailer: 10, defaultMaxRequestsPerRetailer: 20, enableShopifySubfeeds: true };
+  await runPriceRefreshCycle(badCycle);
+  sf = (await pool.query(`SELECT * FROM catalog_subfeed_checkpoints WHERE endpoint_url = $1`, [badEndpoint])).rows[0];
+  assert.equal(sf.scan_status, "INTERRUPTED");
+  assert.equal(sf.next_page, 3);
+  retailer = (await pool.query(`SELECT next_refresh_at FROM retailers WHERE id = $1`, [badId])).rows[0];
+  assert.ok(minutesFromNow(retailer.next_refresh_at) > 22 * 60, "not retried every five minutes");
+  reject400 = false;
+  badLog.length = 0;
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET updated_at = now() - interval '24 hours 1 minute' WHERE endpoint_url = $1`, [badEndpoint]);
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [badId]);
+  await runPriceRefreshCycle(badCycle);
+  assert.equal(pagesRequested(badLog, badEndpoint)[0]?.page, 1, "the retry one interval later restarts the pass");
+  sf = (await pool.query(`SELECT * FROM catalog_subfeed_checkpoints WHERE endpoint_url = $1`, [badEndpoint])).rows[0];
+  assert.equal(sf.scan_status, "EXHAUSTED");
+  assert.equal(sf.last_error, null);
+  console.log("PASS an unrelated HTTP 400 is retried once per interval from page 1, not excluded and not hot-looped");
+
+  // G. Fair ordering and duplicate collections (Dragon Egg and Gamers Grove shapes).
+  const fairLog: FetchLog[] = [];
+  const fairHttp = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, retryBaseDelayMs: 1,
+    fetcher: catalogFetch(fairLog, url => {
+      const handle = url.pathname.startsWith("/collections/") ? url.pathname.split("/")[2]! : "root";
+      // Exact duplicates share products; every other collection has its own.
+      const offset = handle === "twin-a" || handle === "twin-b" ? 0 : handle === "root" ? 900_000 : 10_000 * (Number(handle.replace("new-", "")) + 1);
+      const page = Number(url.searchParams.get("page") ?? "1");
+      const count = page === 1 ? 250 : page === 2 ? 50 : 0;
+      return jsonResponse({ products: Array.from({ length: count }, (_, i) => cardProduct(offset + (page - 1) * 250 + i + 1)) });
+    }) });
+  const fairId = await seedSubfeedRetailer("fair", [
+    ...Array.from({ length: 6 }, (_, i) => ({ endpoint_url: `https://fair.invalid/collections/new-${i}/products.json`, collection_handle: `new-${i}`,
+      collection_title: `Pokemon New ${i}`, reported_products_count: 300, scan_status: "PENDING", next_page: 1, page_size: 250 })),
+    { endpoint_url: "https://fair.invalid/collections/twin-a/products.json", collection_handle: "twin-a", collection_title: "MTG Singles",
+      reported_products_count: 300, scan_status: "PENDING", next_page: 1, page_size: 250 },
+    { endpoint_url: "https://fair.invalid/collections/twin-b/products.json", collection_handle: "twin-b", collection_title: "MTG Singles Copy",
+      reported_products_count: 300, scan_status: "PENDING", next_page: 1, page_size: 250 },
+  ]);
+  // Root head overdue since yesterday: the large overdue catalog.
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '30 hours', reported_products_count = 25000
+                    WHERE retailer_id = $1 AND collection_handle = '__root_head__'`, [fairId]);
+  const fairCycle = { pool, httpClient: fairHttp, retailerSlug: "fair", maxPagesPerRetailer: 2, defaultMaxRequestsPerRetailer: 2, enableShopifySubfeeds: true };
+  await runPriceRefreshCycle(fairCycle);
+  assert.ok(fairLog[0]!.url.startsWith("https://fair.invalid/products.json"), "the overdue root head is refreshed before six new small collections");
+  // Drain everything once, then make all passes due again.
+  for (let i = 0; i < 15; i++) {
+    await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [fairId]);
+    await runPriceRefreshCycle({ ...fairCycle, defaultMaxRequestsPerRetailer: 20, maxPagesPerRetailer: 5 });
+  }
+  const statuses = await pool.query(`SELECT collection_handle, scan_status FROM catalog_subfeed_checkpoints WHERE retailer_id = $1`, [fairId]);
+  assert.ok(statuses.rows.every(r => r.scan_status === "EXHAUSTED"), JSON.stringify(statuses.rows));
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '25 hours' WHERE retailer_id = $1`, [fairId]);
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE id = $1`, [fairId]);
+  fairLog.length = 0;
+  const dedupRun = await runPriceRefreshCycle({ ...fairCycle, defaultMaxRequestsPerRetailer: 40, maxPagesPerRetailer: 5 });
+  assert.equal(dedupRun.results[0]?.status, "SUCCEEDED");
+  assert.ok(fairLog.some(l => l.url.includes("/collections/twin-a/")), "the leader of a duplicate pair is refreshed");
+  assert.ok(!fairLog.some(l => l.url.includes("/collections/twin-b/")), "its exact duplicate is not fetched again");
+  retailer = (await pool.query(`SELECT next_refresh_at FROM retailers WHERE id = $1`, [fairId])).rows[0];
+  assert.ok(minutesFromNow(retailer.next_refresh_at) > 23 * 60, "a skipped duplicate does not keep the retailer due");
+  const twinB = (await pool.query(`SELECT * FROM catalog_subfeed_checkpoints WHERE collection_handle = 'twin-b' AND retailer_id = $1`, [fairId])).rows[0];
+  assert.equal(twinB.scan_status, "EXHAUSTED", "the duplicate's checkpoint is unchanged");
+  console.log("PASS overdue catalogs outrank new small collections; exact duplicate collections are refreshed once");
+
+  // H. Concurrent workers on the same retailer: every due collection is fetched by exactly one worker.
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET scan_started_at = now() - interval '25 hours' WHERE retailer_id = $1`, [fairId]);
+  fairLog.length = 0;
+  const entry = { sourceRowNumber: null, sourceFile: "test", name: "fair store", slug: "fair", normalizedDomain: "fair.invalid",
+    homepageUrl: "https://fair.invalid", catalogUrl: null, exactProductUrl: null, feedUrl: null, feedNote: null };
+  const runOnce = (worker: string) => runShopifyCollectionSubfeedsIngestion(entry, fairHttp, new ShopifyAdapter(fairHttp), {
+    retailerId: fairId, originUrl: "https://fair.invalid", primaryEndpointUrl: "https://fair.invalid/products.json", currency: "USD",
+    pool, workerId: worker, pageSize: 250, maxPagesPerSubfeed: 5, refreshIntervalHours: 24,
+  });
+  await Promise.all([runOnce("w1"), runOnce("w2")]);
+  const firstPages = fairLog.filter(l => new URL(l.url).searchParams.get("page") === "1").map(l => new URL(l.url).pathname);
+  assert.equal(firstPages.length, new Set(firstPages).size, `no collection is fetched twice: ${firstPages.join(", ")}`);
+  console.log("PASS concurrent workers never refresh the same collection pass twice");
+
+  // I. Planner SQL and runner agree on every checkpoint state.
+  const parityId = await seedSubfeedRetailer("parity", [
+    { endpoint_url: "https://parity.invalid/c/1", collection_handle: "p1", scan_status: "INTERRUPTED", next_page: 101, page_size: 250, last_error: "HTTP 400: HTTP", fits_under_25k_limit: false },
+    { endpoint_url: "https://parity.invalid/c/2", collection_handle: "p2", scan_status: "INTERRUPTED", next_page: 101, page_size: 250, last_error: "HTTP 400: HTTP", scan_started_at: new Date(Date.now() - 3_600_000) },
+    { endpoint_url: "https://parity.invalid/c/3", collection_handle: "p3", scan_status: "INTERRUPTED", next_page: 201, page_size: 125, last_error: "HTTP 400: HTTP", scan_started_at: new Date(Date.now() - 25 * 3_600_000) },
+    { endpoint_url: "https://parity.invalid/c/4", collection_handle: "p4", scan_status: "INTERRUPTED", next_page: 200, page_size: 125, last_error: "HTTP 400: HTTP" },
+    { endpoint_url: "https://parity.invalid/c/5", collection_handle: "p5", scan_status: "INTERRUPTED", next_page: 5, page_size: 250, last_error: "HTTP 429: RATE_LIMITED" },
+    { endpoint_url: "https://parity.invalid/c/6", collection_handle: "p6", scan_status: "INTERRUPTED", next_page: 5, page_size: 250, last_error: "RESPONSE_TOO_LARGE_AT_MINIMUM_PAGE_SIZE: x" },
+    { endpoint_url: "https://parity.invalid/c/7", collection_handle: "p7", scan_status: "INTERRUPTED", next_page: 1001, page_size: 25, last_error: "HTTP 400: HTTP", next_cursor: "https://parity.invalid/c/7?page_info=x" },
+    { endpoint_url: "https://parity.invalid/c/8", collection_handle: "p8", scan_status: "EXHAUSTED", next_page: 1, page_size: 250, scan_started_at: new Date(Date.now() - 23 * 3_600_000) },
+    { endpoint_url: "https://parity.invalid/c/9", collection_handle: "p9", scan_status: "EMPTY", next_page: 1, page_size: 250, last_synced_at: new Date(Date.now() - 25 * 3_600_000) },
+    { endpoint_url: "https://parity.invalid/c/10", collection_handle: "p10", scan_status: "BLOCKED", next_page: 1, page_size: 250 },
+    { endpoint_url: "https://parity.invalid/c/11", collection_handle: "p11", scan_status: "CAPPED", next_page: 9, page_size: 250 },
+    { endpoint_url: "https://parity.invalid/c/12", collection_handle: "p12", scan_status: "PENDING", next_page: 1, page_size: 250 },
+  ]);
+  await pool.query(`UPDATE catalog_subfeed_checkpoints SET updated_at = now() - interval '2 hours' WHERE retailer_id = $1 AND collection_handle IN ('p4','p6')`, [parityId]);
+  const sqlDue = new Map((await pool.query<{ id: string; due: boolean }>(
+    `SELECT sf.id::text AS id, ${SUBFEED_DUE_SQL} AS due FROM catalog_subfeed_checkpoints sf JOIN retailers r ON r.id = sf.retailer_id WHERE r.id = $1`,
+    [parityId],
+  )).rows.map(r => [r.id, r.due]));
+  const nowMs = Date.now();
+  for (const row of await loadCatalogSubfeeds(parityId, pool)) {
+    const deadline = subfeedDeadlineMs(row, 24 * 3_600_000, nowMs);
+    assert.equal(sqlDue.get(row.id), deadline !== null && deadline <= nowMs, `parity for ${row.collectionHandle}`);
+  }
+  console.log("PASS planner SQL and runner deadlines agree on every sub-feed state");
+}
+
+async function runRateLimitTests(): Promise<void> {
+  await pool.query(`DELETE FROM rate_limit_events; DELETE FROM platform_rate_limit_cooldowns`);
+  const hosts = ["rl-a", "rl-b", "rl-c", "rl-d"];
+  const ids = new Map<string, string>();
+  for (const slug of hosts) ids.set(slug, await seedRetailer(`${slug} store`, slug, 24));
+  const log: FetchLog[] = [];
+  let throttled = new Set(hosts);
+  const fetcher = catalogFetch(log, url => {
+    const slug = url.hostname.replace(".invalid", "");
+    if (throttled.has(slug)) {
+      return new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain", "x-request-id": `req-${slug}`, "set-cookie": "s=1" } });
+    }
+    return jsonResponse({ products: [cardProduct(500)] });
+  });
+  const http = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 2, retryBaseDelayMs: 1, fetcher });
+  const cycle = { pool, httpClient: http, retailerSlugs: hosts, concurrency: 1, maxRetailers: 4, force: true, random: () => 0.5 };
+
+  // Widespread simultaneous throttling: three retailers answer 429 and the fourth is never contacted.
+  const first = await runPriceRefreshCycle(cycle);
+  assert.equal(first.rateLimitedJobs, 3);
+  assert.equal(first.deferredByCooldown, 1);
+  const contacted = new Set(log.map(l => new URL(l.url).hostname));
+  assert.equal(contacted.size, 3, "the fourth retailer is deferred, not requested");
+  assert.equal(log.length, 3, "one request per throttled retailer: no blind in-client retries");
+  const cooldown = (await pool.query(`SELECT * FROM platform_rate_limit_cooldowns WHERE platform = 'SHOPIFY'`)).rows[0];
+  assert.equal(cooldown.strikes, 1);
+  assert.equal(cooldown.distinct_retailers, 3);
+  assert.ok(Math.abs(minutesFromNow(cooldown.cooldown_until) - 15) < 2, "15-minute first platform cooldown (±10% jitter)");
+  const events = (await pool.query(`SELECT * FROM rate_limit_events ORDER BY id`)).rows;
+  assert.equal(events.length, 3);
+  assert.ok(events.every(e => e.http_status === 429 && e.response_headers["x-request-id"]?.startsWith("req-") && !("set-cookie" in e.response_headers)));
+  assert.equal(events.filter(e => e.platform_cooldown_triggered).length, 1);
+  const states = (await pool.query(`SELECT slug, rate_limit_strikes, rate_limited_until, next_refresh_at, retailer_lifecycle_status FROM retailers WHERE slug = ANY($1) ORDER BY slug`, [hosts])).rows;
+  const limited = states.filter(r => r.rate_limit_strikes === 1);
+  assert.equal(limited.length, 3);
+  for (const r of limited) {
+    assert.ok(Math.abs(minutesFromNow(r.rate_limited_until) - 10) < 1, "first per-retailer pause: 10 min (jitter midpoint)");
+    assert.equal(r.next_refresh_at.getTime(), r.rate_limited_until.getTime());
+    assert.equal(r.retailer_lifecycle_status, "RATE_LIMITED");
+  }
+  const deferredId = ids.get(states.find(r => r.rate_limit_strikes === 0)!.slug)!;
+  const deferredJob = (await pool.query(`SELECT status, next_attempt_at, attempt_count FROM scrape_jobs WHERE retailer_id = $1`, [deferredId])).rows[0];
+  assert.equal(deferredJob.status, "PENDING");
+  assert.equal(deferredJob.attempt_count, 0, "a deferred job does not consume an attempt");
+  assert.ok(deferredJob.next_attempt_at.getTime() >= cooldown.cooldown_until.getTime() - 1);
+  console.log("PASS widespread 429s start a persisted platform cooldown; remaining work is deferred untouched");
+
+  // Cooldown state survives a worker restart: a brand-new client and cycle send nothing.
+  log.length = 0;
+  const restarted = await runPriceRefreshCycle({ ...cycle, httpClient: new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher }) });
+  assert.equal(log.length, 0);
+  assert.equal(restarted.plannedCount, 0);
+  assert.ok(restarted.plan.every(p => p.action === "SKIP_PAUSED"));
+  assert.ok(restarted.plan.some(p => /Platform-wide rate-limit cooldown for SHOPIFY/.test(p.reason)));
+  console.log("PASS cooldown and per-retailer pauses persist across worker restarts");
+
+  // Concurrent triggers never extend or restart an active cooldown.
+  const args = { platform: "SHOPIFY", atIso: new Date().toISOString(), windowSeconds: 600, minRetailers: 3, baseSeconds: 900, maxSeconds: 7200, jitterFactor: 1, retryAfterSeconds: null, reason: "test" };
+  const concurrent = await Promise.all([maybeStartPlatformCooldown(pool, args), maybeStartPlatformCooldown(pool, args)]);
+  assert.deepEqual(concurrent, [null, null]);
+  // An expired cooldown followed by new widespread throttling escalates (strike 2, 30 min).
+  // The cooldown has just ended: throttling seen before it ended is not counted again.
+  await pool.query(`UPDATE platform_rate_limit_cooldowns SET cooldown_until = clock_timestamp()`);
+  await pool.query(`UPDATE retailers SET rate_limited_until = now() - interval '1 minute', next_refresh_at = now() - interval '1 minute' WHERE slug = ANY($1)`, [hosts]);
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = scheduled_at WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
+  log.length = 0;
+  const second = await runPriceRefreshCycle({ ...cycle, maxRateLimitedRetailersPerCycle: 4 });
+  assert.equal(second.rateLimitedJobs, 3);
+  const escalated = (await pool.query(`SELECT * FROM platform_rate_limit_cooldowns`)).rows[0];
+  assert.equal(escalated.strikes, 2);
+  assert.ok(Math.abs(minutesFromNow(escalated.cooldown_until) - 30) < 2);
+  const strikes = (await pool.query(`SELECT rate_limit_strikes, rate_limited_until FROM retailers WHERE slug = ANY($1) AND rate_limit_strikes = 2`, [hosts])).rows;
+  assert.ok(strikes.length >= 2, "retailers throttled again move to strike 2");
+  assert.ok(strikes.every(r => Math.abs(minutesFromNow(r.rate_limited_until) - 20) < 1), "the second pause doubles to 20 min");
+  console.log("PASS repeated throttling escalates both backoffs with bounded growth");
+
+  // Fairness: retailers still recovering from 429 cannot take every slot.
+  await pool.query(`UPDATE platform_rate_limit_cooldowns SET cooldown_until = now() - interval '3 hours'`);
+  await pool.query(`UPDATE retailers SET rate_limited_until = NULL, rate_limit_strikes = 2, next_refresh_at = now() - interval '1 minute' WHERE slug = ANY($1)`, [hosts]);
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = scheduled_at WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
+  const healthy = await seedRetailer("Healthy", "rl-healthy", 24);
+  const fairPlan = await runPriceRefreshCycle({ pool, retailerSlugs: [...hosts, "rl-healthy"], maxRetailers: 4, dryRun: true });
+  const selectedIds = fairPlan.results.map(r => r.retailerId);
+  assert.ok(selectedIds.includes(healthy), "a healthy retailer is selected");
+  assert.equal(selectedIds.filter(id => id !== healthy).length, 1, "only one recovering retailer per cycle");
+  assert.equal(fairPlan.rateLimitedRetailersHeldBack, 3);
+  console.log("PASS retailers recovering from 429 are limited per cycle so they cannot monopolize capacity");
+
+  // Retry-After is honoured, and success resets the strike count.
+  await pool.query(`DELETE FROM rate_limit_events`);
+  throttled = new Set();
+  const raLog: FetchLog[] = [];
+  const raHttp = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher: catalogFetch(raLog, url =>
+    url.hostname === "rl-a.invalid"
+      ? new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain", "retry-after": "5400" } })
+      : jsonResponse({ products: [cardProduct(501)] })) });
+  await pool.query(`UPDATE scrape_jobs SET status = 'CANCELLED', finished_at = clock_timestamp() WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
+  await runPriceRefreshCycle({ pool, httpClient: raHttp, retailerSlugs: ["rl-a", "rl-b"], force: true, maxRetailers: 2, maxRateLimitedRetailersPerCycle: 2, random: () => 0.5 });
+  const after = new Map((await pool.query(`SELECT slug, rate_limit_strikes, rate_limited_until, retailer_lifecycle_status FROM retailers WHERE slug IN ('rl-a','rl-b')`)).rows.map(r => [r.slug, r]));
+  assert.ok(minutesFromNow(after.get("rl-a").rate_limited_until) >= 89, "Retry-After 5400 s outlasts the computed 40-minute pause");
+  assert.equal((await pool.query(`SELECT retry_after_seconds FROM rate_limit_events`)).rows[0].retry_after_seconds, 5400);
+  assert.equal(after.get("rl-b").rate_limit_strikes, 0, "a successful refresh resets strikes");
+  assert.equal(after.get("rl-b").rate_limited_until, null);
+  console.log("PASS Retry-After is honoured and a successful refresh clears the rate-limit state");
+  await pool.query(`DELETE FROM platform_rate_limit_cooldowns`);
+}
+
 try {
   await runTests();
+  await runDeadlineTests();
+  await runCappedCollectionTests();
+  await runRateLimitTests();
 } finally {
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   const check = await pool.query<{ leftover: string | null }>(
