@@ -119,6 +119,7 @@ function emptyPersistenceSummary(): BatchPersistenceSummary {
     priceHistoryWritten: 0,
     unchangedSnapshotsSkipped: 0,
     delistedCount: 0,
+    listingsNewlyFresh: 0,
     pendingReasons: {},
     excludedReasons: {},
   };
@@ -134,6 +135,7 @@ function mergePersistenceSummary(target: BatchPersistenceSummary, add: BatchPers
   target.priceHistoryWritten += add.priceHistoryWritten;
   target.unchangedSnapshotsSkipped += add.unchangedSnapshotsSkipped;
   target.delistedCount += add.delistedCount;
+  target.listingsNewlyFresh += add.listingsNewlyFresh;
   for (const [k, v] of Object.entries(add.pendingReasons)) {
     target.pendingReasons[k] = (target.pendingReasons[k] ?? 0) + v;
   }

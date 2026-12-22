@@ -1,6 +1,11 @@
 import "dotenv/config";
 import pg from "pg";
-import { runAutomatedRefreshScheduler, runPriceRefreshCycle } from "../services/priceRefreshScheduler.js";
+import { redactUrlForLog, RotatingJsonlLog } from "../services/refreshRequestLog.js";
+import {
+  runAutomatedRefreshScheduler,
+  runPriceRefreshCycle,
+  type RefreshRequestEvent,
+} from "../services/priceRefreshScheduler.js";
 
 const args = process.argv.slice(2);
 
@@ -37,6 +42,12 @@ const concurrency = Math.min(4, intFlag("--concurrency", 2));
 const maxPagesPerRetailer = intFlag("--max-pages", 5);
 const maxRequestsPerRetailer = intFlag("--max-requests", 15);
 const maxConsecutiveFailures = intFlag("--max-consecutive-failures", 3);
+// Non-US retailers are outside the freshness denominator; they are scheduled only on request.
+const includeNonUsRetailers = args.includes("--include-non-us");
+// Optional JSONL file with one line per request sent (redacted URL, status, bytes, timing; never
+// headers or bodies). Size-bounded: rotates to <file>.1 at --request-log-max-mb (default 50 MB).
+const requestLogPath = stringFlag("--request-log");
+const requestLogMaxBytes = intFlag("--request-log-max-mb", 50) * 1024 * 1024;
 // Bounds any single statement (including lock waits) so a stuck query cannot silently stall the
 // daemon; the supervisor's heartbeat alert then sees a failed cycle instead of an endless one.
 const statementTimeoutMs = Number.isInteger(Number(process.env.REFRESH_STATEMENT_TIMEOUT_MS)) &&
@@ -69,10 +80,33 @@ process.once("SIGTERM", () => onSignal("SIGTERM"));
 
 const pool = new pg.Pool({
   connectionString: dbUrl,
-  max: Math.max(4, concurrency + 2),
+  // +3: one connection per concurrent job, one for lease renewals and scheduler queries, and one for
+  // a recovery probe's advisory-lock session, which is held for the probe's whole run.
+  max: Math.max(5, concurrency + 3),
   connectionTimeoutMillis: 5000,
   statement_timeout: statementTimeoutMs,
+  // Identifies the worker's sessions in pg_stat_activity.
+  application_name: daemonMode ? "pricelens-refresh-daemon" : "pricelens-refresh",
 });
+
+const requestLog = requestLogPath && !dryRun
+  ? new RotatingJsonlLog(requestLogPath, requestLogMaxBytes, error => {
+      console.error(JSON.stringify({ event: "request_log_error", at: new Date().toISOString(), message: error.message }));
+    })
+  : null;
+const onRequest = requestLog
+  ? (event: RefreshRequestEvent) => {
+      requestLog.write({
+        at: event.startedAt, platform: event.platform, retailer: event.retailerSlug, route: event.route,
+        url: redactUrlForLog(event.url), status: event.status, errorCode: event.errorCode, bytes: event.bytes,
+        durationMs: event.durationMs, retryAfter: event.retryAfterRaw, probe: event.recoveryProbe,
+      });
+    }
+  : undefined;
+const sharedCycleOptions = {
+  ...(includeNonUsRetailers ? { includeNonUsRetailers } : {}),
+  ...(onRequest ? { onRequest } : {}),
+};
 // Without a listener, an idle-client error (e.g. database restart) would crash the process.
 pool.on("error", error => {
   console.error(JSON.stringify({ event: "refresh_pool_error", at: new Date().toISOString(), message: error.message }));
@@ -86,6 +120,7 @@ if (daemonMode) {
 try {
   if (daemonMode || args.includes("--cycles")) {
     const report = await runAutomatedRefreshScheduler({
+      ...sharedCycleOptions,
       pool,
       dryRun,
       force,
@@ -102,7 +137,10 @@ try {
           requestsSent: sum(r => r.requestsSent), failedRequests: sum(r => r.failedRequests), http304: sum(r => r.http304Count),
           offersProcessed: sum(r => r.offersProcessed), priceHistoryWritten: sum(r => r.priceHistoryWritten),
           unchangedSnapshotsSkipped: sum(r => r.unchangedSnapshotsSkipped), jobErrorCodes: errorCodes,
+          listingsNewlyFresh: sum(r => r.listingsNewlyFresh ?? 0),
           deferredByCooldown: summary.deferredByCooldown, rateLimitedHeldBack: summary.rateLimitedRetailersHeldBack,
+          stoppedByCooldown: summary.stoppedByCooldown, deferredForRecoveryProbe: summary.deferredForRecoveryProbe,
+          recoveryProbes: summary.recoveryProbes, requestStats: summary.requestStats,
           platformCooldowns: summary.platformCooldowns,
           rssMb: Math.round(process.memoryUsage().rss / 1048576), cpuSeconds: Math.round(process.cpuUsage().user / 1e6),
           ...snapshot,
@@ -128,6 +166,7 @@ try {
     console.log(JSON.stringify(report, null, 2));
   } else {
     const summary = await runPriceRefreshCycle({
+      ...sharedCycleOptions,
       pool,
       dryRun,
       force,
@@ -157,6 +196,10 @@ try {
           pausedRetailers: summary.pausedRetailers,
           retriedJobs: summary.retriedJobs,
           failedJobs: summary.failedJobs,
+          stoppedByCooldown: summary.stoppedByCooldown,
+          deferredForRecoveryProbe: summary.deferredForRecoveryProbe,
+          recoveryProbes: summary.recoveryProbes,
+          requestStats: summary.requestStats,
           planSample: summary.plan.slice(0, 20),
           results: summary.results,
         },
@@ -167,4 +210,5 @@ try {
   }
 } finally {
   await pool.end();
+  requestLog?.close();
 }

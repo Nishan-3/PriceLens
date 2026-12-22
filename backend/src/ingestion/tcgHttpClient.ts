@@ -100,12 +100,14 @@ export interface RateLimitObservation {
 export interface SharedRequestBudget {
   readonly maxRequests: number | null;
   readonly used: number;
-  remaining(): number | null;
-  tryConsume(): boolean;
+  /** `url` is the request about to be sent, for budgets that treat request kinds differently. */
+  remaining(url?: string): number | null;
+  tryConsume(url?: string): boolean;
 }
 
 export class RequestBudget implements SharedRequestBudget {
   private count = 0;
+  private stopped = false;
 
   constructor(readonly maxRequests: number | null) {
     if (maxRequests !== null && (!Number.isInteger(maxRequests) || maxRequests < 0)) {
@@ -117,16 +119,74 @@ export class RequestBudget implements SharedRequestBudget {
     return this.count;
   }
 
-  remaining(): number | null {
+  /** True once stop() was called: every later request through this budget is refused. */
+  get isStopped(): boolean {
+    return this.stopped;
+  }
+
+  /**
+   * Refuses all further requests (they fail with BUDGET_EXCEEDED, which adapters treat as a clean
+   * partial stop that keeps their checkpoint). Used to halt in-flight jobs when a platform cooldown starts.
+   */
+  stop(): void {
+    this.stopped = true;
+  }
+
+  remaining(_url?: string): number | null {
+    if (this.stopped) return 0;
     return this.maxRequests === null ? null : Math.max(0, this.maxRequests - this.count);
   }
 
-  tryConsume(): boolean {
-    if (this.maxRequests !== null && this.count >= this.maxRequests) {
+  tryConsume(_url?: string): boolean {
+    if (this.stopped || (this.maxRequests !== null && this.count >= this.maxRequests)) {
       return false;
     }
     this.count++;
     return true;
+  }
+}
+
+function isRobotsPolicyUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname === "/robots.txt";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Budget of a platform recovery probe: at most ONE catalog (non-policy) request, plus at most one
+ * robots.txt fetch when the policy is not already cached. Retries, redirects and further pages are
+ * refused (BUDGET_EXCEEDED), so a probe can never send a second catalog request. A request whose URL
+ * is unknown counts as a catalog request.
+ */
+export class RecoveryProbeBudget extends RequestBudget {
+  private policyUsed = false;
+  private catalogUsed = false;
+
+  constructor() {
+    super(2);
+  }
+
+  override remaining(url?: string): number | null {
+    if (this.isStopped) return 0;
+    if (url !== undefined && isRobotsPolicyUrl(url)) return this.policyUsed ? 0 : 1;
+    if (url !== undefined) return this.catalogUsed ? 0 : 1;
+    return (this.policyUsed ? 0 : 1) + (this.catalogUsed ? 0 : 1);
+  }
+
+  override tryConsume(url?: string): boolean {
+    const policy = url !== undefined && isRobotsPolicyUrl(url);
+    if (this.isStopped || (policy ? this.policyUsed : this.catalogUsed)) return false;
+    if (!super.tryConsume(url)) return false;
+    if (policy) this.policyUsed = true;
+    else this.catalogUsed = true;
+    return true;
+  }
+
+  /** Catalog requests actually allowed (0 or 1). */
+  get catalogRequestsUsed(): number {
+    return this.catalogUsed ? 1 : 0;
   }
 }
 
@@ -136,6 +196,19 @@ export interface DnsLookupAddress {
 }
 
 export type DnsLookupFn = (hostname: string) => Promise<DnsLookupAddress[]>;
+
+/** One network request as seen by the client (each redirect hop is its own request). */
+export interface HttpRequestObservation {
+  url: string;
+  host: string;
+  /** HTTP status, or null when no response arrived (timeout, network error, pre-flight rejection). */
+  status: number | null;
+  errorCode: TcgHttpErrorCode | null;
+  bytes: number;
+  durationMs: number;
+  retryAfterRaw: string | null;
+  startedAt: string;
+}
 
 export interface FetchPolicyOptions {
   timeoutMs?: number;
@@ -160,6 +233,10 @@ export interface FetchPolicyOptions {
   ifModifiedSince?: string | null;
   dnsLookup?: DnsLookupFn;
   fetcher?: typeof fetch;
+  /** How long a fetched robots.txt is reused before it is fetched again (default 24 h). */
+  robotsCacheTtlMs?: number;
+  /** Called once per network request actually sent; errors thrown by the observer are ignored. */
+  onRequest?: (observation: HttpRequestObservation) => void;
 }
 
 export interface FetchedDocument {
@@ -666,7 +743,11 @@ interface SharedHostState {
   hostActiveCount: Map<string, number>;
   hostWaiters: Map<string, Array<() => void>>;
   robotsCache: Map<string, RobotsRules | null>;
+  robotsFetchedAt: Map<string, number>;
 }
+
+/** robots.txt is reused for a day: re-fetching it on every cycle was pure request overhead. */
+export const DEFAULT_ROBOTS_CACHE_TTL_MS = 24 * 3_600_000;
 
 function createSharedHostState(): SharedHostState {
   return {
@@ -675,6 +756,7 @@ function createSharedHostState(): SharedHostState {
     hostActiveCount: new Map(),
     hostWaiters: new Map(),
     robotsCache: new Map(),
+    robotsFetchedAt: new Map(),
   };
 }
 
@@ -786,6 +868,7 @@ export class PoliteHttpClient {
 
   seedRobotsRules(origin: string, robotsText: string | null): void {
     this.robotsCache.set(origin, robotsText === null ? null : parseRobotsTxt(robotsText));
+    this.sharedState.robotsFetchedAt.set(origin, Date.now());
   }
 
   getCachedSitemaps(origin: string): string[] {
@@ -853,7 +936,9 @@ export class PoliteHttpClient {
   }
 
   private async getRobots(origin: string, options: FetchPolicyOptions): Promise<RobotsRules | null> {
-    if (this.robotsCache.has(origin)) {
+    const ttlMs = Math.max(0, options.robotsCacheTtlMs ?? DEFAULT_ROBOTS_CACHE_TTL_MS);
+    const fetchedAt = this.sharedState.robotsFetchedAt.get(origin);
+    if (this.robotsCache.has(origin) && (fetchedAt === undefined || Date.now() - fetchedAt < ttlMs)) {
       return this.robotsCache.get(origin) ?? null;
     }
     const robotsUrl = `${origin}/robots.txt`;
@@ -862,6 +947,7 @@ export class PoliteHttpClient {
       if (res.status >= 200 && res.status < 300) {
         const parsed = parseRobotsTxt(res.body);
         this.robotsCache.set(origin, parsed);
+        this.sharedState.robotsFetchedAt.set(origin, Date.now());
         return parsed;
       }
     } catch (error) {
@@ -869,7 +955,17 @@ export class PoliteHttpClient {
       if (!(error instanceof TcgHttpError) || (error.status !== 404 && error.status !== 410)) throw error;
     }
     this.robotsCache.set(origin, null);
+    this.sharedState.robotsFetchedAt.set(origin, Date.now());
     return null;
+  }
+
+  private observe(merged: FetchPolicyOptions, observation: HttpRequestObservation): void {
+    if (!merged.onRequest) return;
+    try {
+      merged.onRequest(observation);
+    } catch {
+      // Observability must never break a fetch.
+    }
   }
 
   private async rawFetchOnce(
@@ -897,7 +993,7 @@ export class PoliteHttpClient {
           currentUrl.href,
         );
       }
-      if (merged.requestBudget && merged.requestBudget.remaining() === 0) {
+      if (merged.requestBudget && merged.requestBudget.remaining(currentUrl.href) === 0) {
         throw new TcgHttpError(
           "BUDGET_EXCEEDED",
           `Shared request budget exhausted (${merged.requestBudget.maxRequests})`,
@@ -921,7 +1017,7 @@ export class PoliteHttpClient {
             currentUrl.href,
           );
         }
-        if (merged.requestBudget && !merged.requestBudget.tryConsume()) {
+        if (merged.requestBudget && !merged.requestBudget.tryConsume(currentUrl.href)) {
           throw new TcgHttpError(
             "BUDGET_EXCEEDED",
             `Shared request budget exhausted (${merged.requestBudget.maxRequests})`,
@@ -942,12 +1038,19 @@ export class PoliteHttpClient {
         const onParentAbort = () => controller.abort(merged.signal?.reason);
         merged.signal?.addEventListener("abort", onParentAbort, { once: true });
         const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let sent = false;
+        const startedMs = Date.now();
+        let obsStatus: number | null = null;
+        let obsBytes = 0;
+        let obsError: TcgHttpErrorCode | null = null;
+        let obsRetryAfter: string | null = null;
         try {
           const pinnedAddress =
             !customFetcher || merged.dnsLookup
               ? await resolveAndValidatePinnedAddress(currentUrl, merged.dnsLookup ?? defaultDnsLookup, controller.signal)
               : null;
           this.metrics.requestsSent++;
+          sent = true;
           const response = customFetcher
             ? await customFetcher(currentUrl.href, {
                 redirect: "manual",
@@ -955,6 +1058,8 @@ export class PoliteHttpClient {
                 headers,
               })
             : await pinnedHttpsFetch(currentUrl, pinnedAddress!, headers, controller.signal);
+          obsStatus = response.status;
+          if (response.status === 429 || response.status === 503) obsRetryAfter = response.headers.get("retry-after");
 
           if (response.status === 304) {
             await response.body?.cancel();
@@ -1013,6 +1118,7 @@ export class PoliteHttpClient {
           if (contentType) validateCharset(contentType, currentUrl.href);
           const { text: body, bytes } = await readStreamText(response, currentUrl.href, maxBytes);
           this.metrics.bytesDownloaded += bytes;
+          obsBytes = bytes;
 
           if (isAntiBotChallenge(response.status, response.headers, body.slice(0, 4096))) {
             this.metrics.blockedErrors++;
@@ -1070,9 +1176,13 @@ export class PoliteHttpClient {
           };
         } catch (cause) {
           this.metrics.failedRequests++;
-          if (cause instanceof TcgHttpError) throw cause;
+          if (cause instanceof TcgHttpError) {
+            obsError = cause.code;
+            throw cause;
+          }
           this.metrics.transientErrors++;
           const timedOut = controller.signal.aborted;
+          obsError = timedOut ? "TIMEOUT" : "NETWORK";
           const detail = cause instanceof Error ? cause.message : "unknown error";
           throw new TcgHttpError(
             timedOut ? "TIMEOUT" : "NETWORK",
@@ -1086,6 +1196,18 @@ export class PoliteHttpClient {
           clearTimeout(timer);
           merged.signal?.removeEventListener("abort", onParentAbort);
           controller.abort();
+          if (sent) {
+            this.observe(merged, {
+              url: currentUrl.href,
+              host,
+              status: obsStatus,
+              errorCode: obsError,
+              bytes: obsBytes,
+              durationMs: Date.now() - startedMs,
+              retryAfterRaw: obsRetryAfter,
+              startedAt: new Date(startedMs).toISOString(),
+            });
+          }
         }
       } finally {
         this.releaseHostConcurrency(host);

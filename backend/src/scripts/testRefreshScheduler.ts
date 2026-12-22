@@ -1,6 +1,7 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import pg from "pg";
 
 const schema = "pricelens_scheduler_test_" + randomUUID().replaceAll("-", "");
 const dbUrl = new URL(process.env.DATABASE_URL!);
@@ -26,6 +27,8 @@ const {
   runPriceRefreshCycle,
   SUBFEED_DUE_SQL,
   maybeStartPlatformCooldown,
+  classifyRequestRoute,
+  RECOVERY_PROBE_REQUEST_BUDGET,
 } = await import("../services/priceRefreshScheduler.js");
 const { ShopifyAdapter } = await import("../ingestion/shopifyAdapter.js");
 const { runShopifyCollectionSubfeedsIngestion, subfeedDeadlineMs, DEPTH_LIMIT_REACHED } = await import("../ingestion/tcgCatalogRunner.js");
@@ -1135,23 +1138,35 @@ async function runRateLimitTests(): Promise<void> {
   const args = { platform: "SHOPIFY", atIso: new Date().toISOString(), windowSeconds: 600, minRetailers: 3, baseSeconds: 900, maxSeconds: 7200, jitterFactor: 1, retryAfterSeconds: null, reason: "test" };
   const concurrent = await Promise.all([maybeStartPlatformCooldown(pool, args), maybeStartPlatformCooldown(pool, args)]);
   assert.deepEqual(concurrent, [null, null]);
-  // An expired cooldown followed by new widespread throttling escalates (strike 2, 30 min).
-  // The cooldown has just ended: throttling seen before it ended is not counted again.
+  // When the cooldown ends, a single recovery probe goes first instead of every due retailer at once.
+  // The probe is the retailer without strikes of its own; when it is throttled again the platform
+  // cooldown restarts with escalation (strike 2, 30 min) from that one observation, and the probe
+  // retailer's own strike count is not raised. The cooldown has just ended: throttling seen before
+  // it ended is not counted again.
   await pool.query(`UPDATE platform_rate_limit_cooldowns SET cooldown_until = clock_timestamp()`);
   await pool.query(`UPDATE retailers SET rate_limited_until = now() - interval '1 minute', next_refresh_at = now() - interval '1 minute' WHERE slug = ANY($1)`, [hosts]);
   await pool.query(`UPDATE scrape_jobs SET next_attempt_at = scheduled_at WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
   log.length = 0;
   const second = await runPriceRefreshCycle({ ...cycle, maxRateLimitedRetailersPerCycle: 4 });
-  assert.equal(second.rateLimitedJobs, 3);
+  assert.equal(second.processedJobs, 1, "only the recovery probe runs");
+  assert.equal(second.rateLimitedJobs, 1);
+  assert.equal(second.deferredForRecoveryProbe, 3);
+  assert.equal(log.length, 1, "a throttled probe costs one request");
+  const probeSlug = second.results[0]!.slug;
+  assert.equal(probeSlug, states.find(r => r.rate_limit_strikes === 0)!.slug, "the probe is the retailer without strikes");
+  assert.deepEqual(second.recoveryProbes, [{ platform: "SHOPIFY", slug: probeSlug, outcome: "STILL_THROTTLED" }]);
   const escalated = (await pool.query(`SELECT * FROM platform_rate_limit_cooldowns`)).rows[0];
   assert.equal(escalated.strikes, 2);
+  assert.equal(escalated.distinct_retailers, 1);
   assert.ok(Math.abs(minutesFromNow(escalated.cooldown_until) - 30) < 2);
-  const strikes = (await pool.query(`SELECT rate_limit_strikes, rate_limited_until FROM retailers WHERE slug = ANY($1) AND rate_limit_strikes = 2`, [hosts])).rows;
-  assert.ok(strikes.length >= 2, "retailers throttled again move to strike 2");
-  assert.ok(strikes.every(r => Math.abs(minutesFromNow(r.rate_limited_until) - 20) < 1), "the second pause doubles to 20 min");
-  console.log("PASS repeated throttling escalates both backoffs with bounded growth");
+  const probeState = (await pool.query(`SELECT rate_limit_strikes, rate_limited_until FROM retailers WHERE slug = $1`, [probeSlug])).rows[0];
+  assert.equal(probeState.rate_limit_strikes, 0, "a throttled probe does not add a retailer strike");
+  assert.ok(Math.abs(minutesFromNow(probeState.rate_limited_until) - 10) < 1);
+  const probeEvent = (await pool.query(`SELECT platform_cooldown_triggered FROM rate_limit_events ORDER BY id DESC LIMIT 1`)).rows[0];
+  assert.equal(probeEvent.platform_cooldown_triggered, true);
+  console.log("PASS after a cooldown a single probe goes first; a throttled probe escalates the platform cooldown only");
 
-  // Fairness: retailers still recovering from 429 cannot take every slot.
+  // Fairness: retailers still recovering from 429 cannot take every slot (the platform itself has recovered).
   await pool.query(`UPDATE platform_rate_limit_cooldowns SET cooldown_until = now() - interval '3 hours'`);
   await pool.query(`UPDATE retailers SET rate_limited_until = NULL, rate_limit_strikes = 2, next_refresh_at = now() - interval '1 minute' WHERE slug = ANY($1)`, [hosts]);
   await pool.query(`UPDATE scrape_jobs SET next_attempt_at = scheduled_at WHERE status = 'PENDING' AND retailer_id = ANY($1::bigint[])`, [[...ids.values()]]);
@@ -1182,11 +1197,390 @@ async function runRateLimitTests(): Promise<void> {
   await pool.query(`DELETE FROM platform_rate_limit_cooldowns`);
 }
 
+// ---- Recovery probe, mid-cycle cooldown stop, US scope, request accounting and deadline metrics ----
+async function runP0SchedulingTests(): Promise<void> {
+  await pool.query(`DELETE FROM rate_limit_events; DELETE FROM platform_rate_limit_cooldowns`);
+
+  // Request routes are classified from the URL path only.
+  assert.equal(classifyRequestRoute("https://a.example/robots.txt"), "robots");
+  assert.equal(classifyRequestRoute("https://a.example/products.json?limit=250&page=3"), "catalog_page");
+  assert.equal(classifyRequestRoute("https://a.example/collections/pokemon/products.json?page=2"), "catalog_page");
+  assert.equal(classifyRequestRoute("https://a.example/collections.json?page=1"), "collection_discovery");
+  assert.equal(classifyRequestRoute("https://a.example/meta.json"), "shop_metadata");
+  assert.equal(classifyRequestRoute("https://a.example/products/charizard.json"), "product_page");
+  assert.equal(classifyRequestRoute("https://a.example/sitemap_products_1.xml?from=1"), "sitemap");
+  assert.equal(classifyRequestRoute("https://a.example/cart"), "other");
+  assert.equal(classifyRequestRoute("not a url"), "other");
+  console.log("PASS request routes are classified for accounting");
+
+  // A. Successful recovery probe: one small job, strikes reset, then normal scheduling resumes.
+  const probeHosts = ["pr-a", "pr-b", "pr-c"];
+  for (const slug of probeHosts) await seedRetailer(`${slug} store`, slug, 24);
+  await pool.query(`UPDATE retailers SET rate_limit_strikes = 3 WHERE slug IN ('pr-a', 'pr-b')`);
+  await pool.query(
+    `INSERT INTO platform_rate_limit_cooldowns (platform, cooldown_until, strikes, triggered_at, distinct_retailers, reason, updated_at)
+     VALUES ('SHOPIFY', now() - interval '1 minute', 4, now() - interval '2 hours', 4, 'test', now() - interval '2 hours')`,
+  );
+  const probeLog: FetchLog[] = [];
+  const events: Array<{ route: string; recoveryProbe: boolean; retailerSlug: string }> = [];
+  const probeHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0,
+    fetcher: catalogFetch(probeLog, url => jsonResponse({ products: [cardProduct(Number(url.searchParams.get("page") ?? 1) + 700)] })),
+  });
+  const probeCycle = {
+    pool, httpClient: probeHttp, retailerSlugs: probeHosts, concurrency: 3, maxRetailers: 3, force: true,
+    maxRateLimitedRetailersPerCycle: 3, defaultPageSize: 1, maxPagesPerRetailer: 10, random: () => 0.5,
+    onRequest: (e: { route: string; recoveryProbe: boolean; retailerSlug: string }) => events.push(e),
+  };
+  const probed = await runPriceRefreshCycle(probeCycle);
+  assert.equal(probed.processedJobs, 1);
+  assert.equal(probed.results[0]!.slug, "pr-c", "the probe prefers a retailer without strikes");
+  assert.equal(probed.deferredForRecoveryProbe, 2);
+  assert.deepEqual(probed.recoveryProbes, [{ platform: "SHOPIFY", slug: "pr-c", outcome: "RECOVERED" }]);
+  assert.ok(probed.results[0]!.requestsSent <= RECOVERY_PROBE_REQUEST_BUDGET, "the probe stays within its small budget");
+  assert.equal(probeLog.filter(l => l.url.includes("pr-c.invalid")).length, 1, "exactly one catalog request although the store has more pages");
+  assert.equal(probed.results[0]!.status, "PARTIAL", "a probe cut short by its budget saves progress for later");
+  const recovered = (await pool.query(`SELECT strikes, updated_at > cooldown_until AS confirmed FROM platform_rate_limit_cooldowns WHERE platform = 'SHOPIFY'`)).rows[0];
+  assert.equal(recovered.strikes, 1, "strikes return to the minimum");
+  assert.equal(recovered.confirmed, true, "recovery is recorded after the cooldown's end");
+  // A later cooldown on a recovered platform starts again at the base duration (15 min), not strike 5.
+  const savedRow = (await pool.query(`SELECT * FROM platform_rate_limit_cooldowns WHERE platform = 'SHOPIFY'`)).rows[0];
+  await pool.query(
+    `INSERT INTO rate_limit_events (retailer_id, platform, host, observed_at, http_status, response_headers, rate_limit_strike, applied_pause_seconds)
+     SELECT id, 'SHOPIFY', 'pr-a.invalid', clock_timestamp(), 429, '{}'::jsonb, 1, 600 FROM retailers WHERE slug = 'pr-a'`,
+  );
+  const restarted = await maybeStartPlatformCooldown(pool, {
+    // One second later: the event's microsecond timestamp must not fall after a millisecond-rounded "now".
+    platform: "SHOPIFY", atIso: new Date(Date.now() + 1000).toISOString(), windowSeconds: 600, minRetailers: 1, baseSeconds: 900,
+    maxSeconds: 7200, jitterFactor: 1, retryAfterSeconds: null, reason: "test",
+  });
+  assert.ok(restarted && Math.abs(minutesFromNow(restarted) - 15) < 1, "base duration after a confirmed recovery");
+  assert.equal((await pool.query(`SELECT strikes FROM platform_rate_limit_cooldowns`)).rows[0].strikes, 1);
+  await pool.query(`DELETE FROM rate_limit_events`);
+  await pool.query(
+    `UPDATE platform_rate_limit_cooldowns SET cooldown_until = $1, strikes = $2, triggered_at = $3, updated_at = $4, reason = $5`,
+    [savedRow.cooldown_until, savedRow.strikes, savedRow.triggered_at, savedRow.updated_at, savedRow.reason],
+  );
+  assert.ok(events.length > 0 && events.every(e => e.recoveryProbe && e.retailerSlug === "pr-c"));
+  assert.ok(probed.requestStats["SHOPIFY:catalog_page"]!.requests >= 1);
+  assert.equal(probed.requestStats["SHOPIFY:catalog_page"]!.ok, probed.requestStats["SHOPIFY:catalog_page"]!.requests);
+  events.length = 0;
+  const resumed = await runPriceRefreshCycle(probeCycle);
+  assert.equal(resumed.deferredForRecoveryProbe, 0);
+  assert.deepEqual(resumed.recoveryProbes, []);
+  assert.ok(new Set(resumed.results.map(r => r.slug)).has("pr-a"), "after recovery every due retailer is scheduled again");
+  assert.ok(events.every(e => !e.recoveryProbe));
+  console.log("PASS a successful recovery probe resets platform strikes; normal scheduling resumes next cycle");
+
+  // B. A cooldown that starts mid-cycle stops jobs already running on that platform at their next request.
+  await pool.query(`DELETE FROM rate_limit_events; DELETE FROM platform_rate_limit_cooldowns`);
+  const stopHosts = ["st-a", "st-b", "st-c", "st-slow"];
+  for (const slug of stopHosts) await seedRetailer(`${slug} store`, slug, 24);
+  const stopLog: FetchLog[] = [];
+  const waitForCooldown = async () => {
+    for (let i = 0; i < 500; i++) {
+      if ((await pool.query(`SELECT 1 FROM platform_rate_limit_cooldowns WHERE cooldown_until > now()`)).rowCount) return;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error("cooldown never started");
+  };
+  const stopHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0,
+    fetcher: async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (url.hostname === "st-slow.invalid" && url.pathname === "/products.json") await waitForCooldown();
+      return catalogFetch(stopLog, u =>
+        u.hostname === "st-slow.invalid"
+          ? jsonResponse({ products: [cardProduct(Number(u.searchParams.get("page") ?? 1) + 800)] })
+          : new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain" } }))(input, init);
+    },
+  });
+  const stopped = await runPriceRefreshCycle({
+    pool, httpClient: stopHttp, retailerSlugs: stopHosts, concurrency: 4, maxRetailers: 4, force: true,
+    defaultPageSize: 1, maxPagesPerRetailer: 10, random: () => 0.5,
+  });
+  assert.equal(stopped.rateLimitedJobs, 3);
+  assert.equal(stopped.stoppedByCooldown, 1);
+  const slow = stopped.results.find(r => r.slug === "st-slow")!;
+  assert.equal(slow.status, "PARTIAL", "the running job ends as a partial refresh with progress kept");
+  // Depending on timing the cooldown starts before or during the first catalog request; either way
+  // nothing after it is sent.
+  assert.equal(stopLog.filter(l => l.url.includes("st-slow") && !l.url.endsWith("page=1")).length, 0, "no request after the cooldown started");
+  assert.ok(stopped.requestStats["SHOPIFY:catalog_page"]!.rateLimited === 3);
+  console.log("PASS a cooldown starting mid-cycle stops in-flight jobs on that platform at their next request");
+  await pool.query(`DELETE FROM rate_limit_events; DELETE FROM platform_rate_limit_cooldowns`);
+
+  // C. Unfiltered cycles schedule only US retailers; explicit targets and the opt-in still work.
+  const usId = await seedRetailer("US Store", "mk-us", 24);
+  const caId = await seedRetailer("CA Store", "mk-ca", 24);
+  await seedRetailer("Unknown Store", "mk-unknown", 24);
+  await pool.query(`UPDATE retailers SET country_code = 'US' WHERE id = $1`, [usId]);
+  await pool.query(`UPDATE retailers SET country_code = 'CA' WHERE id = $1`, [caId]);
+  const unfiltered = await runPriceRefreshCycle({ pool, dryRun: true, maxRetailers: 500 });
+  const planned = new Set(unfiltered.plan.map(p => p.slug));
+  assert.ok(planned.has("mk-us"));
+  assert.ok(!planned.has("mk-ca") && !planned.has("mk-unknown"), "non-US and unverified retailers are not scheduled by default");
+  const optIn = new Set((await runPriceRefreshCycle({ pool, dryRun: true, maxRetailers: 500, includeNonUsRetailers: true })).plan.map(p => p.slug));
+  assert.ok(optIn.has("mk-ca") && optIn.has("mk-unknown"));
+  const explicit = await runPriceRefreshCycle({ pool, dryRun: true, retailerSlug: "mk-ca" });
+  assert.deepEqual(explicit.plan.map(p => p.slug), ["mk-ca"], "an explicit retailer target is always honoured");
+  console.log("PASS unfiltered cycles schedule US retailers only; explicit targets and opt-in still apply");
+
+  // D. Newly-fresh accounting and refresh-deadline metrics (mk-us is the only US retailer in this schema).
+  const usHttp = new PoliteHttpClient({
+    minHostDelayMs: 0, maxRetries: 0,
+    fetcher: catalogFetch([], url => url.searchParams.get("page") === "1" || !url.searchParams.has("page")
+      ? jsonResponse({ products: [cardProduct(901), cardProduct(902), cardProduct(903)] })
+      : jsonResponse({ products: [] })),
+  });
+  const firstFill = await runPriceRefreshCycle({ pool, httpClient: usHttp, retailerSlug: "mk-us", force: true });
+  assert.equal(firstFill.results[0]!.listingsNewlyFresh, 3, "new listings count as newly fresh");
+  const again = await runPriceRefreshCycle({ pool, httpClient: usHttp, retailerSlug: "mk-us", force: true });
+  assert.equal(again.results[0]!.listingsNewlyFresh, 0, "re-checking fresh listings is not freshness progress");
+  await pool.query(`UPDATE listings SET first_seen_at = now() - interval '30 hours', last_checked_at = now() - interval '30 hours', last_seen_at = now() - interval '30 hours' WHERE retailer_id = $1`, [usId]);
+  const revived = await runPriceRefreshCycle({ pool, httpClient: usHttp, retailerSlug: "mk-us", force: true });
+  assert.equal(revived.results[0]!.listingsNewlyFresh, 3, "stale listings made fresh again are counted");
+
+  const ids3 = (await pool.query<{ id: string }>(`SELECT id::text AS id FROM listings WHERE retailer_id = $1 ORDER BY id`, [usId])).rows.map(r => r.id);
+  await pool.query(`UPDATE listings SET last_checked_at = now() - interval '23 hours 30 minutes' WHERE id = $1`, [ids3[0]]);
+  await pool.query(`UPDATE listings SET last_checked_at = now() - interval '20 hours' WHERE id = $1`, [ids3[1]]);
+  await pool.query(`UPDATE listings SET last_checked_at = now() - interval '30 hours' WHERE id = $1`, [ids3[2]]);
+  const snap = await collectSchedulerMonitoringSnapshot(pool);
+  assert.equal(snap.activeUsUsdListings, 3);
+  assert.equal(snap.fresh24hListings, 2);
+  assert.equal(snap.staleListings, 1);
+  assert.equal(snap.expiringWithin1h, 1);
+  assert.equal(snap.expiringWithin6h, 2);
+  console.log("PASS newly-fresh listings are counted once and deadline metrics report the expiry queue");
+
+  // The official freshness definition is unchanged: the one-pass snapshot equals the pre-P0 queries.
+  await pool.query(`UPDATE listings SET last_checked_at = NULL WHERE id = (SELECT min(id) FROM listings WHERE retailer_id <> $1)`, [usId]);
+  await pool.query(`UPDATE retailers SET country_code = 'US' WHERE slug IN ('pr-a', 'st-slow')`);
+  const legacy = (await pool.query<{ a: number; f: number }>(`
+    SELECT
+      (SELECT count(*)::int FROM listings l JOIN retailers r ON r.id = l.retailer_id
+        WHERE l.is_active = TRUE AND r.is_active = TRUE AND r.country_code = 'US' AND l.latest_currency = 'USD') AS a,
+      (SELECT count(*)::int FROM listings l JOIN retailers r ON r.id = l.retailer_id
+        WHERE l.is_active = TRUE AND r.is_active = TRUE AND r.country_code = 'US' AND l.latest_currency = 'USD'
+          AND l.last_checked_at IS NOT NULL AND l.last_checked_at BETWEEN now() - interval '24 hours' AND now()) AS f`)).rows[0]!;
+  const current = await collectSchedulerMonitoringSnapshot(pool);
+  assert.ok(legacy.a > 3, "the comparison covers more than one retailer");
+  assert.equal(current.activeUsUsdListings, legacy.a);
+  assert.equal(current.fresh24hListings, legacy.f);
+  assert.equal(current.staleListings, legacy.a - legacy.f);
+  console.log("PASS the snapshot's denominator and fresh count equal the pre-P0 definition");
+}
+
+// ---- Release review: probe exclusivity across processes, probe request limit, restarts, explicit targets ----
+async function runReleaseReviewTests(): Promise<void> {
+  await pool.query(`DELETE FROM rate_limit_events; DELETE FROM platform_rate_limit_cooldowns`);
+  const awaitRecovery = () => pool.query(
+    `INSERT INTO platform_rate_limit_cooldowns (platform, cooldown_until, strikes, triggered_at, distinct_retailers, reason, updated_at)
+     VALUES ('SHOPIFY', now() - interval '1 minute', 4, now() - interval '2 hours', 3, 'test', now() - interval '2 hours')
+     ON CONFLICT (platform) DO UPDATE SET cooldown_until = EXCLUDED.cooldown_until, strikes = 4,
+       triggered_at = EXCLUDED.triggered_at, updated_at = EXCLUDED.updated_at, reason = 'test'`,
+  );
+  type Seen = { url: string; slug: string };
+  const routeOf = (u: string) => (new URL(u).pathname === "/robots.txt" ? "robots" : "catalog");
+
+  // R1. The probe sends exactly one catalog request, with robots.txt uncached and cached.
+  for (const slug of ["rv-a", "rv-b", "rv-c", "rv-d"]) await seedRetailer(`${slug} store`, slug, 24);
+  await awaitRecovery();
+  const r1: Seen[] = [];
+  const pagingFetch: typeof fetch = async input => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    r1.push({ url, slug: new URL(url).hostname.replace(".invalid", "") });
+    if (routeOf(url) === "robots") return new Response("User-agent: *\nAllow: /\n", { status: 200, headers: { "content-type": "text/plain" } });
+    return jsonResponse({ products: [cardProduct(Number(new URL(url).searchParams.get("page") ?? 1) + 950)] });
+  };
+  const sharedHttp = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 2, retryBaseDelayMs: 1, fetcher: pagingFetch });
+  const rvCycle = { pool, httpClient: sharedHttp, retailerSlugs: ["rv-a"], force: true, defaultPageSize: 1, maxPagesPerRetailer: 10, random: () => 0.5 };
+  const uncached = await runPriceRefreshCycle(rvCycle);
+  assert.equal(uncached.recoveryProbes[0]!.outcome, "RECOVERED");
+  assert.deepEqual(r1.map(r => routeOf(r.url)), ["robots", "catalog"], "uncached: one policy check and one catalog request");
+  await awaitRecovery();
+  r1.length = 0;
+  sharedHttp.seedRobotsRules("https://rv-b.invalid", "User-agent: *\nAllow: /\n");
+  const cachedRun = await runPriceRefreshCycle({ ...rvCycle, retailerSlugs: ["rv-b"] });
+  assert.equal(cachedRun.recoveryProbes[0]!.outcome, "RECOVERED");
+  assert.deepEqual(r1.map(r => routeOf(r.url)), ["catalog"], "cached robots.txt: the spare slot is not used for a second page");
+  console.log("PASS a recovery probe sends exactly one catalog request with or without a cached robots.txt");
+
+  // R2. Two worker processes (separate connection pools) never hold the same probe slot.
+  await awaitRecovery();
+  const otherProcess = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
+  try {
+    let entered!: () => void;
+    const probeEntered = new Promise<void>(r => { entered = r; });
+    let release!: () => void;
+    const releaseProbe = new Promise<void>(r => { release = r; });
+    const r2: Seen[] = [];
+    const blockingFetch: typeof fetch = async input => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const slug = new URL(url).hostname.replace(".invalid", "");
+      r2.push({ url, slug });
+      if (routeOf(url) === "robots") return new Response("User-agent: *\nAllow: /\n", { status: 200, headers: { "content-type": "text/plain" } });
+      if (slug === "rv-c") {
+        entered();
+        await releaseProbe;
+      }
+      return new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain" } });
+    };
+    const mk = () => new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher: blockingFetch });
+    const first = runPriceRefreshCycle({ pool, httpClient: mk(), retailerSlugs: ["rv-c"], force: true, random: () => 0.5 });
+    await probeEntered;
+    const second = await runPriceRefreshCycle({ pool: otherProcess, httpClient: mk(), retailerSlugs: ["rv-d"], force: true, random: () => 0.5 });
+    assert.deepEqual(second.recoveryProbes, [{ platform: "SHOPIFY", slug: "rv-d", outcome: "SLOT_TAKEN" }]);
+    assert.equal(r2.filter(r => r.slug === "rv-d").length, 0, "the second process sends nothing while the slot is held");
+    release();
+    const firstDone = await first;
+    assert.deepEqual(firstDone.recoveryProbes, [{ platform: "SHOPIFY", slug: "rv-c", outcome: "STILL_THROTTLED" }]);
+    assert.equal(r2.filter(r => r.slug === "rv-c" && routeOf(r.url) === "catalog").length, 1);
+    // A restarted process (new pool and client) sees the restarted cooldown and sends nothing.
+    r2.length = 0;
+    const afterRestart = await runPriceRefreshCycle({ pool: otherProcess, httpClient: mk(), retailerSlugs: ["rv-c", "rv-d"], force: true });
+    assert.equal(r2.length, 0);
+    assert.ok(afterRestart.plan.every(p => p.action === "SKIP_PAUSED"));
+    const lockFree = (await pool.query(`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory'`)).rows[0].n;
+    assert.equal(lockFree, 0, "no advisory lock is left behind");
+  } finally {
+    await otherProcess.end();
+  }
+  console.log("PASS two worker processes never probe the same platform at once; cooldowns survive restarts");
+
+  // R3. A probe slot taken after another process already resolved recovery sends nothing (re-check under the lock).
+  await awaitRecovery();
+  await pool.query(`UPDATE retailers SET rate_limited_until = NULL, next_refresh_at = now() - interval '1 minute' WHERE slug = 'rv-d'`);
+  await pool.query(`UPDATE scrape_jobs SET status = 'CANCELLED', finished_at = clock_timestamp() WHERE status = 'PENDING' AND retailer_id IN (SELECT id FROM retailers WHERE slug LIKE 'rv-%')`);
+  const hookedPool = new Proxy(pool, {
+    get(target, prop) {
+      if (prop === "connect") {
+        return async () => {
+          const client = await target.connect();
+          return new Proxy(client, {
+            get(c, cp) {
+              if (cp === "query") {
+                return async (...args: unknown[]) => {
+                  if (String(args[0]).includes("pg_try_advisory_lock")) {
+                    // Another process finished a successful probe between this cycle's plan and its lock.
+                    await target.query(`UPDATE platform_rate_limit_cooldowns SET strikes = 1, updated_at = clock_timestamp()`);
+                  }
+                  return (c.query as (...a: unknown[]) => unknown)(...args);
+                };
+              }
+              const v = Reflect.get(c, cp);
+              return typeof v === "function" ? v.bind(c) : v;
+            },
+          });
+        };
+      }
+      const v = Reflect.get(target, prop);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  const r3: Seen[] = [];
+  const resolved = await runPriceRefreshCycle({
+    pool: hookedPool, retailerSlugs: ["rv-d"], force: true,
+    httpClient: new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher: async input => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      r3.push({ url, slug: "rv-d" });
+      return jsonResponse({ products: [] });
+    } }),
+  });
+  assert.deepEqual(resolved.recoveryProbes, [{ platform: "SHOPIFY", slug: "rv-d", outcome: "ALREADY_RESOLVED" }]);
+  assert.equal(r3.length, 0);
+  console.log("PASS a probe whose platform was resolved meanwhile is not sent");
+
+  // R4. Explicit targets and --force never bypass access restrictions, retailer pauses or a platform cooldown.
+  await pool.query(`DELETE FROM platform_rate_limit_cooldowns`);
+  const authId = await seedRetailer("Auth Store", "ex-auth", 24);
+  const pausedId = await seedRetailer("Paused Store", "ex-paused", 24);
+  const caAuthId = await seedRetailer("CA Auth Store", "ex-ca-auth", 24);
+  await pool.query(`UPDATE retailers SET retailer_lifecycle_status = 'REQUIRES_AUTHORIZED_ACCESS' WHERE id IN ($1, $2)`, [authId, caAuthId]);
+  await pool.query(`UPDATE retailers SET country_code = 'CA' WHERE id = $1`, [caAuthId]);
+  await pool.query(`UPDATE retailers SET rate_limited_until = now() + interval '1 hour', rate_limit_strikes = 2 WHERE id = $1`, [pausedId]);
+  const r4: string[] = [];
+  const r4Http = new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 0, fetcher: async input => {
+    r4.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    return jsonResponse({ products: [] });
+  } });
+  for (const slug of ["ex-auth", "ex-paused", "ex-ca-auth"]) {
+    const res = await runPriceRefreshCycle({ pool, httpClient: r4Http, retailerSlug: slug, force: true, includeNonUsRetailers: true });
+    assert.equal(res.processedJobs, 0, `${slug} is not refreshed`);
+    assert.equal(res.plan[0]!.action, "SKIP_PAUSED");
+  }
+  await pool.query(
+    `INSERT INTO platform_rate_limit_cooldowns (platform, cooldown_until, strikes, triggered_at, distinct_retailers, reason, updated_at)
+     VALUES ('SHOPIFY', now() + interval '30 minutes', 2, now(), 3, 'test', now())`,
+  );
+  const underCooldown = await runPriceRefreshCycle({ pool, httpClient: r4Http, retailerSlugs: ["rv-a", "rv-b"], force: true, includeNonUsRetailers: true });
+  assert.equal(underCooldown.processedJobs, 0);
+  assert.ok(underCooldown.plan.every(p => /Platform-wide rate-limit cooldown/.test(p.reason)));
+  assert.equal(r4.length, 0, "no request reaches a restricted or cooling-down retailer");
+  await pool.query(`DELETE FROM platform_rate_limit_cooldowns`);
+  console.log("PASS explicit targets and --force cannot bypass access restrictions, pauses or platform cooldowns");
+
+  // R5. An inconclusive probe (5xx, network error) holds the platform; no immediate re-probe with another store.
+  for (const slug of ["in-a", "in-b", "in-c"]) await seedRetailer(`${slug} store`, slug, 24);
+  await awaitRecovery();
+  const r5: Seen[] = [];
+  let mode: "500" | "network" | "ok" = "500";
+  const r5Fetch: typeof fetch = async input => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    r5.push({ url, slug: new URL(url).hostname.replace(".invalid", "") });
+    if (routeOf(url) === "robots") return new Response("User-agent: *\nAllow: /\n", { status: 200, headers: { "content-type": "text/plain" } });
+    if (mode === "500") return new Response("upstream error", { status: 500, headers: { "content-type": "text/plain" } });
+    if (mode === "network") throw new TypeError("socket hang up");
+    return jsonResponse({ products: [cardProduct(990)] });
+  };
+  const r5Cycle = () => runPriceRefreshCycle({
+    pool, retailerSlugs: ["in-a", "in-b", "in-c"], maxRetailers: 3, random: () => 0.5,
+    httpClient: new PoliteHttpClient({ minHostDelayMs: 0, maxRetries: 2, retryBaseDelayMs: 1, fetcher: r5Fetch }),
+  });
+  const expireHold = () => pool.query(
+    `UPDATE platform_rate_limit_cooldowns SET cooldown_until = cooldown_until - interval '16 minutes', updated_at = updated_at - interval '16 minutes'`,
+  );
+  const inc1 = await r5Cycle();
+  assert.equal(inc1.recoveryProbes.length, 1);
+  assert.equal(inc1.recoveryProbes[0]!.outcome, "INCONCLUSIVE");
+  assert.equal(r5.filter(r => routeOf(r.url) === "catalog").length, 1, "the 5xx is not retried by a probe");
+  const held = (await pool.query(`SELECT strikes, cooldown_until, updated_at < cooldown_until AS awaiting FROM platform_rate_limit_cooldowns`)).rows[0];
+  assert.equal(held.strikes, 4, "an inconclusive probe does not escalate");
+  assert.ok(Math.abs(minutesFromNow(held.cooldown_until) - 15) < 1, "the platform is held for the base duration");
+  assert.equal(held.awaiting, true, "after the hold the platform still needs a probe");
+  r5.length = 0;
+  const immediate = await r5Cycle();
+  assert.equal(r5.length, 0, "no immediate second probe with another retailer");
+  assert.deepEqual(immediate.recoveryProbes, []);
+  assert.ok(immediate.plan.every(p => p.action === "SKIP_PAUSED"));
+  // After the hold: exactly one new probe. A network error is also inconclusive and holds again.
+  await expireHold();
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE slug LIKE 'in-%'`);
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = now() - interval '1 minute' WHERE status = 'PENDING' AND retailer_id IN (SELECT id FROM retailers WHERE slug LIKE 'in-%')`);
+  mode = "network";
+  const inc2 = await r5Cycle();
+  assert.equal(inc2.recoveryProbes.length, 1);
+  assert.equal(inc2.recoveryProbes[0]!.outcome, "INCONCLUSIVE");
+  assert.equal(r5.filter(r => routeOf(r.url) === "catalog").length, 1);
+  assert.ok(minutesFromNow((await pool.query(`SELECT cooldown_until FROM platform_rate_limit_cooldowns`)).rows[0].cooldown_until) > 14);
+  // A conclusive probe after the next hold ends the cycle of holds.
+  await expireHold();
+  await pool.query(`UPDATE retailers SET next_refresh_at = now() - interval '1 minute' WHERE slug LIKE 'in-%'`);
+  await pool.query(`UPDATE scrape_jobs SET next_attempt_at = now() - interval '1 minute' WHERE status = 'PENDING' AND retailer_id IN (SELECT id FROM retailers WHERE slug LIKE 'in-%')`);
+  mode = "ok";
+  const ok3 = await r5Cycle();
+  assert.equal(ok3.recoveryProbes[0]!.outcome, "RECOVERED");
+  await pool.query(`DELETE FROM platform_rate_limit_cooldowns`);
+  console.log("PASS an inconclusive probe holds the platform for the base duration; no immediate re-probe");
+}
+
 try {
   await runTests();
   await runDeadlineTests();
   await runCappedCollectionTests();
   await runRateLimitTests();
+  await runP0SchedulingTests();
+  await runReleaseReviewTests();
 } finally {
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   const check = await pool.query<{ leftover: string | null }>(

@@ -25,7 +25,7 @@
     "refresh:tcg": "node --import tsx src/scripts/runPriceRefresh.ts",
     "benchmark:api": "node --import tsx src/scripts/benchmarkCardApi.ts",
     "import:retailers": "node --import tsx src/scripts/importRetailers.ts",
-    "test:tcg": "node --import tsx src/scripts/testTcgIngestion.ts",
+    "test:tcg": "node --import tsx src/scripts/testTcgIngestion.ts && node --import tsx src/scripts/testHttpRequestPolicy.ts",
     "test:tcg:db": "node --import tsx src/scripts/testTcgPersistence.ts",
     "test:tcg:comparison": "node --import tsx src/scripts/testTcgComparisonIntegration.ts",
     "test:shipping": "node --import tsx src/scripts/testShippingPolicy.ts",

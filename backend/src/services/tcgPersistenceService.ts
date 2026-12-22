@@ -69,6 +69,11 @@ export interface BatchPersistenceSummary {
   priceHistoryWritten: number;
   unchangedSnapshotsSkipped: number;
   delistedCount: number;
+  /**
+   * Listings that were stale (never checked, or last checked more than 24 hours before this check)
+   * and are fresh after this write: the unit of freshness progress, unlike offers downloaded.
+   */
+  listingsNewlyFresh: number;
   pendingReasons: Record<string, number>;
   excludedReasons: Record<string, number>;
 }
@@ -1641,12 +1646,13 @@ export async function persistTcgOfferBatchInTransaction(
     priceHistoryWritten: 0,
     unchangedSnapshotsSkipped: 0,
     delistedCount: 0,
+    listingsNewlyFresh: 0,
     pendingReasons: {},
     excludedReasons: {},
   };
 
   if (input.notModifiedOfferKeys && input.notModifiedOfferKeys.length > 0) {
-    const res = await db.query<{ id: string }>(
+    const res = await db.query<{ id: string; became_fresh: boolean }>(
       `UPDATE listings
        SET last_checked_at = $3::timestamptz,
            last_seen_at = GREATEST(last_seen_at, $3::timestamptz),
@@ -1661,12 +1667,14 @@ export async function persistTcgOfferBatchInTransaction(
          AND listing_domain = 'TCG'
          AND offer_key = ANY($2::text[])
          AND GREATEST(last_seen_at, last_checked_at) < $3::timestamptz
-       RETURNING id::text AS id`,
+       RETURNING new.id::text AS id,
+         (old.last_checked_at IS NULL OR old.last_checked_at < $3::timestamptz - interval '24 hours') AS became_fresh`,
       [input.retailerId, [...input.notModifiedOfferKeys], input.checkedAt, input.scanGeneration, input.catalogScope],
     );
     summary.dbStatements++;
     summary.freshnessRefreshedOnly += res.rows.length;
     summary.unchangedSnapshotsSkipped += res.rows.length;
+    summary.listingsNewlyFresh += res.rows.filter(r => r.became_fresh).length;
   }
 
   if (input.offers.length === 0) {
@@ -1761,7 +1769,7 @@ export async function persistTcgOfferBatchInTransaction(
     };
   });
 
-  const { rows: upserted } = await db.query<{ listingId: string; offerKey: string; changed: boolean }>(
+  const { rows: upserted } = await db.query<{ listingId: string; offerKey: string; becameFresh: boolean; changed: boolean }>(
     `INSERT INTO listings (
        retailer_id, variant_id, listing_domain, collectible_domain, game, product_category,
        offer_key, external_offer_id, title,
@@ -1853,6 +1861,8 @@ export async function persistTcgOfferBatchInTransaction(
      WHERE listings.listing_domain = 'TCG'
        AND GREATEST(listings.last_seen_at, listings.last_checked_at) < EXCLUDED.last_seen_at
      RETURNING new.id::text AS "listingId", new.offer_key AS "offerKey",
+       (old.id IS NULL OR old.last_checked_at IS NULL
+        OR old.last_checked_at < new.last_checked_at - interval '24 hours') AS "becameFresh",
        (old.id IS NULL OR
         (old.latest_price_cents, old.latest_shipping_cents, old.latest_currency, old.latest_in_stock)
         IS DISTINCT FROM
@@ -1867,6 +1877,7 @@ export async function persistTcgOfferBatchInTransaction(
   );
   summary.dbStatements++;
   summary.listingsUpserted += upserted.length;
+  summary.listingsNewlyFresh += upserted.filter(row => row.becameFresh).length;
 
   const writtenByKey = new Map(upserted.map(row => [row.offerKey, row]));
   const changedHistoryRows: Array<{
