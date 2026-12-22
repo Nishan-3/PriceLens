@@ -1,0 +1,12 @@
+.env*
+*.dump
+*.sql.gz
+*.log
+*.tsbuildinfo
+node_modules/
+dist/
+test-results/
+playwright-report/
+.DS_Store
+*.pem
+*.key

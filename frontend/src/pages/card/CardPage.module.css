@@ -1,0 +1,286 @@
+.page {
+  padding-top: var(--space-4);
+  padding-bottom: var(--space-12);
+}
+
+.crumbs {
+  margin-bottom: var(--space-5);
+  font-size: var(--text-sm);
+}
+
+.crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--color-ink-3);
+}
+
+.crumbs li:not(:last-child)::after {
+  content: "/";
+  margin-left: var(--space-1);
+}
+
+.crumbs a {
+  color: var(--color-ink-3);
+}
+
+.crumbs a:hover {
+  color: var(--color-ink);
+}
+
+/* Two columns: the card art, then everything needed to buy it. */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 360px) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-6) clamp(2rem, 4vw, 4rem);
+}
+
+.gallery {
+  position: sticky;
+  top: var(--space-5);
+  margin: 0;
+}
+
+.noImage {
+  aspect-ratio: 4 / 3;
+  border-radius: var(--radius-md);
+}
+
+.zoom {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  cursor: zoom-in;
+}
+
+.mainImage {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  box-shadow: 0 10px 28px rgb(23 32 51 / 0.16);
+}
+
+.zoomHint {
+  position: absolute;
+  right: var(--space-3);
+  bottom: var(--space-3);
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.94);
+  color: var(--color-ink);
+  box-shadow: 0 2px 8px rgb(23 32 51 / 0.2);
+}
+
+.zoom:hover .zoomHint {
+  color: var(--color-accent);
+}
+
+.attribution {
+  margin-top: var(--space-2);
+  color: var(--color-ink-3);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.lightbox {
+  max-width: min(92vw, 640px);
+  max-height: 94vh;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  overflow: visible;
+}
+
+.lightbox::backdrop {
+  background: rgb(23 32 51 / 0.82);
+}
+
+.lightbox img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(94vh - 64px);
+  width: auto;
+  height: auto;
+  border-radius: var(--radius-md);
+}
+
+.lightboxClose {
+  display: block;
+  min-height: var(--touch);
+  margin: var(--space-3) auto 0;
+  padding: 0 var(--space-6);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: #fff;
+  color: var(--color-ink);
+  font-weight: var(--weight-bold);
+}
+
+.main {
+  min-width: 0;
+}
+
+.context {
+  color: var(--color-ink-3);
+  font-size: 0.9375rem;
+  font-weight: var(--weight-semibold);
+}
+
+.name {
+  margin-top: var(--space-1);
+  font-size: var(--text-xl);
+  line-height: 2.5rem;
+  font-weight: var(--weight-heavy);
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  margin-top: var(--space-2);
+  color: var(--color-ink-2);
+}
+
+/* Selectors */
+.picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-4) var(--space-6);
+  margin-top: var(--space-6);
+}
+
+.pickGroup {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.pickLabel {
+  display: block;
+  margin-bottom: var(--space-2);
+  padding: 0;
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+}
+
+.printing select {
+  min-height: var(--touch);
+  max-width: 100%;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-control);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  font-weight: var(--weight-semibold);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.chip {
+  position: relative;
+  display: flex;
+}
+
+.chip input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.chipBody {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--touch);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-control);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  font-size: 0.9375rem;
+  font-weight: var(--weight-bold);
+  white-space: nowrap;
+}
+
+.chipMeta {
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.chip input:checked + .chipBody {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-ink);
+  box-shadow: inset 0 0 0 1px var(--color-accent);
+}
+
+.chip input:checked + .chipBody .chipMeta {
+  color: var(--color-accent-ink);
+}
+
+.chip input:focus-visible + .chipBody {
+  outline: 3px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.more {
+  min-height: var(--touch);
+  padding: 0 var(--space-3);
+  border: 0;
+  background: none;
+  color: var(--color-accent);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+}
+
+.more:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 960px) {
+  .layout {
+    grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .crumbs {
+    margin-bottom: var(--space-3);
+  }
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+  }
+  .gallery {
+    position: static;
+    width: min(64vw, 260px);
+    margin-inline: auto;
+  }
+  .name {
+    font-size: 1.75rem;
+    line-height: 2.125rem;
+  }
+  .picker {
+    margin-top: var(--space-4);
+  }
+}

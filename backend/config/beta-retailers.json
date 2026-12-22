@@ -1,0 +1,9 @@
+{
+  "rule": "Owner rule, 2026-12-22: documented public product API, robots.txt that allows it, and published policies without an automation or reuse restriction. Not merchant permission.",
+  "retailers": [
+    { "slug": "holo-reserve", "baseUrl": "https://holoreserve.com" },
+    { "slug": "iron-forge-tcg", "baseUrl": "https://ironforgetcg.com" },
+    { "slug": "real-sportscards", "baseUrl": "https://realsportscards.com" },
+    { "slug": "sunshine-games", "baseUrl": "https://www.sunshinegamesonline.com" }
+  ]
+}

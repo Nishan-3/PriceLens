@@ -1,0 +1,85 @@
+/*
+ * PriceLens design tokens: bright consumer palette.
+ * One accent (electric blue) for actions and selection, emerald only for verified availability.
+ * Contrast (WCAG 2.2 AA) noted next to each text colour.
+ */
+:root {
+  /* Color */
+  --color-bg: #f7f8fc; /* cloud white page */
+  --color-surface: #ffffff; /* product surfaces, header */
+  --color-surface-muted: #eef1f7; /* image wells, skeletons */
+  --color-ink: #172033; /* deep ink, 15.3:1 on page */
+  --color-ink-2: #2a3448;
+  --color-ink-3: #586276; /* slate, 6.1:1 on white, 5.8:1 on page */
+  --color-border: #e2e6ee; /* decorative dividers only (1.25:1) */
+  --color-control: #7f889b; /* input and outline-button edges, 3.4:1 on page */
+  --color-accent: #2457eb; /* electric blue, 5.8:1 on white */
+  --color-accent-hover: #1c47c9;
+  --color-accent-soft: #eef3fe;
+  --color-accent-line: #c9d6fb;
+  --color-accent-ink: #1c47c9; /* text on accent-soft, 6.8:1 */
+  --color-positive: #087c59; /* emerald, 5.2:1 on white */
+  --color-positive-soft: #f1f8f5; /* lowest-row tint; emerald on it 4.8:1 */
+  --color-notice: #fff3d6; /* soft amber notice ground */
+  --color-notice-ink: #6b4e00; /* 7.0:1 on notice */
+  --color-danger: #b42318; /* 6.6:1 on white */
+  --color-focus: #2457eb;
+
+  /* Typography: one family, tabular numerals for prices */
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --text-xs: 0.75rem; /* 12 */
+  --text-sm: 0.8125rem; /* 13 */
+  --text-base: 0.9375rem; /* 15 */
+  --text-md: 1.0625rem; /* 17 */
+  --text-lg: 1.375rem; /* 22 */
+  --text-xl: 2.125rem; /* 34 */
+  --text-display: clamp(2rem, 1.4rem + 2.4vw, 3rem); /* 32 → 48 */
+  --leading-tight: 1.2;
+  --leading: 1.5;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+  --weight-heavy: 800;
+
+  /* Space (4px grid) */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-14: 3.5rem;
+  --space-16: 4rem;
+
+  /* Shape */
+  --radius-sm: 8px;
+  --radius: 10px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --border: 1px solid var(--color-border);
+  --shadow-pop: 0 16px 40px rgb(23 32 51 / 0.14);
+  --shadow-lift: 0 6px 20px rgb(23 32 51 / 0.1);
+  --shadow-soft: 0 4px 16px rgb(23 32 51 / 0.06);
+
+  /* Layout */
+  --page-max: 1280px;
+  --page-wide: 1680px;
+  --page-pad: clamp(1rem, 0.5rem + 2vw, 2rem);
+  --header-h: 68px;
+  --touch: 44px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur: 150ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur: 0ms;
+  }
+}
