@@ -1,4 +1,5 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { isBeta } from "../../api/client";
 import { useStats } from "../../api/queries";
 import { CONDITION_LABELS, DOMAIN_LABELS, gameLabel } from "../../lib/format";
 import { centsToDollarsInput, dollarsInputToCents } from "../../lib/money";
@@ -189,6 +190,10 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
   if (state.game && !games.some(g => g.game === state.game)) {
     games.unshift({ domain: state.domain ?? "TCG", game: state.game, itemCount: 0 });
   }
+  // The beta catalog is small: offer only the types it holds, plus the one in the URL.
+  const held = stats.data?.domains;
+  const domains = isBeta() && held ? DOMAINS.filter(d => d === state.domain || held.some(h => h.domain === d && h.itemCount > 0)) : DOMAINS;
+  const rarities = stats.data?.rarities ?? [];
   const inStock = isInStockOnly(state);
 
   return (
@@ -221,7 +226,7 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
           value={state.domain}
           look="pills"
           anyLabel="All"
-          options={DOMAINS.map(d => ({ value: d, label: DOMAIN_LABELS[d] ?? d }))}
+          options={domains.map(d => ({ value: d, label: DOMAIN_LABELS[d] ?? d }))}
           onSelect={v => {
             // Keep the selected game unless it belongs to a different domain.
             const gameDomain = stats.data?.games.find(g => g.game === state.game)?.domain;
@@ -263,6 +268,23 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
       <Section title="Price" defaultOpen>
         <PriceFilter key={`${state.minPriceCents}-${state.maxPriceCents}`} state={state} onChange={onChange} />
       </Section>
+
+      {(rarities.length > 0 || state.rarity) && (
+        <Section title="Rarity" defaultOpen>
+          <label className={styles.selectField}>
+            <span className="visually-hidden">Rarity</span>
+            <select value={state.rarity ?? ""} onChange={e => onChange({ rarity: e.target.value || undefined })}>
+              <option value="">Any rarity</option>
+              {state.rarity && !rarities.some(r => r.rarity === state.rarity) && <option value={state.rarity}>{state.rarity}</option>}
+              {rarities.map(r => (
+                <option key={r.rarity} value={r.rarity}>
+                  {r.rarity}
+                </option>
+              ))}
+            </select>
+          </label>
+        </Section>
+      )}
 
       <Section title="Condition" defaultOpen={Boolean(state.condition)}>
         <RadioList

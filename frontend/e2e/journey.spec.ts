@@ -75,15 +75,10 @@ test("autocomplete shows in-stock matches that open the card", async ({ page }) 
   await expect(page).toHaveURL(/\/cards\/152168$/);
 });
 
-test("price history chart is keyboard navigable", async ({ page }) => {
+test("a card page has no price history", async ({ page }) => {
   await page.goto("/cards/152168");
-  await page.getByRole("button", { name: /Price history/ }).click();
-  const chart = page.getByRole("application", { name: /Price history/ });
-  await chart.focus();
-  await page.keyboard.press("End");
-  await expect(page.locator("#history-readout")).toContainText(/Observation 4 of 4/);
-  await page.keyboard.press("ArrowLeft");
-  await expect(page.locator("#history-readout")).toContainText(/Observation 3 of 4/);
+  await expect(page.getByRole("list", { name: /Store offers/ })).toContainText(/recorded/);
+  await expect(page.getByText(/price history/i)).toHaveCount(0);
 });
 
 for (const path of ["/", "/search?q=lapras", "/cards/152168", "/nope"]) {

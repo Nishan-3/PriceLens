@@ -11,10 +11,12 @@ interface Props {
   /** "clear" drops the frame background, e.g. on the dark display case. */
   tone?: "frame" | "clear";
   className?: string;
+  /** Shown in place of a missing image, e.g. the game. */
+  fallbackLabel?: string;
 }
 
 /** Real retailer/catalog image with a neutral branded fallback; never invents artwork. */
-export function CardImage({ src, alt, size = "tile", eager = false, tone = "frame", className = "" }: Props) {
+export function CardImage({ src, alt, size = "tile", eager = false, tone = "frame", className = "", fallbackLabel }: Props) {
   const url = safeHttpUrl(src);
   const [failed, setFailed] = useState<string | null>(null);
   const broken = !url || failed === url;
@@ -26,8 +28,8 @@ export function CardImage({ src, alt, size = "tile", eager = false, tone = "fram
           className={styles.fallback}
           {...(alt ? { role: "img", "aria-label": `${alt} (no image available)` } : { "aria-hidden": true })}
         >
-          <span className={styles.fallbackMark} aria-hidden="true">
-            PL
+          <span className={fallbackLabel ? styles.fallbackLabel : styles.fallbackMark} aria-hidden="true">
+            {fallbackLabel ?? "PL"}
           </span>
           <span className={styles.fallbackText} aria-hidden="true">
             No image

@@ -7,7 +7,6 @@ import type {
   CardSummary,
   CatalogStats,
   GroupCompatibility,
-  HistoryObservation,
   Offer,
   OfferGroup,
   OffersComparison,
@@ -387,46 +386,4 @@ export function makeCardDetail(over: Partial<CardSummary> = {}): CardDetail {
       },
     ],
   };
-}
-
-export function makeObservation(over: Partial<HistoryObservation> & { hoursAgo: number }): HistoryObservation {
-  const { hoursAgo, ...rest } = over;
-  listingSeq++;
-  return {
-    observationId: String(listingSeq),
-    listingId: "6001",
-    scrapeJobId: "1",
-    retailerId: "8",
-    retailerName: "Dapper Games",
-    retailerSlug: "dapper-games",
-    variantId: "201783",
-    language: "English",
-    finish: "Holofoil",
-    cardCondition: "NM",
-    isGraded: false,
-    gradingCompany: null,
-    grade: null,
-    priceCents: 4800,
-    shippingCents: null,
-    deliveredPriceCents: null,
-    currency: "USD",
-    inStock: true,
-    observedAt: iso(hoursAgo),
-    previousPriceCents: null,
-    priceDeltaCents: null,
-    isPriceChange: false,
-    ...rest,
-  };
-}
-
-export function makeHistory(): HistoryObservation[] {
-  return [
-    makeObservation({ hoursAgo: 200, priceCents: 5200 }),
-    makeObservation({ hoursAgo: 100, priceCents: 4900 }),
-    makeObservation({ hoursAgo: 2, priceCents: 4800 }),
-    makeObservation({ hoursAgo: 50, listingId: "6002", retailerId: "42", retailerName: "Anubis Games", priceCents: 5100 }),
-    // Different condition and different variant: must never appear in the NM chart.
-    makeObservation({ hoursAgo: 10, listingId: "6003", cardCondition: "DMG", priceCents: 100 }),
-    makeObservation({ hoursAgo: 10, listingId: "6004", variantId: "201999", priceCents: 50 }),
-  ];
 }

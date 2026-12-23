@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   allStaleGroup,
-  compat,
   hpSingleRetailerGroup,
   japaneseGradedGroup,
   lpDeliveredGroup,
-  makeHistory,
   makeOffer,
   nmItemGroup,
 } from "../api/fixtures";
@@ -19,7 +17,6 @@ import {
   pickDefaultGroup,
   variantOptions,
 } from "./comparison";
-import { buildSeries, compatibleObservations, computeStats } from "./history";
 import { centsToDollarsInput, dollarsInputToCents, formatCents } from "./money";
 import { activeNav, parseSearchParams, searchHref, toApiParams, toSearchParams, withChange } from "./searchState";
 import { describeShipping } from "./shipping";
@@ -195,30 +192,6 @@ describe("comparison rules", () => {
   });
 });
 
-describe("price history", () => {
-  it("keeps only observations of the selected variant, currency and condition", () => {
-    const obs = compatibleObservations(makeHistory(), compat());
-    expect(obs.every(o => o.cardCondition === "NM" && o.variantId === "201783")).toBe(true);
-    expect(obs.map(o => o.priceCents)).not.toContain(100); // DMG
-    expect(obs.map(o => o.priceCents)).not.toContain(50); // other variant
-  });
-
-  it("plots only actual observations (no interpolation) and computes low/high/latest from them", () => {
-    const series = buildSeries(compatibleObservations(makeHistory(), compat()));
-    const total = series.reduce((n, s) => n + s.points.length, 0);
-    expect(total).toBe(4);
-    const stats = computeStats(series)!;
-    expect(stats).toMatchObject({ lowCents: 4800, highCents: 5200, observationCount: 4 });
-    expect(stats.latest.priceCents).toBe(4800);
-  });
-
-  it("matches graded observations by grading company and grade", () => {
-    const graded = compat({ isGraded: true, condition: null, gradingCompany: "PSA", grade: "10" });
-    const obs = compatibleObservations(makeHistory(), graded);
-    expect(obs).toHaveLength(0);
-  });
-});
-
 describe("API client policies", () => {
   it("parses Retry-After seconds and HTTP dates", () => {
     expect(parseRetryAfter("7")).toBe(7);
@@ -241,15 +214,6 @@ describe("API client policies", () => {
     expect(safeHttpUrl("javascript:alert(1)")).toBeNull();
     expect(safeHttpUrl("data:text/html,hi")).toBeNull();
     expect(safeHttpUrl("not a url")).toBeNull();
-  });
-});
-
-describe("chart axis labels", () => {
-  it("matches label precision to the span", async () => {
-    const { formatAxisTime } = await import("./format");
-    const t = Date.parse("2026-12-18T18:04:00Z");
-    expect(formatAxisTime(t, 3_600_000)).toMatch(/\d{1,2}:\d{2}/);
-    expect(formatAxisTime(t, 10 * 86_400_000)).toMatch(/^Dec 1[89]$/);
   });
 });
 

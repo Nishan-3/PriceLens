@@ -78,7 +78,7 @@ export function ProductCard({ card, eagerImage = false, showGame = false }: { ca
   return (
     <article className={styles.card}>
       <Link to={cardHref(card)} className={styles.link} title={card.name}>
-        <CardImage src={card.imageUrl} alt="" eager={eagerImage} className={styles.image} />
+        <CardImage src={card.imageUrl} alt="" eager={eagerImage} className={styles.image} fallbackLabel={gameLabel(card.game)} />
         <div className={styles.body}>
           <h3 className={styles.name}>{card.name}</h3>
           {where && <span className={styles.meta}>{where}</span>}

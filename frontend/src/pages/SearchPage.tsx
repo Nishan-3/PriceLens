@@ -42,6 +42,7 @@ export function filterChips(s: SearchState): Chip[] {
   if (s.minPriceCents !== undefined) chips.push({ key: "min", label: `From ${usd(s.minPriceCents)}`, remove: { minPriceCents: undefined } });
   if (s.maxPriceCents !== undefined) chips.push({ key: "max", label: `Up to ${usd(s.maxPriceCents)}`, remove: { maxPriceCents: undefined } });
   if (s.set) chips.push({ key: "set", label: `Set: ${s.set}`, remove: { set: undefined } });
+  if (s.rarity) chips.push({ key: "rarity", label: `Rarity: ${s.rarity}`, remove: { rarity: undefined } });
   if (s.edition) chips.push({ key: "edition", label: `Edition: ${s.edition}`, remove: { edition: undefined } });
   if (s.language) chips.push({ key: "language", label: `Language: ${s.language}`, remove: { language: undefined } });
   if (s.finish) chips.push({ key: "finish", label: `Finish: ${s.finish}`, remove: { finish: undefined } });

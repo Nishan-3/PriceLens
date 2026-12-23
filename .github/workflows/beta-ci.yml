@@ -43,6 +43,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm run test:shipping
+      - run: npm run test:policy
       - name: Beta sync and API tests
         run: |
           base=postgresql://postgres@127.0.0.1:55432

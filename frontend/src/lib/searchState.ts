@@ -40,6 +40,7 @@ export interface SearchState {
   game?: string;
   category?: (typeof CATEGORIES)[number];
   set?: string;
+  rarity?: string;
   condition?: (typeof CONDITIONS)[number];
   edition?: string;
   language?: string;
@@ -88,6 +89,7 @@ export function parseSearchParams(sp: URLSearchParams): SearchState {
   if (game && /^[A-Z0-9_]{2,40}$/.test(game)) s.game = game;
   assign("category", oneOf(CATEGORIES, sp.get("category")));
   assign("set", text(sp.get("set")));
+  assign("rarity", text(sp.get("rarity")));
   assign("condition", oneOf(CONDITIONS, sp.get("condition")));
   assign("edition", text(sp.get("edition")));
   assign("language", text(sp.get("language")));
@@ -121,6 +123,7 @@ const ORDER: (keyof SearchState)[] = [
   "game",
   "category",
   "set",
+  "rarity",
   "condition",
   "edition",
   "language",
@@ -159,6 +162,7 @@ export function toApiParams(s: SearchState, limit: number = PAGE_SIZE): QueryPar
     game: s.game,
     category: s.category,
     set: s.set,
+    rarity: s.rarity,
     condition: s.condition,
     edition: s.edition,
     language: s.language,

@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type ApiResult } from "../api/client";
@@ -9,8 +9,8 @@ import {
   hpSingleRetailerGroup,
   japaneseGradedGroup,
   lpDeliveredGroup,
+  makeCard,
   makeCardDetail,
-  makeHistory,
   makeOffersComparison,
   makeSuggestions,
   nmItemGroup,
@@ -31,10 +31,6 @@ const defaultHandler: Handler = ({ path, params }: Call): ApiResult<unknown> => 
   }
   if (path === "/api/cards/152168") return { data: makeCardDetail() };
   if (path === "/api/cards/152168/offers") return { data: makeOffersComparison() };
-  if (path === "/api/cards/152168/price-history") {
-    const obs = makeHistory().filter(o => o.variantId === params.variantId);
-    return { data: { observations: obs }, pagination: { page: 1, limit: 100, total: obs.length, totalPages: 1 } };
-  }
   throw new ApiError("http", 404, "Not found");
 };
 
@@ -124,14 +120,32 @@ describe("hosted beta mode", () => {
     vi.stubEnv("VITE_BETA", "true");
     renderApp("/", call =>
       call.path === "/api/cards/stats"
-        ? { data: { ...STATS, games: [{ domain: "TCG", game: "UNION_ARENA", itemCount: 5 }] } }
+        ? { data: { ...STATS, totalItems: 21, activeListings: 21, stockedRetailers: 2, domains: [{ domain: "TCG", itemCount: 21 }], games: [{ domain: "TCG", game: "UNION_ARENA", itemCount: 5 }] } }
         : defaultHandler(call),
     );
     expect(screen.getByRole("complementary", { name: "Beta notice" })).toHaveTextContent("Confirm the price at the store");
     const tiles = screen.getByRole("heading", { name: "Browse by game" }).closest("section")!;
-    expect(await within(tiles).findByRole("link", { name: "Union Arena" })).toHaveAttribute("href", "/search?domain=TCG&game=UNION_ARENA");
+    expect(await within(tiles).findByRole("link", { name: /^Union Arena 5 products$/ })).toHaveAttribute("href", "/search?domain=TCG&game=UNION_ARENA");
     expect(screen.queryByRole("link", { name: /^Yu-Gi-Oh/ })).not.toBeInTheDocument();
-    expect(await screen.findByRole("heading", { name: "In stock now" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Premium picks" })).toBeInTheDocument();
+    expect(screen.getByText(/21 products/)).toHaveTextContent("21 products · 21 offers · 2 stores");
+    // Sports has nothing, so the menu does not offer it.
+    expect(within(screen.getByRole("navigation", { name: "Browse" })).queryByRole("link", { name: "Sports" })).not.toBeInTheDocument();
+  });
+
+  it("shows store comparisons only when two stores really sell the same card", async () => {
+    vi.stubEnv("VITE_BETA", "true");
+    const shelf = (retailerCount: number) => (call: Parameters<typeof defaultHandler>[0]) =>
+      call.path === "/api/cards"
+        ? { data: [makeCard({ retailerCount })], pagination: { page: 1, limit: 12, total: 1, totalPages: 1 } }
+        : defaultHandler(call);
+    const { unmount } = renderApp("/", shelf(1));
+    await screen.findByRole("heading", { name: "Premium picks" });
+    await screen.findAllByRole("article");
+    expect(screen.queryByRole("heading", { name: "Compare stores" })).not.toBeInTheDocument();
+    unmount();
+    renderApp("/", shelf(2));
+    expect(await screen.findByRole("heading", { name: "Compare stores" })).toBeInTheDocument();
   });
 
   it("explains an empty shelf by age instead of claiming cards are out of stock", async () => {
@@ -141,7 +155,7 @@ describe("hosted beta mode", () => {
         ? { data: [], pagination: { page: 1, limit: 12, total: 0, totalPages: 0 } }
         : defaultHandler(call),
     );
-    expect(await screen.findByText(/No price has been checked in the last 24 hours/)).toBeInTheDocument();
+    expect(await screen.findByText(/No price has been recorded in the last 24 hours/)).toBeInTheDocument();
   });
 
   it("shows no beta notice in a normal build", async () => {
@@ -191,6 +205,20 @@ describe("search results", () => {
     await waitFor(() => expect(router.state.location.search).not.toContain("condition"));
     await act(() => router.navigate(-1));
     await waitFor(() => expect(router.state.location.search).toContain("condition=NM"));
+  });
+
+  it("offers the rarities the catalog records, and none when it records none", async () => {
+    const user = userEvent.setup();
+    const withRarities = (rarities: { rarity: string; itemCount: number }[]) => (call: Parameters<typeof defaultHandler>[0]) =>
+      call.path === "/api/cards/stats" ? { data: { ...STATS, rarities } } : defaultHandler(call);
+    const { router, calls, unmount } = renderApp("/search", withRarities([{ rarity: "Secret Rare", itemCount: 3 }]));
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Rarity" }), "Secret Rare");
+    await waitFor(() => expect(router.state.location.search).toBe("?rarity=Secret+Rare"));
+    expect(calls.some(c => c.path === "/api/cards" && c.params.rarity === "Secret Rare")).toBe(true);
+    unmount();
+    renderApp("/search", withRarities([]));
+    await screen.findAllByRole("article");
+    expect(screen.queryByRole("combobox", { name: "Rarity" })).not.toBeInTheDocument();
   });
 
   it("labels the starting price as any-condition item price, never as Near Mint", async () => {
@@ -310,7 +338,7 @@ describe("card detail and comparison", () => {
     expect(rows[0]).toHaveTextContent("Shipping not listed");
     expect(rows[1]).toHaveTextContent("Free shipping");
     expect(rows[2]).toHaveTextContent("Est. +$4.99 shipping");
-    expect(list).toHaveTextContent(/checked/);
+    expect(list).toHaveTextContent(/recorded/);
     // One visit action per offer, and only one price block on the page for each store.
     const visits = within(list).getAllByRole("link", { name: /^Visit store at/ });
     expect(visits).toHaveLength(3);
@@ -398,36 +426,12 @@ describe("card detail and comparison", () => {
     expect(screen.getByRole("button", { name: "Close image" })).toBeInTheDocument();
   });
 
-  it("charts only observations compatible with the selected group, behind a disclosure", async () => {
-    const user = userEvent.setup();
-    renderApp("/cards/152168", defaultHandler);
-    const toggle = await screen.findByRole("button", { name: /Price history · Near Mint/ });
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    await user.click(toggle);
-    fireEvent.click(await screen.findByText("View observations as a table"));
-    const table = await screen.findByRole("table", { name: /Price observations/ });
-    const rows = within(table).getAllByRole("row").slice(1);
-    expect(rows).toHaveLength(4);
-    expect(table).not.toHaveTextContent("$1.00"); // DMG observation
-    expect(table).not.toHaveTextContent("$0.50"); // other variant
-    expect(screen.getByText(/Low/, { selector: "p" })).toHaveTextContent(/Low \$48\.00 · High \$52\.00 · Latest \$48\.00/);
-  });
-
-  it("shows a limited-history state without a trend line when each store was checked once", async () => {
-    const user = userEvent.setup();
-    renderApp("/cards/152168", call => {
-      if (call.path === "/api/cards/152168/price-history") {
-        const obs = makeHistory().filter(o => o.variantId === call.params.variantId && (o.listingId === "6002" || o.priceCents === 4800));
-        return { data: { observations: obs }, pagination: { page: 1, limit: 100, total: obs.length, totalPages: 1 } };
-      }
-      return defaultHandler(call);
-    });
-    const toggle = await screen.findByRole("button", { name: /Price history · Near Mint.*Limited history/ });
-    await user.click(toggle);
-    const strip = screen.getByRole("list", { name: /Prices seen per store/ });
-    expect(within(strip).getAllByRole("listitem")).toHaveLength(2);
-    expect(screen.getByText(/One price per store so far/)).toBeInTheDocument();
-    expect(screen.queryByRole("group", { name: "Date range" })).not.toBeInTheDocument();
+  it("dates every price and has no price history", async () => {
+    const { calls } = renderApp("/cards/152168", defaultHandler);
+    const list = await offerList();
+    for (const row of within(list).getAllByRole("listitem")) expect(row).toHaveTextContent(/recorded \w{3} \d{1,2}, \d{4}, \d{1,2}:\d{2}/);
+    expect(screen.queryByText(/price history/i)).not.toBeInTheDocument();
+    expect(calls.some(c => c.path.includes("price-history"))).toBe(false);
   });
 
   it("renders a 404 empty state for unknown cards and rejects malformed IDs without a request", async () => {

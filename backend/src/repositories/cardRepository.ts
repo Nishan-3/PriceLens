@@ -1970,6 +1970,8 @@ export interface CardCatalogStats {
   inStockListings: number;
   domains: Array<{ domain: CollectibleDomain; itemCount: number }>;
   games: Array<{ domain: CollectibleDomain; game: string; itemCount: number }>;
+  /** Rarities recorded in the catalog, most common first. Empty when no listed card has one. */
+  rarities: Array<{ rarity: string; itemCount: number }>;
   retailers: Array<{ id: string; name: string; slug: string }>;
 }
 
@@ -1982,6 +1984,15 @@ export async function getCardCatalogStats(
   const itemMarketFilter = marketProductExistsSql(market, "ti", useMarketRollups);
   const retailerMarketFilter = marketRetailerSqlPredicate(market, "r");
   const listingMarketFilter = marketListingSqlPredicate(market, "r", "l");
+
+  const { rows: rarityRows } = await db.query<{ rarity: string; item_count: number }>(`
+    SELECT min(ti.rarity) AS rarity, count(*)::int AS item_count
+    FROM tcg_items ti
+    WHERE ti.rarity IS NOT NULL AND ${itemMarketFilter}
+    GROUP BY lower(ti.rarity)
+    ORDER BY item_count DESC, rarity ASC
+    LIMIT 40`);
+  const rarities = rarityRows.map(r => ({ rarity: r.rarity, itemCount: r.item_count }));
 
   if (market === "US" && useMarketRollups) {
     const [rollupCountsRes, listingCountsRes, breakdownsRes, retailersRes] = await Promise.all([
@@ -2056,6 +2067,7 @@ export async function getCardCatalogStats(
       inStockListings: listingCountsRes.rows[0]?.in_stock_listings ?? 0,
       domains,
       games,
+      rarities,
       retailers: retailersRes.rows,
     };
   }
@@ -2168,6 +2180,7 @@ export async function getCardCatalogStats(
     inStockListings: counts.in_stock_listings,
     domains: domainsRes.rows.map(r => ({ domain: r.domain, itemCount: r.item_count })),
     games: gamesRes.rows.map(r => ({ domain: r.domain, game: r.game, itemCount: r.item_count })),
+    rarities,
     retailers: retailersRes.rows,
   };
 }

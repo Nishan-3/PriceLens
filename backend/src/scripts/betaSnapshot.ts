@@ -3,7 +3,9 @@
  *
  *   npm run beta -- init      create the schema in an EMPTY database, plus the read-only API role
  *   npm run beta -- role      set a new API password (writes .env.beta.api)
- *   npm run beta -- publish   replace the beta data with the current eligible offers
+ *   npm run beta:plan         dry run: what config/beta-catalog-policy.json would publish. Reads the source only
+ *                             (-- --mode BROAD_CATALOG and --min-price 50 try other settings without editing the file)
+ *   npm run beta -- publish   bring the beta in line with the policy; only changed rows are sent
  *   npm run beta:sync         the daily command: publish with safety checks, then status. Safe to repeat
  *   npm run beta -- status    counts, size and age; exits 1 when no price is under 24 hours old
  *
@@ -18,6 +20,9 @@ import { existsSync, readdirSync, readFileSync, writeFileSync, chmodSync } from 
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import pg from "pg";
+import {
+  loadPolicy, parsePolicy, selectCatalog, summarize, type CandidateOffer, type CatalogPolicy, type Selection,
+} from "../services/betaCatalogPolicy.js";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const API_ROLE = "pricelens_api";
@@ -27,43 +32,70 @@ const LOCK_KEY = 20261222;
 
 interface EligibleRetailer { slug: string; baseUrl: string }
 
-/** Child tables last. Rollups are rebuilt by the listings trigger, so they are cleared but not copied. */
+/** Child tables last. Rollups are kept by the listings trigger, so they are never copied. */
 const TABLES = [
   "retailers", "retailer_price_placeholders", "retailer_shipping_policies", "products", "product_variants",
   "tcg_items", "tcg_item_variants", "scrape_jobs", "listings", "price_history",
 ] as const;
 type TableName = (typeof TABLES)[number];
+const HISTORY_TABLES: readonly TableName[] = ["scrape_jobs", "price_history"];
+/** What the API role may read. Operating tables are not on the list. */
+const API_TABLES = [...TABLES.filter(t => t !== "scrape_jobs"), "tcg_item_market_rollups", MARKER];
+const KEYS: Record<TableName, readonly string[]> = {
+  retailers: ["id"], retailer_price_placeholders: ["retailer_id", "currency", "price_cents"], retailer_shipping_policies: ["id"],
+  products: ["id"], product_variants: ["id"], tcg_items: ["product_id"], tcg_item_variants: ["variant_id"],
+  scrape_jobs: ["id"], listings: ["id"], price_history: ["id"],
+};
 
-/** $1 is the array of eligible retailer IDs. Internal operating details are blanked before leaving this machine. */
-const OFFERS = `SELECT l.* FROM listings l
-  WHERE l.retailer_id = ANY($1::bigint[]) AND l.is_active AND l.match_status = 'MATCH'
-    AND l.listing_domain = 'TCG' AND l.latest_currency = 'USD'`;
+/** $1: eligible retailer IDs. Every listing the policy may choose from, with the metadata it judges. */
+const CANDIDATES = `SELECT l.id::text AS id, tv.product_id::text AS "productId", l.variant_id::text AS "variantId", r.slug AS retailer,
+    l.title, l.url, r.base_url AS "baseUrl", l.latest_price_cents::float8 AS "priceCents", l.latest_currency AS currency,
+    l.latest_in_stock AND COALESCE(l.available_quantity, 1) > 0 AS "inStock",
+    EXISTS (SELECT 1 FROM retailer_price_placeholders p WHERE p.retailer_id = l.retailer_id
+      AND p.currency = l.latest_currency AND p.price_cents = l.latest_price_cents) AS placeholder,
+    l.card_condition AS condition, l.is_graded AS "isGraded", l.grading_company AS "gradingCompany", l.grade,
+    l.game AS "listingGame", l.product_category AS "listingCategory", l.collector_number AS "listingNumber",
+    t.game, t.product_category AS category, t.name, t.collector_number AS "collectorNumber", t.set_name AS "setName",
+    t.collectible_domain AS domain, t.rarity, t.edition, t.artwork_variant AS "artworkVariant", t.is_promo AS "isPromo",
+    t.release_year AS "releaseYear", t.serial_numbered AS "serialNumbered", t.is_autograph AS "isAutograph", t.is_memorabilia AS "isMemorabilia"
+  FROM listings l JOIN retailers r ON r.id = l.retailer_id
+  JOIN tcg_item_variants tv ON tv.variant_id = l.variant_id JOIN tcg_items t ON t.product_id = tv.product_id
+  WHERE l.retailer_id = ANY($1::bigint[]) AND l.is_active AND l.match_status = 'MATCH' AND l.listing_domain = 'TCG'
+  ORDER BY l.id`;
+
+/** $1: selected listing IDs, $2: eligible retailer IDs, $3: may store photos be shown. */
+const OFFERS = `SELECT l.* FROM listings l WHERE l.id = ANY($1::bigint[]) AND l.retailer_id = ANY($2::bigint[])`;
 const VARIANTS = `SELECT o.variant_id FROM (${OFFERS}) o`;
 const PRODUCTS = `SELECT tv.product_id FROM tcg_item_variants tv WHERE tv.variant_id IN (${VARIANTS})`;
+/** Internal operating details are blanked before leaving this machine. */
 const SELECTS: Record<TableName, string> = {
   retailers: `SELECT to_jsonb(r) || jsonb_build_object(
+      'catalog_url', NULL, 'feed_url', NULL, 'exact_product_url', NULL, 'discovery_endpoint', NULL,
       'discovery_reason', NULL, 'last_refresh_error', NULL, 'consecutive_failures', 0, 'refresh_paused_until', NULL,
       'rate_limited_until', NULL, 'rate_limit_strikes', 0, 'last_rate_limited_at', NULL,
       'response_size_unsupported_at', NULL, 'country_verification_source', NULL) AS j
-    FROM retailers r WHERE r.id = ANY($1::bigint[])`,
+    FROM retailers r WHERE r.id = ANY($2::bigint[])`,
   retailer_price_placeholders: `SELECT to_jsonb(p) || jsonb_build_object('evidence', p.reason) AS j
-    FROM retailer_price_placeholders p WHERE p.retailer_id = ANY($1::bigint[])`,
-  retailer_shipping_policies: `SELECT to_jsonb(s) AS j FROM retailer_shipping_policies s WHERE s.retailer_id = ANY($1::bigint[])`,
+    FROM retailer_price_placeholders p WHERE p.retailer_id = ANY($2::bigint[])`,
+  retailer_shipping_policies: `SELECT to_jsonb(s) AS j FROM retailer_shipping_policies s WHERE s.retailer_id = ANY($2::bigint[])`,
   products: `SELECT to_jsonb(p) AS j FROM products p WHERE p.id IN (${PRODUCTS})`,
   // A canonical image may come from a store that is not eligible: keep it only if an eligible offer uses it too.
   product_variants: `SELECT to_jsonb(v) || jsonb_build_object('image_url',
-      CASE WHEN EXISTS (SELECT 1 FROM (${OFFERS}) o WHERE o.variant_id = v.id AND o.image_url = v.image_url) THEN v.image_url END) AS j
+      CASE WHEN $3::boolean AND EXISTS (SELECT 1 FROM (${OFFERS}) o WHERE o.variant_id = v.id AND o.image_url = v.image_url) THEN v.image_url END) AS j
     FROM product_variants v WHERE v.id IN (${VARIANTS})`,
   tcg_items: `SELECT to_jsonb(t) AS j FROM tcg_items t WHERE t.product_id IN (${PRODUCTS})`,
   tcg_item_variants: `SELECT to_jsonb(t) AS j FROM tcg_item_variants t WHERE t.variant_id IN (${VARIANTS})`,
-  scrape_jobs: `SELECT to_jsonb(s) || '{"error_message": null}'::jsonb AS j FROM scrape_jobs s
+  scrape_jobs: `SELECT to_jsonb(s) || '{"error_message": null, "worker_id": null}'::jsonb AS j FROM scrape_jobs s
     WHERE s.id IN (SELECT ph.scrape_job_id FROM price_history ph WHERE ph.listing_id IN (SELECT o.id FROM (${OFFERS}) o))
       AND s.status <> 'RUNNING'`,
-  listings: `SELECT to_jsonb(o) || '{"last_scan_id": null, "catalog_scope": null, "reference_listing_id": null}'::jsonb AS j FROM (${OFFERS}) o`,
+  listings: `SELECT to_jsonb(o) || jsonb_build_object('last_scan_id', NULL, 'catalog_scope', NULL, 'reference_listing_id', NULL,
+      'image_url', CASE WHEN $3::boolean THEN o.image_url END) AS j FROM (${OFFERS}) o`,
   // An unfinished job's rows wait for the next publish; its worker details are never copied.
   price_history: `SELECT to_jsonb(ph) AS j FROM price_history ph JOIN scrape_jobs s ON s.id = ph.scrape_job_id
     WHERE ph.listing_id IN (SELECT o.id FROM (${OFFERS}) o) AND s.status <> 'RUNNING'`,
 };
+/** PostgreSQL rejects parameters a statement does not use, so every SELECT names all three. */
+const withParams = (sql: string) => `SELECT j FROM (${sql}) q WHERE $1::bigint[] IS NOT NULL AND $2::bigint[] IS NOT NULL AND $3::boolean IS NOT NULL`;
 
 /** Everything a shopper reads as a claim about a price: if one value differs, the sync is rolled back. */
 const LISTING_PRINT = `SELECT md5(COALESCE(string_agg(concat_ws('|', o.id, o.latest_price_cents, o.latest_currency,
@@ -75,9 +107,14 @@ async function print(db: pg.Client, sql: string, params: unknown[] = []): Promis
   return (await db.query<{ print: string }>(sql, params)).rows[0]!.print;
 }
 
-export function eligibleRetailers(path = `${ROOT}config/beta-retailers.json`): EligibleRetailer[] {
-  const list = (JSON.parse(readFileSync(path, "utf8")) as { retailers: EligibleRetailer[] }).retailers;
-  if (!list.length) throw new Error("config/beta-retailers.json lists no retailers");
+export const POLICY_FILE = `${ROOT}config/beta-catalog-policy.json`;
+
+/** Stores on the reviewed list, minus the ones the policy excludes. */
+export function eligibleRetailers(policy: CatalogPolicy = loadPolicy(POLICY_FILE)): EligibleRetailer[] {
+  const file = `${ROOT}config/${policy.retailers.reviewedList}`;
+  const list = (JSON.parse(readFileSync(file, "utf8")) as { retailers: EligibleRetailer[] }).retailers
+    .filter(r => !policy.retailers.exclude.includes(r.slug));
+  if (!list.length) throw new Error("The policy leaves no eligible retailers");
   return list;
 }
 
@@ -153,7 +190,8 @@ export async function setApiRole(target: pg.Client, adminUrl: URL, outFile = `${
   await target.query(`ALTER ROLE ${API_ROLE} SET default_transaction_read_only = on`);
   await target.query(`REVOKE CREATE ON SCHEMA public FROM PUBLIC`);
   await target.query(`GRANT USAGE ON SCHEMA public TO ${API_ROLE}`);
-  await target.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${API_ROLE}`);
+  await target.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${API_ROLE}`);
+  await target.query(`GRANT SELECT ON ${API_TABLES.join(", ")} TO ${API_ROLE}`);
   const url = new URL(adminUrl.href);
   url.username = API_ROLE;
   url.password = password;
@@ -162,35 +200,28 @@ export async function setApiRole(target: pg.Client, adminUrl: URL, outFile = `${
   console.log(`API role ready. Its connection string is in ${outFile}`);
 }
 
-export async function publish(
-  source: pg.Client, target: pg.Client, eligible: EligibleRetailer[], options: { allowShrink?: boolean } = {},
-): Promise<Record<string, number>> {
-  await assertBetaTarget(target);
-  const { rows: lock } = await target.query<{ ok: boolean }>(`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS ok`);
-  if (!lock[0]!.ok) throw new Error("Another sync is running; nothing was changed");
-  try {
-    return await replaceSnapshot(source, target, eligible, options.allowShrink ?? false);
-  } finally {
-    await target.query(`SELECT pg_advisory_unlock(${LOCK_KEY})`);
-  }
+interface Row { id: string; body: string; digest: string }
+interface SourceSnapshot {
+  selection: Selection; tables: Map<TableName, Row[]>; prints: { listings: string; history: string };
+  newestCheck: string | null; retailerIds: string[]; withdrawn: boolean;
 }
 
-async function replaceSnapshot(
-  source: pg.Client, target: pg.Client, eligible: EligibleRetailer[], allowShrink: boolean,
-): Promise<Record<string, number>> {
-  const data = new Map<TableName, string>();
-  const counts: Record<string, number> = {};
-  let prints = { listings: "", history: "" };
-  let newestCheck: string | null = null;
-  let withdrawn = false;
-  const ids: string[] = [];
+/** Row fingerprints compare equal only if both sessions print timestamps the same way. */
+const UTC = "SET LOCAL TIME ZONE 'UTC'";
+const KEY_OF = (table: TableName) => `concat_ws('|', ${KEYS[table].map(k => `j->>'${k}'`).join(", ")})`;
 
+/** Reads everything in one read-only transaction, so prices, stock and check times belong together. */
+async function readSource(
+  source: pg.Client, eligible: EligibleRetailer[], policy: CatalogPolicy, withRows: boolean,
+): Promise<SourceSnapshot> {
   await source.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
+    await source.query(UTC);
     const { rows } = await source.query<{ id: string; slug: string; base_url: string | null; ok: boolean }>(
       `SELECT id::text, slug, base_url,
               is_active AND country_code = 'US' AND retailer_lifecycle_status <> 'REQUIRES_AUTHORIZED_ACCESS' AS ok
        FROM retailers WHERE slug = ANY($1::text[])`, [eligible.map(e => e.slug)]);
+    const ids: string[] = [];
     for (const e of eligible) {
       const row = rows.find(r => r.slug === e.slug);
       // Suspending or rolling back a store locally removes it from the beta on the next publish.
@@ -198,64 +229,161 @@ async function replaceSnapshot(
       else if (row.base_url !== e.baseUrl) throw new Error(`${e.slug}: base URL differs from the reviewed one`);
       else ids.push(row.id);
     }
-    // Every reviewed store is registered but on hold: remove its offers. A missing store means a wrong source.
-    withdrawn = ids.length === 0 && rows.length === eligible.length;
+    const { rows: candidates } = await source.query<CandidateOffer>(`${CANDIDATES} LIMIT ${MAX_ROWS + 1}`, [ids]);
+    if (candidates.length > MAX_ROWS) throw new Error(`More than ${MAX_ROWS} candidate offers; too many for one sync`);
+    // Over every candidate, not only the selected ones: a stricter policy must not look like an older source.
     const { rows: age } = await source.query<{ newest: string | null; future: boolean | null }>(
-      `SELECT max(o.last_checked_at)::text AS newest, bool_or(o.last_checked_at > now() + interval '1 minute') AS future FROM (${OFFERS}) o`, [ids]);
+      `SELECT max(last_checked_at)::text AS newest, bool_or(last_checked_at > now() + interval '1 minute') AS future
+       FROM listings WHERE id = ANY($1::bigint[])`, [candidates.map(c => c.id)]);
     if (age[0]!.future) throw new Error("The source has a check time in the future; nothing was changed");
-    newestCheck = age[0]!.newest;
-    prints = {
-      listings: await print(source, `${LISTING_PRINT} (${OFFERS}) o`, [ids]),
-      history: await print(source, `${HISTORY_PRINT} (${SELECTS.price_history}) h`, [ids]),
-    };
-    for (const table of TABLES) {
-      const { rows: out } = await source.query<{ n: number; body: string }>(
-        `WITH picked AS MATERIALIZED (${SELECTS[table]} LIMIT ${MAX_ROWS + 1})
-         SELECT count(*)::int AS n, COALESCE(jsonb_agg(j), '[]')::text AS body FROM picked`, [ids]);
-      if (out[0]!.n > MAX_ROWS) throw new Error(`${table}: more than ${MAX_ROWS} rows; too large for the free database`);
-      counts[table] = out[0]!.n;
-      data.set(table, out[0]!.body);
+
+    const selection = selectCatalog(candidates, policy);
+    const params = [selection.cards.flatMap(c => c.offers.map(o => o.id)), ids, policy.images === "ELIGIBLE_RETAILERS"];
+    const tables = new Map<TableName, Row[]>();
+    let prints = { listings: "", history: "" };
+    if (withRows) {
+      for (const table of TABLES) {
+        if (policy.history === "NONE" && HISTORY_TABLES.includes(table)) { tables.set(table, []); continue; }
+        const { rows: out } = await source.query<Row>(
+          `SELECT ${KEY_OF(table)} AS id, j::text AS body, md5(j::text) AS digest FROM (${withParams(SELECTS[table])}) x LIMIT ${MAX_ROWS + 1}`, params);
+        if (out.length > MAX_ROWS) throw new Error(`${table}: more than ${MAX_ROWS} rows; too large for the free database`);
+        tables.set(table, out);
+      }
+      prints = {
+        listings: await print(source, `${LISTING_PRINT} (SELECT * FROM listings WHERE id = ANY($1::bigint[])) o`, [params[0]]),
+        history: policy.history === "NONE" ? await print(source, `${HISTORY_PRINT} (SELECT NULL::jsonb AS j WHERE FALSE) h`)
+          : await print(source, `${HISTORY_PRINT} (${withParams(SELECTS.price_history)}) h`, params),
+      };
     }
+    // Every reviewed store is registered but on hold: remove its offers. A missing store means a wrong source.
+    return { selection, tables, prints, newestCheck: age[0]!.newest, retailerIds: ids, withdrawn: ids.length === 0 && rows.length === eligible.length };
   } finally {
     await source.query("ROLLBACK");
   }
-  if (!counts.listings && !withdrawn) throw new Error("No eligible offers found; the beta keeps its current data");
+}
 
-  // One transaction: visitors see the old snapshot or the new one, and a failure changes nothing.
+/** The dry run: which cards, offers and stores this policy would publish. Writes nothing. */
+export async function plan(source: pg.Client, eligible: EligibleRetailer[], policy: CatalogPolicy) {
+  return summarize((await readSource(source, eligible, policy, false)).selection, policy);
+}
+
+async function databaseBytes(db: pg.Client): Promise<number> {
+  return Number((await db.query<{ n: string }>("SELECT pg_database_size(current_database())::text AS n")).rows[0]!.n);
+}
+
+export interface PublishResult { cards: number; offers: number; changed: number; removed: number; bytes: number; fullReload: boolean }
+
+export async function publish(
+  source: pg.Client, target: pg.Client, eligible: EligibleRetailer[], options: { policy: CatalogPolicy; allowShrink?: boolean },
+): Promise<PublishResult> {
+  await assertBetaTarget(target);
+  const { rows: lock } = await target.query<{ ok: boolean }>(`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS ok`);
+  if (!lock[0]!.ok) throw new Error("Another sync is running; nothing was changed");
+  try {
+    return await reconcile(target, await readSource(source, eligible, options.policy, true), options.policy, options.allowShrink ?? false);
+  } finally {
+    await target.query(`SELECT pg_advisory_unlock(${LOCK_KEY})`);
+  }
+}
+
+async function writeRows(target: pg.Client, table: TableName, rows: Row[]): Promise<void> {
+  if (!rows.length) return;
+  const { rows: columns } = await target.query<{ name: string }>(
+    `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND is_generated = 'NEVER'`, [table]);
+  const updates = columns.filter(c => !KEYS[table].includes(c.name)).map(c => `"${c.name}" = excluded."${c.name}"`).join(", ");
+  for (let i = 0; i < rows.length; i += 500) {
+    // Rows travel as text: parsing them here would round 64-bit IDs and microseconds.
+    const batch = rows.slice(i, i + 500);
+    const written = await target.query(
+      `INSERT INTO ${table} OVERRIDING SYSTEM VALUE SELECT * FROM jsonb_populate_recordset(NULL::${table}, $1::jsonb)
+       ON CONFLICT (${KEYS[table].join(", ")}) DO UPDATE SET ${updates}`, [`[${batch.map(r => r.body).join(",")}]`]);
+    if (written.rowCount !== batch.length) throw new Error(`${table}: expected ${batch.length} rows, wrote ${written.rowCount}`);
+  }
+}
+
+async function removeRows(target: pg.Client, table: TableName, ids: string[]): Promise<void> {
+  if (ids.length) await target.query(`DELETE FROM ${table} WHERE concat_ws('|', ${KEYS[table].join(", ")}) = ANY($1::text[])`, [ids]);
+}
+
+async function reconcile(target: pg.Client, from: SourceSnapshot, policy: CatalogPolicy, allowShrink: boolean): Promise<PublishResult> {
+  const { tables, selection } = from;
+  const listings = tables.get("listings")!.length;
+  if (!listings && !from.withdrawn) throw new Error("No eligible offers found; the beta keeps its current data");
+  const { maxBytes, preferredBytes, writeAmplification } = policy.storage;
+  const before = await databaseBytes(target);
+  const result: PublishResult = { cards: selection.cards.length, offers: listings, changed: 0, removed: 0, bytes: before, fullReload: false };
+
+  // One transaction: visitors see the old catalog or the new one, and a failure changes nothing.
   await target.query("BEGIN");
   try {
     await target.query("SET LOCAL lock_timeout = '10s'");
-    if (!withdrawn) {
+    await target.query(UTC);
+    if (!from.withdrawn) {
       const { rows: old } = await target.query<{ n: number; newer: boolean | null }>(
         `SELECT count(*)::int AS n, max(last_checked_at) > $2::timestamptz AS newer FROM listings WHERE retailer_id = ANY($1::bigint[])`,
-        [ids, newestCheck]);
+        [from.retailerIds, from.newestCheck]);
       if (old[0]!.newer) throw new Error("The source is older than the published data (restored backup?); nothing was changed");
-      if (!allowShrink && old[0]!.n >= 10 && counts.listings! * 2 < old[0]!.n) {
-        throw new Error(`Offers would fall from ${old[0]!.n} to ${counts.listings}. If that is right, repeat with --allow-shrink`);
+      if (!allowShrink && old[0]!.n >= 10 && listings * 2 < old[0]!.n) {
+        throw new Error(`Offers would fall from ${old[0]!.n} to ${listings}. If that is right, repeat with --allow-shrink`);
       }
     }
-    await target.query(`TRUNCATE ${[...TABLES, "tcg_item_market_rollups"].join(", ")}, catalog_checkpoint_pages,
-      catalog_scan_checkpoints, catalog_subfeed_checkpoints, rate_limit_events, pokemon_card_prints, pokemon_card_variants`);
+
+    const changed = new Map<TableName, Row[]>();
+    const removed = new Map<TableName, string[]>();
+    let outgoing = 0;
     for (const table of TABLES) {
-      const { rows: identity } = await target.query(
-        `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND is_identity = 'YES'`, [table]);
-      const inserted = await target.query(
-        `INSERT INTO ${table} ${identity.length ? "OVERRIDING SYSTEM VALUE" : ""}
-         SELECT * FROM jsonb_populate_recordset(NULL::${table}, $1::jsonb)`, [data.get(table)!]);
-      if (inserted.rowCount !== counts[table]) throw new Error(`${table}: expected ${counts[table]} rows, wrote ${inserted.rowCount}`);
+      const { rows: published } = await target.query<{ id: string; digest: string }>(
+        `SELECT ${KEY_OF(table)} AS id, md5(j::text) AS digest FROM (SELECT to_jsonb(t) AS j FROM ${table} t) x`);
+      const prior = new Map(published.map(r => [r.id, r.digest]));
+      const delta = tables.get(table)!.filter(r => prior.get(r.id) !== r.digest);
+      for (const r of tables.get(table)!) prior.delete(r.id);
+      changed.set(table, delta);
+      removed.set(table, [...prior.keys()]);
+      result.changed += delta.length;
+      result.removed += prior.size;
+      outgoing += delta.reduce((n, r) => n + Buffer.byteLength(r.body), 0);
     }
-    if (await print(target, `${LISTING_PRINT} listings o`) !== prints.listings
-      || await print(target, `${HISTORY_PRINT} (SELECT to_jsonb(ph) AS j FROM price_history ph) h`) !== prints.history) {
+    // Checked before the first write: deleted and replaced rows keep their space until PostgreSQL reuses it.
+    const projected = before + Math.ceil(outgoing * writeAmplification);
+    if (outgoing && projected > preferredBytes) {
+      throw new Error(`Storage: this sync could take the beta to ${projected} bytes, above the ${preferredBytes} byte limit in the policy; nothing was changed`);
+    }
+
+    await target.query("SAVEPOINT incremental");
+    try {
+      // Listings leave first and parents last, so no row ever points at a missing one.
+      await removeRows(target, "price_history", removed.get("price_history")!);
+      await removeRows(target, "listings", removed.get("listings")!);
+      for (const table of TABLES) await writeRows(target, table, changed.get(table)!);
+      for (const table of [...TABLES].reverse()) {
+        if (table !== "price_history" && table !== "listings") await removeRows(target, table, removed.get(table)!);
+      }
+    } catch (error) {
+      // The same card can come back under a new ID, which collides with its old row. A full reload has no old rows.
+      if ((error as { code?: string }).code !== "23505") throw error;
+      await target.query("ROLLBACK TO SAVEPOINT incremental");
+      result.fullReload = true;
+      const everything = [...tables.values()].flat().reduce((n, r) => n + Buffer.byteLength(r.body), 0);
+      if (before + everything * writeAmplification > preferredBytes) throw new Error("Storage: a full reload does not fit; nothing was changed");
+      await target.query(`TRUNCATE ${[...TABLES, "tcg_item_market_rollups"].join(", ")}, catalog_checkpoint_pages,
+        catalog_scan_checkpoints, catalog_subfeed_checkpoints, rate_limit_events, pokemon_card_prints, pokemon_card_variants`);
+      for (const table of TABLES) await writeRows(target, table, tables.get(table)!);
+    }
+
+    if (await print(target, `${LISTING_PRINT} listings o`) !== from.prints.listings
+      || await print(target, `${HISTORY_PRINT} (SELECT to_jsonb(ph) AS j FROM price_history ph) h`) !== from.prints.history) {
       throw new Error("Copied prices or check times differ from the source; rolled back");
     }
-    await target.query(`UPDATE ${MARKER} SET published_at = now(), offers = $1`, [counts.listings]);
+    result.bytes = await databaseBytes(target);
+    if (result.bytes > maxBytes) throw new Error(`Storage: the beta would hold ${result.bytes} bytes, above ${maxBytes}; rolled back`);
+    await target.query(`UPDATE ${MARKER} SET published_at = now(), offers = $1`, [listings]);
     await target.query("COMMIT");
   } catch (error) {
     await target.query("ROLLBACK");
     throw error;
   }
-  await target.query("ANALYZE");
-  return counts;
+  if (result.changed || result.removed) await target.query("ANALYZE");
+  return result;
 }
 
 export async function status(target: pg.Client): Promise<{ fresh: number; offers: number }> {
@@ -263,6 +391,7 @@ export async function status(target: pg.Client): Promise<{ fresh: number; offers
   const { rows } = await target.query(`
     SELECT (SELECT published_at FROM ${MARKER}) AS "publishedAt",
       pg_size_pretty(pg_database_size(current_database())) AS size,
+      pg_database_size(current_database())::float8 AS bytes,
       count(*)::int AS offers,
       count(*) FILTER (WHERE last_checked_at > now() - interval '24 hours')::int AS fresh,
       count(*) FILTER (WHERE latest_in_stock AND last_checked_at > now() - interval '24 hours')::int AS "freshInStock",
@@ -274,8 +403,25 @@ export async function status(target: pg.Client): Promise<{ fresh: number; offers
 
 async function main(command: string | undefined, flags: string[]): Promise<void> {
   if (existsSync(`${ROOT}.env.beta`)) dotenv.config({ path: `${ROOT}.env.beta`, quiet: true });
-  if (!command || !["init", "role", "publish", "sync", "status"].includes(command)) {
-    throw new Error("Usage: npm run beta -- init | role | publish | sync | status  [--allow-shrink]");
+  if (!command || !["init", "role", "plan", "publish", "sync", "status"].includes(command)) {
+    throw new Error("Usage: npm run beta -- init | role | plan [--mode M] [--min-price DOLLARS] | publish | sync | status  [--allow-shrink]");
+  }
+  const policy = loadPolicy(POLICY_FILE);
+  if (command === "plan") {
+    const flag = (name: string) => flags.includes(name) ? flags[flags.indexOf(name) + 1] : undefined;
+    const dollars = flag("--min-price");
+    const trial = parsePolicy({
+      ...policy, mode: flag("--mode") ?? policy.mode,
+      ...(dollars === undefined ? {} : { minimumReferencePriceCents: Math.round(Number(dollars) * 100) }),
+    });
+    const source = await connect(requiredUrl("BETA_SOURCE_DATABASE_URL"), true);
+    try {
+      console.log(JSON.stringify(await plan(source, eligibleRetailers(trial), trial), null, 2));
+      console.log("Dry run: nothing was written.");
+    } finally {
+      await source.end();
+    }
+    return;
   }
   const adminUrl = targetUrl();
   const target = await connect(adminUrl);
@@ -288,7 +434,7 @@ async function main(command: string | undefined, flags: string[]): Promise<void>
     } else if (command === "publish" || command === "sync") {
       const source = await connect(requiredUrl("BETA_SOURCE_DATABASE_URL"), true);
       try {
-        console.log("Published", await publish(source, target, eligibleRetailers(), { allowShrink: flags.includes("--allow-shrink") }));
+        console.log("Published", await publish(source, target, eligibleRetailers(policy), { policy, allowShrink: flags.includes("--allow-shrink") }));
       } finally {
         await source.end();
       }

@@ -6,7 +6,8 @@ import { CardImage } from "../components/CardImage";
 import { ProductCard } from "../components/ProductCard";
 import { SearchBox } from "../components/SearchBox";
 import { ErrorState, Skeleton } from "../components/States";
-import { gameLabel } from "../lib/format";
+import type { CardSummary } from "../api/types";
+import { gameLabel, plural } from "../lib/format";
 import { searchHref, type SearchState } from "../lib/searchState";
 import styles from "./HomePage.module.css";
 
@@ -18,14 +19,15 @@ const TRY = ["Charizard", "Lapras", "Luffy"];
 
 // All discovery queries use the search default: in stock, checked in the last 24 hours.
 const tileState = (game: string): SearchState => ({ domain: "TCG", game, category: "SINGLE", sort: "offers_desc" });
-/** The beta catalog is small and mostly sealed: no category filter, and only games it really has. */
-const BETA_SHELF: SearchState = { domain: "TCG", sort: "price_asc" };
+/** The beta catalog is small and curated: no category filter, and only games it really has. */
+const PREMIUM: SearchState = { sort: "price_desc" };
+const MOST_OFFERS: SearchState = { sort: "offers_desc" };
 const BETA_TRY = ["Booster Box", "Elite Trainer Box", "Union Arena"];
 const UNDER_MAX_CENTS = 2999;
 const UNDER: SearchState = { domain: "TCG", game: "POKEMON", category: "SINGLE", maxPriceCents: UNDER_MAX_CENTS, sort: "offers_desc" };
 
 function GameTile({ game }: { game: string }) {
-  const shelf = useSearch(isBeta() ? { domain: "TCG", game, sort: "offers_desc" } : tileState(game), { limit: 6, keepPrevious: false });
+  const shelf = useSearch(tileState(game), { limit: 6, keepPrevious: false });
   // Up to three real card images from this game, fanned like a hand of cards.
   const shown = (shelf.data?.cards ?? []).filter(c => c.imageUrl).slice(0, 3);
   const order = shown.length === 3 ? [shown[1]!, shown[0]!, shown[2]!] : shown;
@@ -122,61 +124,82 @@ function UnderThirty() {
   );
 }
 
-function InStockNow() {
-  const result = useSearch(BETA_SHELF, { limit: 12, keepPrevious: false });
+function Shelf({ id, title, state, cards }: { id: string; title: string; state: SearchState; cards: CardSummary[] | undefined }) {
   return (
-    <section aria-labelledby="stock-title" className={styles.section}>
+    <section aria-labelledby={id} className={styles.section}>
       <div className={styles.sectionHead}>
-        <h2 id="stock-title" className="h2">
-          In stock now
+        <h2 id={id} className="h2">
+          {title}
         </h2>
-        <Link to={searchHref(BETA_SHELF)} className="link-more">
+        <Link to={searchHref(state)} className="link-more">
           See all
         </Link>
       </div>
-      {result.isError ? (
-        <ErrorState error={result.error} onRetry={() => void result.refetch()} compact />
-      ) : result.data?.cards.length === 0 ? (
-        <p className={styles.sectionSub}>
-          No price has been checked in the last 24 hours.{" "}
-          <Link to={searchHref({ domain: "TCG", inStockOnly: false })}>Browse all cards</Link>
-        </p>
-      ) : (
-        <ul role="list" className={styles.cards}>
-          {result.data
-            ? result.data.cards.map(c => (
-                <li key={c.id}>
-                  <ProductCard card={c} showGame />
-                </li>
-              ))
-            : Array.from({ length: 6 }, (_, i) => (
-                <li key={i}>
-                  <Skeleton className={styles.cardSkeleton} />
-                </li>
-              ))}
-        </ul>
-      )}
+      <ul role="list" className={styles.cards}>
+        {cards
+          ? cards.map(c => (
+              <li key={c.id}>
+                <ProductCard card={c} showGame />
+              </li>
+            ))
+          : Array.from({ length: 6 }, (_, i) => (
+              <li key={i}>
+                <Skeleton className={styles.cardSkeleton} />
+              </li>
+            ))}
+      </ul>
     </section>
   );
+}
+
+/** Appears only when two or more stores have the same product in stock. */
+function CompareStores() {
+  const result = useSearch(MOST_OFFERS, { limit: 12, keepPrevious: false });
+  const cards = (result.data?.cards ?? []).filter(c => c.retailerCount > 1).slice(0, 6);
+  return cards.length ? <Shelf id="compare-title" title="Compare stores" state={MOST_OFFERS} cards={cards} /> : null;
+}
+
+/** The dearest products in stock. The heading makes no rarity claim: that needs catalog metadata. */
+function PremiumPicks() {
+  const result = useSearch(PREMIUM, { limit: 12, keepPrevious: false });
+  if (result.isError) return <ErrorState error={result.error} onRetry={() => void result.refetch()} compact />;
+  if (result.data?.cards.length === 0) {
+    return (
+      <p className={styles.sectionSub}>
+        No price has been recorded in the last 24 hours. <Link to={searchHref({ inStockOnly: false })}>Browse the whole catalog</Link>
+      </p>
+    );
+  }
+  return <Shelf id="premium-title" title="Premium picks" state={PREMIUM} cards={result.data?.cards} />;
 }
 
 function BetaTiles() {
   const stats = useStats();
   if (stats.isError) return <ErrorState error={stats.error} onRetry={() => void stats.refetch()} compact />;
-  const games = (stats.data?.games ?? []).filter(g => g.domain === "TCG" && g.itemCount > 0).slice(0, 5);
   return (
-    <ul role="list" className={styles.tiles}>
-      {games.map(g => (
-        <GameTile key={g.game} game={g.game} />
-      ))}
-    </ul>
+    <>
+      <ul role="list" className={styles.gameList}>
+        {(stats.data?.games ?? []).map(g => (
+          <li key={`${g.domain}-${g.game}`}>
+            <Link to={searchHref({ domain: g.domain as SearchState["domain"], game: g.game })} className={styles.gameLink}>
+              <span className={styles.gameName}>{gameLabel(g.game)}</span> <span className={styles.gameCount}>{plural(g.itemCount, "product")}</span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+      {stats.data && (
+        <p className={styles.counts}>
+          {[plural(stats.data.totalItems, "product"), plural(stats.data.activeListings, "offer"), plural(stats.data.stockedRetailers, "store")].join(" · ")}
+        </p>
+      )}
+    </>
   );
 }
 
 export default function HomePage() {
   useEffect(() => {
     document.title = isBeta()
-      ? "PriceLens · Trading card catalog preview"
+      ? "PriceLens · Premium trading cards and sealed products"
       : "PriceLens · Compare trading card prices across independent stores";
   }, []);
 
@@ -187,7 +210,7 @@ export default function HomePage() {
           Find your next card.
         </h1>
         <p className={styles.lead}>
-          {isBeta() ? "Browse recently checked prices from independent US card stores." : "Compare prices across independent card stores."}
+          {isBeta() ? "Premium cards and sealed products from independent US stores." : "Compare prices across independent card stores."}
         </p>
         <div className={styles.search}>
           <SearchBox size="hero" />
@@ -221,7 +244,14 @@ export default function HomePage() {
       </section>
 
       <div className="page">
-        {isBeta() ? <InStockNow /> : <UnderThirty />}
+        {isBeta() ? (
+          <>
+            <CompareStores />
+            <PremiumPicks />
+          </>
+        ) : (
+          <UnderThirty />
+        )}
       </div>
     </div>
   );

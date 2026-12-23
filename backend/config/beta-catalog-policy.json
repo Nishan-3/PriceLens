@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "mode": "PREMIUM",
+  "minimumReferencePriceCents": 2500,
+  "storage": {
+    "maxBytes": 800000000,
+    "preferredBytes": 700000000,
+    "writeAmplification": 3,
+    "baseBytes": 12000000,
+    "bytesPerOffer": 1300,
+    "bytesPerCard": 1500
+  },
+  "games": "ALL",
+  "categories": ["SINGLE", "SEALED"],
+  "rarity": {
+    "preferred": [
+      "secret rare", "ultra rare", "ultimate rare", "starlight rare", "quarter century secret rare", "platinum secret rare",
+      "prismatic secret rare", "special illustration rare", "special rare", "illustration rare", "hyper rare", "collector's rare",
+      "ghost rare", "gold rare", "enchanted", "mythic", "legendary", "marvel", "showcase", "alternate art", "manga rare"
+    ],
+    "includeBelowMinimumPrice": false,
+    "vintageUntilYear": 2003
+  },
+  "priority": {
+    "comparison": 100, "rarity": 40, "alternateArt": 30, "specialEdition": 25, "promo": 20, "vintage": 20,
+    "sports": 20, "completeIdentity": 15, "sealed": 10, "inStock": 10
+  },
+  "comparison": { "minimumRetailers": 2 },
+  "quality": { "outOfStockInflation": 3, "unsupportedOutlier": 5 },
+  "history": "NONE",
+  "images": "NONE",
+  "retailers": { "reviewedList": "beta-retailers.json", "exclude": [] }
+}

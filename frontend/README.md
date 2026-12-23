@@ -31,11 +31,11 @@ src/
   api/          client.ts (fetch, timeout, abort, Retry-After, ApiError), queries.ts (TanStack Query hooks,
                 bounded retry policy), types.ts (API contracts), fixtures.ts + mock.ts (explicit mock mode/tests)
   lib/          searchState.ts (URL ⇄ filters, exact backend parameter names), comparison.ts (group rules),
-                shipping.ts (shipping copy), history.ts (series/stats), money.ts (integer cents), format.ts
+                shipping.ts (shipping copy), money.ts (integer cents), format.ts
   components/   Layout (header nav, compact search, footer), SearchBox (combobox autocomplete), ProductCard,
                 CardImage (real images + branded fallback), Pagination, States (loading/empty/error)
   pages/        HomePage, SearchPage (+ search/FilterPanel), CardPage (+ card/GroupPicker, LowestPricePanel,
-                OffersTable, PriceHistoryChart), NotFoundPage, all lazy-loaded per route
+                OffersTable), NotFoundPage, all lazy-loaded per route
   styles/       tokens.css (design tokens), global.css
 ```
 
@@ -43,7 +43,6 @@ Accuracy rules are enforced in `lib/` and covered by tests:
 
 - **Comparisons:** backend comparison groups are never merged. A recommendation needs a fresh (≤ 24 h), item-eligible offer, and stale offers are listed separately. "Delivered" is claimed only when `comparisonBasis` is `DELIVERED`. "Compared across N retailers" appears only when N ≥ 2.
 - **Shipping:** unknown, unsupported and minimum-not-met shipping are never shown as $0 or free. Estimates are labelled.
-- **Price history:** the chart is filtered to the selected group (variant, currency, condition or grade). It shows actual observations only, with no interpolation, and labels its statistics as partial when not every page was loaded.
 - **Outbound links:** retailer links are rendered only for valid `http(s)` URLs.
 
 

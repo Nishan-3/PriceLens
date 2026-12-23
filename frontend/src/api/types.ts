@@ -104,6 +104,8 @@ export interface CatalogStats {
   inStockListings: number;
   domains: { domain: string; itemCount: number }[];
   games: { domain: string; game: string; itemCount: number }[];
+  /** Missing from older API versions. */
+  rarities?: { rarity: string; itemCount: number }[];
   retailers: { id: string; name: string; slug: string }[];
 }
 
@@ -211,43 +213,4 @@ export interface OffersComparison {
     lowestDeliveredCurrency: string | null;
   };
   groups: OfferGroup[];
-}
-
-export interface HistoryObservation {
-  observationId: string;
-  listingId: string;
-  scrapeJobId: string;
-  retailerId: string;
-  retailerName: string;
-  retailerSlug: string;
-  variantId: string;
-  language: string | null;
-  finish: string | null;
-  cardCondition: string | null;
-  isGraded: boolean;
-  gradingCompany: string | null;
-  grade: string | null;
-  priceCents: Cents;
-  shippingCents: Cents;
-  deliveredPriceCents: Cents;
-  currency: string;
-  inStock: boolean | null;
-  observedAt: string;
-  previousPriceCents: Cents;
-  priceDeltaCents: Cents;
-  isPriceChange: boolean;
-}
-
-export interface PriceHistory {
-  card: CardSummary;
-  summary: {
-    totalObservations: number;
-    mixedCurrencies: boolean;
-    historicalMinPriceCents: Cents;
-    historicalMaxPriceCents: Cents;
-    latestObservedPriceCents: Cents;
-    latestObservedCurrency: string | null;
-    latestObservedAt: string | null;
-  };
-  observations: HistoryObservation[];
 }

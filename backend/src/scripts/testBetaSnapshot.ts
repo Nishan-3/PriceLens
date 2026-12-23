@@ -7,7 +7,8 @@ import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { init, publish, setApiRole, status, targetUrl } from "./betaSnapshot.js";
+import { loadPolicy, type CatalogPolicy } from "../services/betaCatalogPolicy.js";
+import { init, plan, POLICY_FILE, publish as publishPolicy, setApiRole, status, targetUrl } from "./betaSnapshot.js";
 
 const sourceUrl = new URL(process.env.BETA_TEST_SOURCE_URL!);
 const adminUrl = new URL(process.env.BETA_TEST_TARGET_URL!);
@@ -19,6 +20,11 @@ const target = new pg.Client({ connectionString: adminUrl.href });
 await source.connect();
 await target.connect();
 const eligible = [{ slug: "good-store", baseUrl: "https://good.example" }];
+const premium = loadPolicy(POLICY_FILE);
+/** Everything on, so these tests cover all tables. The shipped policy is tested at the end. */
+const broad: CatalogPolicy = { ...premium, mode: "BROAD_CATALOG", history: "ELIGIBLE", images: "ELIGIBLE_RETAILERS" };
+const publish = (from: pg.Client, to: pg.Client, stores: typeof eligible, options: { policy?: CatalogPolicy; allowShrink?: boolean } = {}) =>
+  publishPolicy(from, to, stores, { policy: broad, ...options });
 const count = async (sql: string) => Number((await target.query<{ n: string }>(`SELECT count(*) AS n FROM ${sql}`)).rows[0]!.n);
 
 try {
@@ -60,15 +66,17 @@ try {
       SELECT l.retailer_id, l.id, s.id, l.latest_price_cents, 'USD', TRUE, now() FROM listings l JOIN scrape_jobs s USING (retailer_id);`);
 
   const counts = await publish(source, target, eligible);
-  assert.equal(counts.listings, 1);
-  assert.equal(counts.products, 1);
-  assert.equal(counts.price_history, 1);
+  assert.equal(counts.offers, 1);
+  assert.equal(await count("listings"), 1);
+  assert.equal(await count("products"), 1);
+  assert.equal(await count("price_history"), 1);
   assert.equal(await count("listings l JOIN retailers r ON r.id = l.retailer_id WHERE r.slug <> 'good-store'"), 0);
   assert.equal(await count("product_variants WHERE image_url IS NOT NULL"), 0, "ineligible store's image is dropped");
   assert.equal(await count("retailers WHERE last_refresh_error IS NOT NULL"), 0);
   assert.equal(await count("scrape_jobs WHERE error_message IS NOT NULL"), 0);
   assert.equal(await count("tcg_item_market_rollups WHERE us_active_offer_count = 1"), 1, "rollups rebuilt by trigger");
-  await publish(source, target, eligible);
+  const again = await publish(source, target, eligible);
+  assert.deepEqual([again.changed, again.removed, again.fullReload], [0, 0, false], "an unchanged source sends no rows");
   assert.equal(await count("listings"), 1);
   assert.equal((await status(target)).fresh, 1);
   console.log("PASS publishes only eligible data, blanks internal fields, and can be repeated");
@@ -80,10 +88,16 @@ try {
   await assert.rejects(publish(source, target, eligible), /No eligible offers/);
   await source.query(`UPDATE listings SET is_active = TRUE`);
   assert.equal(await count("listings"), 1);
-  await target.query(`ALTER TABLE price_history ADD CONSTRAINT boom CHECK (price_cents < 0) NOT VALID`);
+  await source.query(`UPDATE products SET name = 'Shared Box 2' WHERE name = 'Shared Box'; UPDATE listings SET latest_price_cents = 1200 WHERE title = 'Shared Box'`);
+  await target.query(`ALTER TABLE listings ADD CONSTRAINT boom CHECK (latest_price_cents <> 1200) NOT VALID`);
   await assert.rejects(publish(source, target, eligible), /boom/);
-  await target.query(`ALTER TABLE price_history DROP CONSTRAINT boom`);
-  assert.equal(await count("price_history"), 1, "failed publish rolled back");
+  await target.query(`ALTER TABLE listings DROP CONSTRAINT boom`);
+  assert.equal(await count("products WHERE name = 'Shared Box'"), 1, "failed publish rolled back");
+  await assert.rejects(publish(source, target, eligible, { policy: { ...broad, storage: { ...broad.storage, writeAmplification: 1e6 } } }), /Storage/);
+  assert.equal(await count("products WHERE name = 'Shared Box'"), 1, "refused before writing when the limit would be passed");
+  const delta = await publish(source, target, eligible);
+  assert.equal(delta.changed, 2, "one changed product and one changed listing are sent, nothing else");
+  assert.equal(await count("listings WHERE latest_price_cents = 1200"), 1);
   console.log("PASS suspended stores, changed URLs and mid-write failures keep the previous snapshot");
 
   // Repeating a sync never makes an old observation look new, and cheap cards are kept.
@@ -99,6 +113,7 @@ try {
   }
   await target.query(`CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.last_checked_at = now(); NEW.last_seen_at = now(); RETURN NEW; END';
     CREATE TRIGGER touch BEFORE INSERT ON listings FOR EACH ROW EXECUTE FUNCTION touch()`);
+  await target.query(`UPDATE listings SET title = 'changed, so it is sent again'`);
   await assert.rejects(publish(source, target, eligible), /check times differ/);
   await target.query(`DROP TRIGGER touch ON listings; DROP FUNCTION touch()`);
   assert.equal(await checked(target), await checked(source), "tampered copy rolled back");
@@ -132,6 +147,41 @@ try {
   assert.equal(await count("listings"), 1);
   console.log("PASS stores on hold are withdrawn and can return");
 
+  // The same card registered again under new IDs collides with its old row; the sync recovers by itself.
+  await target.query(`CREATE UNIQUE INDEX probe_name ON products (name);
+    INSERT INTO products (id, name, product_type) OVERRIDING SYSTEM VALUE VALUES (9000, 'Fresh Name', 'TCG')`);
+  await source.query(`UPDATE products SET name = 'Fresh Name' WHERE name = 'Shared Box 2'`);
+  const reload = await publish(source, target, eligible);
+  assert.equal(reload.fullReload, true);
+  assert.equal(await count("products"), 1);
+  assert.equal(await count("listings"), 1);
+  await target.query(`DROP INDEX probe_name`);
+  console.log("PASS a replaced identity falls back to a full reload");
+
+  // Changing the policy changes the catalog without a new schema, and keeps product and listing IDs.
+  await source.query(`UPDATE retailers SET retailer_lifecycle_status = 'COMPLETED'`);
+  const stores = [...eligible, { slug: "bad-store", baseUrl: "https://bad.example" }];
+  await source.query(`UPDATE listings SET last_checked_at = now(), last_seen_at = now(), latest_price_cents = CASE WHEN title = 'Only Bad Box' THEN 1500
+    WHEN retailer_id = (SELECT id FROM retailers WHERE slug = 'good-store') THEN 2000 ELSE 4000 END`);
+  const shape = `SELECT md5(string_agg(table_name || column_name || data_type, ',' ORDER BY table_name, ordinal_position)) AS s
+    FROM information_schema.columns WHERE table_schema = 'public'`;
+  const schema = (await target.query(shape)).rows[0].s;
+  const ids = async () => (await target.query(`SELECT id::text FROM listings ORDER BY id`)).rows.map(r => r.id);
+  const preview = await plan(source, stores, premium);
+  assert.deepEqual([preview.cards, preview.offers, preview.comparableCards], [1, 2, 1]);
+  await publish(source, target, stores, { policy: premium });
+  const premiumIds = await ids();
+  assert.equal(premiumIds.length, 2, "the $20 offer of a $30 card stays; the $15 card is not published");
+  assert.equal(await count("listings WHERE latest_price_cents = 2000"), 1);
+  assert.equal(await count("price_history") + await count("scrape_jobs"), 0, "history stays in the master database");
+  assert.equal(await count("listings WHERE image_url IS NOT NULL"), 0, "store photos are not published");
+  await publish(source, target, stores);
+  assert.equal(await count("listings"), 3);
+  await publish(source, target, stores, { policy: premium });
+  assert.deepEqual(await ids(), premiumIds);
+  assert.equal((await target.query(shape)).rows[0].s, schema);
+  console.log("PASS premium and broad catalogs switch by configuration alone, with stable IDs");
+
   // The API role can read and nothing else, even if it switches off its read-only default.
   const out = join(mkdtempSync(join(tmpdir(), "beta-role-")), "env");
   await setApiRole(target, adminUrl, out);
@@ -139,7 +189,8 @@ try {
   const api = new pg.Client({ connectionString: readFileSync(out, "utf8").trim().replace(/^DATABASE_URL=/, "") });
   await api.connect();
   try {
-    assert.equal((await api.query("SELECT 1 FROM listings")).rowCount, 1);
+    assert.equal((await api.query("SELECT 1 FROM listings")).rowCount, 2);
+    await assert.rejects(api.query("SELECT 1 FROM scrape_jobs"), /permission denied/);
     await assert.rejects(api.query("DELETE FROM price_history"), /read-only|permission denied/);
     await api.query("SET default_transaction_read_only = off");
     for (const sql of ["DELETE FROM price_history", "CREATE TABLE x (a int)", "UPDATE retailers SET name = 'x'"]) {

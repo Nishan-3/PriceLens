@@ -4,7 +4,6 @@ import type {
   CardDetail,
   CardSummary,
   CatalogStats,
-  HistoryObservation,
   OffersComparison,
   Pagination,
   Suggestions,
@@ -47,8 +46,6 @@ export const keys = {
   suggestions: (q: string) => ["suggestions", q] as const,
   card: (id: string) => ["card", id] as const,
   offers: (id: string) => ["offers", id] as const,
-  history: (id: string, variantId: string, currency: string, from: string | undefined) =>
-    ["history", id, variantId, currency, from ?? "all"] as const,
 };
 
 export function useStats() {
@@ -110,48 +107,5 @@ export function useOffers(id: string) {
   return useQuery({
     queryKey: keys.offers(id),
     queryFn: ({ signal }) => fetchOffers(id, signal),
-  });
-}
-
-export const HISTORY_PAGE_LIMIT = 100;
-export const HISTORY_MAX_PAGES = 5;
-
-export interface HistoryResult {
-  observations: HistoryObservation[];
-  total: number;
-  /** True only when every observation in the requested range was loaded. */
-  complete: boolean;
-}
-
-/** Loads the newest observations first, up to a bounded number of pages. */
-export async function fetchHistory(
-  id: string,
-  variantId: string,
-  currency: string,
-  from: string | undefined,
-  signal?: AbortSignal,
-): Promise<HistoryResult> {
-  const observations: HistoryObservation[] = [];
-  let total = 0;
-  for (let page = 1; page <= HISTORY_MAX_PAGES; page++) {
-    const res = await apiGet<{ observations: HistoryObservation[] }>(
-      `/api/cards/${encodeURIComponent(id)}/price-history`,
-      { variantId, currency, from, sort: "observed_desc", page, limit: HISTORY_PAGE_LIMIT },
-      signal,
-    );
-    observations.push(...res.data.observations);
-    total = res.pagination?.total ?? observations.length;
-    const totalPages = res.pagination?.totalPages ?? 1;
-    if (page >= totalPages) break;
-  }
-  return { observations, total, complete: observations.length >= total };
-}
-
-export function useHistory(id: string, variantId: string | null, currency: string | null, from: string | undefined) {
-  return useQuery({
-    queryKey: keys.history(id, variantId ?? "", currency ?? "", from),
-    queryFn: ({ signal }) => fetchHistory(id, variantId!, currency!, from, signal),
-    enabled: Boolean(variantId && currency),
-    placeholderData: keepPreviousData,
   });
 }

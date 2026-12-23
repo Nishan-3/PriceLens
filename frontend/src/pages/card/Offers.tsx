@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import type { Offer, OfferGroup } from "../../api/types";
 import { isRecommendable, isStale, lowestListingIds, reasonLabel, type Recommendation } from "../../lib/comparison";
-import { formatAge, formatDateTime, hostOf, plural, safeHttpUrl } from "../../lib/format";
+import { formatDateTime, hostOf, plural, safeHttpUrl } from "../../lib/format";
 import { formatCents } from "../../lib/money";
 import { describeShipping } from "../../lib/shipping";
 import styles from "./Offers.module.css";
@@ -44,14 +44,11 @@ export function BuyLink({ offer, primary = false, text = false }: { offer: Offer
   );
 }
 
-function Checked({ o }: { o: Offer }) {
-  const age = formatAge(o.freshness.lastCheckedAt);
-  if (!age) return <>never checked</>;
-  return (
-    <time dateTime={o.freshness.lastCheckedAt ?? undefined} title={formatDateTime(o.freshness.lastCheckedAt) ?? undefined}>
-      checked {age}
-    </time>
-  );
+/** When the store was read. Kept as a date, so an open page never makes an old price look newer. */
+function Recorded({ o }: { o: Offer }) {
+  const at = formatDateTime(o.freshness.lastCheckedAt);
+  if (!at) return <>no date recorded</>;
+  return <time dateTime={o.freshness.lastCheckedAt ?? undefined}>recorded {at}</time>;
 }
 
 /** Price the row is ranked and shown on: delivered only where the backend gives an exact total. */
@@ -130,7 +127,7 @@ export function OfferList({ group, offers, rec, label, otherHasStock = false }: 
                     <span aria-hidden="true">·</span>
                     <span title={ship.detail}>{p.delivered ? `Item ${formatCents(o.itemPriceCents, o.currency)} ${ship.label.toLowerCase()}` : ship.label}</span>
                     <span aria-hidden="true">·</span>
-                    <Checked o={o} />
+                    <Recorded o={o} />
                   </span>
                 </div>
                 <div className={styles.price}>
@@ -185,7 +182,7 @@ export function NotCompared({ offers }: { offers: Offer[] }) {
             <span className={styles.ncStore}>{o.retailer.name}</span>
             <span className={`num ${styles.ncPrice}`}>{formatCents(o.itemPriceCents, o.currency) ?? "No price"}</span>
             <span className={styles.ncWhy}>
-              {whyNot(o)} · <Checked o={o} />
+              {whyNot(o)} · <Recorded o={o} />
             </span>
             <BuyLink offer={o} text />
           </li>

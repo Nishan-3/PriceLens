@@ -9,7 +9,6 @@ import {
   lowestRecommendation,
   partitionExcluded,
   pickDefaultGroup,
-  variantKeyOf,
   variantOptions,
 } from "../lib/comparison";
 import { gameLabel } from "../lib/format";
@@ -17,7 +16,6 @@ import { searchHref } from "../lib/searchState";
 import { GroupPicker } from "./card/GroupPicker";
 import { ImageViewer } from "./card/ImageViewer";
 import { NotCompared, OfferList } from "./card/Offers";
-import { PriceHistoryChart } from "./card/PriceHistoryChart";
 import NotFoundPage from "./NotFoundPage";
 import styles from "./card/CardPage.module.css";
 
@@ -139,7 +137,6 @@ function CardView({ id }: { id: string }) {
                 otherHasStock={groups.some(g => g.groupKey !== selected.groupKey && lowestRecommendation(g) !== null)}
               />
               <NotCompared offers={[...excluded.stale, ...excluded.other]} />
-              <PriceHistoryChart key={variantKeyOf(selected.compatibility) + selected.groupKey} cardId={id} compatibility={selected.compatibility} />
             </>
           )}
         </div>

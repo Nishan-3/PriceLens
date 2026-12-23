@@ -1,5 +1,5 @@
 import { ApiError, type ApiResult, type QueryParams } from "./client";
-import { CARDS, STATS, makeCardDetail, makeHistory, makeOffersComparison, makeSuggestions } from "./fixtures";
+import { CARDS, STATS, makeCardDetail, makeOffersComparison, makeSuggestions } from "./fixtures";
 
 /**
  * Explicit mock transport for isolated UI development (VITE_USE_MOCKS=true). It is never used
@@ -25,19 +25,12 @@ export async function mockTransport(path: string, params: QueryParams, signal?: 
       pagination: { page, limit, total: cards.length, totalPages: Math.max(1, Math.ceil(cards.length / limit)) },
     };
   }
-  const m = /^\/api\/cards\/(\d+)(\/offers|\/price-history|\/variants)?$/.exec(path);
+  const m = /^\/api\/cards\/(\d+)(\/offers|\/variants)?$/.exec(path);
   if (m) {
     const card = CARDS.find(c => c.id === m[1]);
     if (!card) throw new ApiError("http", 404, "Card not found");
     if (!m[2]) return { data: makeCardDetail(card) };
     if (m[2] === "/offers") return { data: { ...makeOffersComparison(), card } };
-    if (m[2] === "/price-history") {
-      const obs = makeHistory().filter(o => o.variantId === params.variantId && o.currency === params.currency);
-      return {
-        data: { card, summary: { totalObservations: obs.length }, observations: obs },
-        pagination: { page: 1, limit: 100, total: obs.length, totalPages: 1 },
-      };
-    }
   }
   throw new ApiError("http", 404, "Not found");
 }
