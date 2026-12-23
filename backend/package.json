@@ -6,14 +6,9 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test:api:cards": "node --import tsx src/scripts/testCardApi.ts",
     "test:shipping": "node --import tsx src/scripts/testShippingPolicy.ts",
-    "beta": "node --import tsx src/scripts/betaSnapshot.ts",
-    "beta:plan": "node --import tsx src/scripts/betaSnapshot.ts plan",
-    "beta:sync": "node --import tsx src/scripts/betaSnapshot.ts sync",
-    "beta:check": "node --import tsx src/scripts/checkBetaDeployment.ts",
-    "test:beta": "node --import tsx src/scripts/testBetaSnapshot.ts",
-    "test:policy": "node --import tsx src/scripts/testBetaCatalogPolicy.ts"
+    "test:hosted": "node --import tsx src/scripts/testHostedCatalog.ts",
+    "hosted:check": "node --import tsx src/scripts/checkHostedCatalog.ts"
   },
   "keywords": [],
   "author": "",

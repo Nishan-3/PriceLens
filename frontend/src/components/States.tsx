@@ -25,7 +25,7 @@ export function describeError(error: unknown): { title: string; detail: string; 
         retryable: true,
       };
     }
-    if (error.status === 404) return { title: "Not found", detail: "This card isn't in the US catalog.", retryable: false };
+    if (error.status === 404) return { title: "Not found", detail: "This card isn't in the catalog.", retryable: false };
     if (error.status === 400) return { title: "Invalid request", detail: error.message, retryable: false };
     if (error.status === 503) return { title: "Temporarily unavailable", detail: "The price database is unavailable. Try again in a moment.", retryable: true };
     if (error.kind === "network") return { title: "Can't reach PriceLens", detail: "Check your connection and try again.", retryable: true };

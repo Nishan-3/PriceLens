@@ -1,0 +1,92 @@
+/**
+ * Read-only acceptance check for the hosted site:
+ *   npm run hosted:check -- https://<api-host> https://<website-host>
+ */
+import { readFileSync } from "node:fs";
+
+const [api, web] = process.argv.slice(2).map(u => u.replace(/\/+$/, ""));
+if (!api || !web) {
+  console.error("Usage: npm run hosted:check -- <API URL> <website URL>");
+  process.exit(2);
+}
+const { publicRetailers } = JSON.parse(readFileSync(new URL("../../config/compact-catalog-policy.json", import.meta.url), "utf8")) as { publicRetailers: string[] };
+
+let failures = 0;
+function check(name: string, ok: boolean, detail: string | number = ""): void {
+  if (!ok) failures++;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail === "" ? "" : ` (${detail})`}`);
+}
+// The first request may wake a sleeping service, which takes about a minute.
+const get = (url: string, headers: Record<string, string> = {}, method = "GET") =>
+  fetch(url, { method, headers, redirect: "manual", signal: AbortSignal.timeout(120_000) });
+interface Item { id: string; name: string; game: string; storeCount: number; imageUrl: string | null; price: { cents: number; currency: string; isCurrent: boolean } | null }
+interface Offer { retailer: { slug: string }; productUrl: string; imageUrl: string | null; freshness: { isFresh: boolean; lastCheckedAt: string | null } }
+interface Summary { products: number; listings: number; stores: number; multiStoreCards: number; comparableCards: number; games: { domain: string; game: string; products: number }[]; valuable: Item[] }
+const read = async <T>(path: string) => (await (await get(`${api}/api/catalog${path}`)).json()) as { data: T; pagination: { total: number; totalPages: number } };
+
+const started = Date.now();
+check("API is up", (await get(`${api}/health`)).status === 200, `${Date.now() - started} ms`);
+check("API reaches its database", (await get(`${api}/ready`)).status === 200);
+
+const first = await get(`${api}/api/catalog/search?limit=60`, { Origin: web });
+check("CORS allows the website", first.headers.get("access-control-allow-origin") === web);
+check("CORS exposes Retry-After", (first.headers.get("access-control-expose-headers") ?? "").includes("Retry-After"));
+check("CORS refuses other sites", (await get(`${api}/health`, { Origin: "https://evil.example" })).headers.get("access-control-allow-origin") === null);
+check("API does not name its framework", first.headers.get("x-powered-by") === null);
+for (const method of ["POST", "PUT", "DELETE"]) check(`${method} is not served`, (await get(`${api}/api/catalog/search`, {}, method)).status === 404);
+for (const path of ["/api/cards", "/api/products"]) check(`${path} is not served`, (await get(api + path)).status === 404);
+
+const limit = Number(first.headers.get("ratelimit-limit"));
+check("Rate limit is on", limit > 0 && limit <= 300, `${limit}/min`);
+// Invented client addresses must not get a fresh allowance.
+const left: number[] = [];
+for (let i = 1; i <= 4; i++) left.push(Number((await get(`${api}/api/catalog/summary`, { "X-Forwarded-For": `203.0.113.${i}` })).headers.get("ratelimit-remaining")));
+check("Rate limit ignores invented addresses", left.some((n, i) => i > 0 && n < left[i - 1]!), `remaining ${left.join(", ")}`);
+
+const { data: summary } = await read<Summary>("/summary");
+const { data: items, pagination } = (await first.json()) as { data: Item[]; pagination: { total: number } };
+check("Search returns the whole catalog", pagination.total === summary.products && items.length > 0, `${pagination.total} products`);
+check("Homepage has high-value picks", summary.valuable.length > 0, summary.valuable.length);
+const cents = items.filter(i => i.price?.currency === "USD").map(i => i.price!.cents);
+if (summary.multiStoreCards === 0) check("The most valuable products lead", cents.every((c, i) => i === 0 || c <= cents[i - 1]!));
+for (const g of summary.games.slice(0, 5)) {
+  const found = await read<Item[]>(`/search?game=${g.game}&domain=${g.domain}&limit=5`);
+  check(`Browsing ${g.game} works`, found.pagination.total === g.products && found.data.every(i => i.game === g.game), found.pagination.total);
+}
+
+const seen = new Set<string>();
+let staleRanked = 0, undated = 0, photos = items.filter(i => i.imageUrl).length, unsafe = 0;
+for (const item of items.slice(0, 15)) {
+  const { data } = await read<{ groups: { offers: Offer[]; excludedOffers: Offer[] }[] }>(`/items/${item.id}`);
+  for (const g of data.groups) for (const o of [...g.offers, ...g.excludedOffers]) {
+    seen.add(o.retailer.slug);
+    if (o.imageUrl) photos++;
+    if (!o.productUrl.startsWith("https://")) unsafe++;
+    if (!(Date.parse(o.freshness.lastCheckedAt ?? "") <= Date.now())) undated++;
+    if (g.offers.includes(o) && !o.freshness.isFresh) staleRanked++;
+  }
+}
+check("Only cleared stores appear", seen.size > 0 && [...seen].every(s => publicRetailers.includes(s)), [...seen].join(", "));
+check("No store photos are published", photos === 0);
+check("Every store link is HTTPS", unsafe === 0);
+check("No stale price is ranked", staleRanked === 0);
+check("Every offer has the time its price was recorded", undated === 0);
+const word = items[0]!.name.split(/[^\p{L}\p{N}]+/u).find(w => w.length >= 4) ?? "box";
+const hints = await get(`${api}/api/catalog/suggestions?q=${encodeURIComponent(word)}`);
+check("Autocomplete answers", hints.status === 200 && (await hints.text()).toLowerCase().includes(word.toLowerCase()));
+check("Bad input is refused", (await get(`${api}/api/catalog/search?limit=1000`)).status === 400);
+const fresh = await read<Item[]>("/search?inStock=true&limit=1");
+console.log(`INFO comparable across stores: ${summary.comparableCards}; in stock and checked within 24 hours: ${fresh.pagination.total}${fresh.pagination.total ? "" : " (publish again after the daily store check)"}`);
+
+const home = await get(web);
+const html = await home.text();
+check("Website is up", home.status === 200 && html.includes('id="root"'));
+const csp = home.headers.get("content-security-policy") ?? "";
+check("Website policy names the API", csp.includes(api) && csp.includes("frame-ancestors 'none'"));
+check("Website asks not to be indexed", (home.headers.get("x-robots-tag") ?? "").includes("noindex"));
+check("Deep links load the app", (await get(`${web}/search?q=box`)).status === 200);
+const script = /src="(\/assets\/[^"]+\.js)"/.exec(html)?.[1];
+check("Website build uses this API", script !== undefined && (await (await get(web + script)).text()).includes(api));
+
+console.log(failures ? `${failures} check(s) failed` : "All checks passed");
+process.exitCode = failures ? 1 : 0;

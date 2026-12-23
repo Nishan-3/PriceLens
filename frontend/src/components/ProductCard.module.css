@@ -7,34 +7,42 @@
   flex-direction: column;
   gap: var(--space-3);
   height: 100%;
-  padding: var(--space-2) var(--space-2) var(--space-3);
-  background: var(--color-surface);
-  border: var(--border);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   color: var(--color-ink);
   text-decoration: none;
-  transition: box-shadow var(--dur) var(--ease), transform var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
 
 .link:hover {
   color: var(--color-ink);
-  border-color: var(--color-accent-line);
-  box-shadow: var(--shadow-lift);
-  transform: translateY(-2px);
 }
 
-/* The card art fills the tile at its own 63:88 shape; contain never crops it. */
+/* Artwork is shown whole on a quiet ground; contain never crops it. */
 .image {
-  border-radius: var(--radius);
-  background: var(--color-surface);
+  padding: 7%;
+  background: var(--color-surface-muted);
+  border-radius: var(--radius-lg);
+  transition: background var(--dur) var(--ease);
+}
+
+.image img {
+  filter: drop-shadow(0 4px 10px rgb(19 28 54 / 0.16));
+  transition: transform var(--dur) var(--ease);
+}
+
+.link:hover .image {
+  background: var(--color-accent-soft);
+}
+
+.link:hover .image img {
+  transform: scale(1.025);
 }
 
 .body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  flex: 1;
   min-width: 0;
-  padding-inline: var(--space-1);
+  padding-inline: 2px;
 }
 
 .name {
@@ -44,76 +52,68 @@
   -webkit-line-clamp: 2;
   font-size: 0.9375rem;
   line-height: 1.25rem;
-  font-weight: var(--weight-bold);
+  font-weight: var(--weight-semibold);
   letter-spacing: 0;
   overflow-wrap: anywhere;
 }
 
 .meta {
+  display: -webkit-box;
+  margin-top: 2px;
   overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   color: var(--color-ink-3);
   font-size: var(--text-sm);
   line-height: 1.125rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.priceRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0 var(--space-2);
-  margin-top: auto;
-  padding-inline: var(--space-1);
 }
 
 .amount {
-  font-size: 1.125rem;
+  margin-top: auto;
+  padding-top: var(--space-2);
+  font-size: 1.1875rem;
+  line-height: 1.5rem;
   font-weight: var(--weight-heavy);
-  white-space: nowrap;
+  letter-spacing: -0.01em;
 }
 
-.from {
-  color: var(--color-ink-3);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-semibold);
-}
-
-.stores {
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
   color: var(--color-ink-3);
   font-size: var(--text-sm);
-  white-space: nowrap;
 }
 
-.unavailable {
-  color: var(--color-ink-3);
-  font-size: var(--text-sm);
+.inStock {
+  color: var(--color-positive);
   font-weight: var(--weight-semibold);
 }
 
 @media (max-width: 560px) {
   .link {
     gap: var(--space-2);
-    padding: 6px 6px var(--space-3);
   }
   .name {
     font-size: 0.875rem;
     line-height: 1.125rem;
   }
-  .meta {
-    font-size: var(--text-xs);
-  }
-  .amount {
-    font-size: var(--text-base);
-  }
-  .stores {
+  .meta,
+  .status {
     font-size: var(--text-xs);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .link:hover {
+  .link:hover .image img {
     transform: none;
   }
+}
+
+.textOnly {
+  height: 100%;
+  padding: var(--space-4);
+  background: var(--color-surface);
+  border: var(--border);
+  border-radius: var(--radius-lg);
 }

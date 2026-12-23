@@ -13,17 +13,18 @@ import {
   currentOffers,
   lowestListingIds,
   lowestRecommendation,
-  partitionExcluded,
+  recordedOffers,
+  summarizeGroup,
   pickDefaultGroup,
   variantOptions,
 } from "./comparison";
 import { centsToDollarsInput, dollarsInputToCents, formatCents } from "./money";
 import { activeNav, parseSearchParams, searchHref, toApiParams, toSearchParams, withChange } from "./searchState";
 import { describeShipping } from "./shipping";
-import { safeHttpUrl } from "./format";
-import { cleanSetName, exactPrinting } from "../components/ProductCard";
-import { makeCard } from "../api/fixtures";
-import { isInStockOnly } from "./searchState";
+import { formatRecorded, safeHttpUrl } from "./format";
+import { sizedImageUrl } from "./image";
+import { cleanSetName, setLine } from "../components/ProductCard";
+import { ITEMS, makeItem } from "../api/fixtures";
 
 describe("integer-cent money", () => {
   it("formats integer cents in the returned currency", () => {
@@ -60,7 +61,7 @@ describe("integer-cent money", () => {
 describe("URL ⇄ search state", () => {
   it("round-trips documented parameters with exact backend names", () => {
     const sp = new URLSearchParams(
-      "q=charizard&domain=TCG&game=POKEMON&category=SEALED&condition=NM&isGraded=true&gradingCompany=PSA&grade=10&minPriceCents=500&maxPriceCents=2500&inStockOnly=false&sort=price_asc&page=3",
+      "q=charizard&domain=TCG&game=POKEMON&category=SEALED&set=fossil&condition=PSA&minStores=2&inStock=true&minPriceCents=500&maxPriceCents=2500&sort=price_asc&page=3",
     );
     const s = parseSearchParams(sp);
     expect(toSearchParams(s).toString()).toBe(sp.toString());
@@ -74,15 +75,17 @@ describe("URL ⇄ search state", () => {
     expect(r.sort).toBeUndefined(); // relevance requires q
   });
 
-  it("enforces API constraints: min ≤ max, grading company requires isGraded ≠ false", () => {
+  it("drops a maximum below the minimum and keeps deep pages reachable", () => {
     expect(parseSearchParams(new URLSearchParams("minPriceCents=900&maxPriceCents=100")).maxPriceCents).toBeUndefined();
-    const s = parseSearchParams(new URLSearchParams("isGraded=false&gradingCompany=PSA&grade=10"));
-    expect(s.gradingCompany).toBeUndefined();
-    expect(s.grade).toBeUndefined();
+    expect(parseSearchParams(new URLSearchParams("page=42986")).page).toBe(42986);
+  });
+
+  it("shows the whole catalog unless the user narrows it", () => {
+    expect(toApiParams(parseSearchParams(new URLSearchParams("q=lapras")))).toEqual({ q: "lapras", page: 1, limit: 24 });
   });
 
   it("resets pagination when a filter changes", () => {
-    const next = withChange({ domain: "TCG", page: 4 }, { inStockOnly: true });
+    const next = withChange({ domain: "TCG", page: 4 }, { inStock: true });
     expect(next.page).toBeUndefined();
     expect(withChange({ domain: "TCG" }, { page: 2 }).page).toBe(2);
   });
@@ -133,8 +136,7 @@ describe("comparison rules", () => {
     const rec = lowestRecommendation(g)!;
     expect(rec.priceCents).toBe(4800);
     expect(rec.offer.freshness.isFresh).toBe(true);
-    const { stale } = partitionExcluded(g);
-    expect(stale.map(o => o.itemPriceCents)).toContain(1999);
+    expect(recordedOffers(g).map(o => o.itemPriceCents)).toEqual([1999, 2500]);
     expect(currentOffers(g).every(o => o.freshness.isFresh)).toBe(true);
   });
 
@@ -144,7 +146,7 @@ describe("comparison rules", () => {
     g.offers.unshift(staleInOffers);
     expect(lowestRecommendation(g)!.priceCents).toBe(4800);
     expect(currentOffers(g)).not.toContain(staleInOffers);
-    expect(partitionExcluded(g).stale).toContain(staleInOffers);
+    expect(recordedOffers(g)).toContain(staleInOffers);
   });
 
   it("uses item price (not delivered) when the basis is ITEM, even if one offer has exact shipping", () => {
@@ -160,6 +162,13 @@ describe("comparison rules", () => {
 
   it("returns no recommendation when the basis is NONE", () => {
     expect(lowestRecommendation(allStaleGroup())).toBeNull();
+  });
+
+  it("headlines a current price over a cheaper old one, and dates a price that is only on record", () => {
+    expect(summarizeGroup(nmItemGroup())).toMatchObject({ cents: 4800, isCurrent: true, inStockStores: 3 });
+    expect(summarizeGroup(allStaleGroup())).toMatchObject({ cents: 900, isCurrent: false, inStockStores: 0 });
+    expect(formatRecorded("2026-12-18T18:00:00Z", Date.parse("2026-12-22T00:00:00Z"))).toBe("Dec 18");
+    expect(formatRecorded("2025-12-18T18:00:00Z", Date.parse("2026-12-22T00:00:00Z"))).toBe("Dec 18, 2025");
   });
 
   it("only claims a cross-retailer comparison with two or more distinct eligible retailers", () => {
@@ -217,28 +226,23 @@ describe("API client policies", () => {
   });
 });
 
-describe("in-stock default", () => {
-  it("searches fresh, purchasable listings unless the user opts out in the URL", () => {
-    const s = parseSearchParams(new URLSearchParams("q=lapras"));
-    expect(isInStockOnly(s)).toBe(true);
-    expect(toApiParams(s).inStockOnly).toBe(true);
-    expect(toSearchParams(s).toString()).toBe("q=lapras");
-    const all = parseSearchParams(new URLSearchParams("q=lapras&inStockOnly=false"));
-    expect(toApiParams(all).inStockOnly).toBeUndefined();
-    expect(toSearchParams(all).toString()).toBe("q=lapras&inStockOnly=false");
-    // A legacy `inStockOnly=true` link still means in stock.
-    expect(isInStockOnly(parseSearchParams(new URLSearchParams("inStockOnly=true")))).toBe(true);
+describe("item line", () => {
+  it("drops a collector number the catalog appended to the set name", () => {
+    expect(cleanSetName(makeItem({ setName: "SM9 - 14/181", number: "14/181" }))).toBe("SM9");
+    expect(setLine(makeItem())).toBe("Fossil · 10/62");
+    expect(setLine(makeItem({ note: "Reverse Holofoil" }))).toBe("Fossil · 10/62 · Reverse Holofoil");
+  });
+
+  it("names the store for an item only that store lists", () => {
+    expect(setLine(ITEMS.find(i => i.kind === "STORE_ITEM")!)).toBe("Dapper Games");
   });
 });
 
-describe("printing line", () => {
-  it("drops a collector number the catalog appended to the set name", () => {
-    expect(cleanSetName(makeCard({ setName: "SM9 - 14/181", collectorNumber: "14/181" }))).toBe("SM9");
-    expect(cleanSetName(makeCard({ setName: "Fossil", collectorNumber: "10/62" }))).toBe("Fossil");
-  });
-
-  it("does not repeat an edition already in the set name or placeholder rarities", () => {
-    const card = makeCard({ setName: "Base Set Unlimited", edition: "Unlimited", rarity: "Unspecified", artworkVariant: null, parallelName: null, isPromo: false });
-    expect(exactPrinting(card)).toBe("Base Set Unlimited");
+describe("image sizing", () => {
+  it("asks Shopify for the displayed size and leaves other hosts alone", () => {
+    expect(sizedImageUrl("https://cdn.shopify.com/s/files/a.jpg?v=1", 520)).toBe("https://cdn.shopify.com/s/files/a.jpg?v=1&width=520");
+    expect(sizedImageUrl("https://shop.example.com/cdn/shop/files/a.jpg", 160)).toBe("https://shop.example.com/cdn/shop/files/a.jpg?width=160");
+    expect(sizedImageUrl("https://images.example.com/a.jpg", 520)).toBe("https://images.example.com/a.jpg");
+    expect(sizedImageUrl("javascript:alert(1)", 520)).toBeNull();
   });
 });

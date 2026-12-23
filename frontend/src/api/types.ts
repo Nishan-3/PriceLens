@@ -1,4 +1,4 @@
-// Response contracts from backend/docs/API.md ("Frontend response contracts").
+// Response contracts of the local catalog API (backend/src/catalog) and its comparison groups.
 // IDs are decimal strings (64-bit); money is integer cents or null.
 
 export type Cents = number | null;
@@ -13,100 +13,65 @@ export interface Pagination {
   totalPages: number;
 }
 
-export interface CurrencyPrice {
+/** A price with the moment a store was last seen charging it. */
+export interface CatalogPrice {
+  cents: number;
   currency: string;
-  lowestInStockPriceCents: Cents;
-  highestInStockPriceCents: Cents;
-  inStockOfferCount: number;
-  retailerCount: number;
+  observedAt: string;
+  /** True only for an in-stock offer checked in the last 24 hours; everything else is history. */
+  isCurrent: boolean;
+  inStockStores: number;
 }
 
-export interface CardSummary {
+export interface CatalogItem {
+  /** "123" is a catalog card; "s456" is an item from one store that is not matched to a card. */
   id: string;
-  collectibleDomain: CollectibleDomain;
+  kind: "CARD" | "STORE_ITEM";
+  domain: CollectibleDomain;
   game: string;
   category: ProductCategory;
   name: string;
-  setCode: string | null;
   setName: string | null;
-  collectorNumber: string | null;
+  setCode: string | null;
+  number: string | null;
   rarity: string | null;
-  series: string | null;
   edition: string | null;
-  artworkVariant: string | null;
+  artwork: string | null;
+  /** What sets this card apart from others with the same name, set and number, e.g. "Reverse Holofoil". */
+  note: string | null;
+  year: number | null;
   isPromo: boolean;
   imageUrl: string | null;
-  sport: string | null;
-  league: string | null;
-  playerName: string | null;
-  team: string | null;
-  releaseYear: number | null;
-  parallelName: string | null;
-  serialNumbered: string | null;
-  isRookie: boolean;
-  isAutograph: boolean;
-  isMemorabilia: boolean;
-  packCount: number | null;
-  cardsPerPack: number | null;
-  variantCount: number;
-  activeOfferCount: number;
-  inStockOfferCount: number;
-  retailerCount: number;
-  lowestInStockPriceCents: Cents;
-  lowestInStockCurrency: string | null;
-  priceByCurrency: CurrencyPrice[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface VariantSummary {
-  variantId: string;
-  productId: string;
-  language: string | null;
-  finish: string | null;
-  imageUrl: string | null;
-  activeOfferCount: number;
-  inStockOfferCount: number;
-  retailerCount: number;
-  lowestInStockPriceCents: Cents;
-  lowestInStockCurrency: string | null;
-  priceByCurrency: CurrencyPrice[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-export type CardDetail = CardSummary & { variants: VariantSummary[] };
-
-export interface Suggestion {
-  text: string;
-  normalizedText: string;
-  sampleProductId: string;
-  collectibleDomain: string;
-  game: string;
-  itemCount: number;
-  matchType: "EXACT" | "PREFIX" | "CONTAINS" | "FUZZY";
-  similarity: number;
+  storeCount: number;
+  storeName: string | null;
+  price: CatalogPrice | null;
 }
 
 export interface Suggestions {
   query: string;
-  normalizedQuery: string;
   didYouMean: string | null;
-  suggestions: Suggestion[];
+  suggestions: { text: string; game: string; itemCount: number }[];
 }
 
-export interface CatalogStats {
-  totalItems: number;
-  totalVariants: number;
-  registeredRetailers: number;
-  stockedRetailers: number;
-  activeListings: number;
-  inStockListings: number;
-  domains: { domain: string; itemCount: number }[];
-  games: { domain: string; game: string; itemCount: number }[];
-  /** Missing from older API versions. */
-  rarities?: { rarity: string; itemCount: number }[];
-  retailers: { id: string; name: string; slug: string }[];
+export interface CatalogSummary {
+  builtAt: string;
+  products: number;
+  cards: number;
+  storeItems: number;
+  listings: number;
+  stores: number;
+  multiStoreCards: number;
+  comparableCards: number;
+  games: { domain: CollectibleDomain; game: string; products: number; sealed: number }[];
+  shelves: { game: string; items: CatalogItem[] }[];
+  inStock: CatalogItem[];
+  /** High-priced products, at most two per game. */
+  valuable: CatalogItem[];
+}
+
+export interface ItemDetail {
+  item: CatalogItem;
+  groups: OfferGroup[];
 }
 
 export interface RetailerRef {
@@ -195,22 +160,4 @@ export interface OfferGroup {
   offers: Offer[];
   deliveredOffers: Offer[];
   excludedOffers: Offer[];
-}
-
-export interface OffersComparison {
-  card: CardSummary;
-  freshnessPolicyHours: number;
-  summary: {
-    totalActiveCandidates: number;
-    comparableGroupCount: number;
-    totalGroupCount: number;
-    availableOfferCount: number;
-    deliveredComparableCount: number;
-    excludedOfferCount: number;
-    lowestItemPriceCents: Cents;
-    lowestItemCurrency: string | null;
-    lowestDeliveredPriceCents: Cents;
-    lowestDeliveredCurrency: string | null;
-  };
-  groups: OfferGroup[];
 }

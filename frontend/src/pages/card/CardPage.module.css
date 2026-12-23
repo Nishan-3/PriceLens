@@ -34,9 +34,9 @@
 /* Two columns: the card art, then everything needed to buy it. */
 .layout {
   display: grid;
-  grid-template-columns: minmax(220px, 360px) minmax(0, 1fr);
+  grid-template-columns: minmax(260px, 440px) minmax(0, 1fr);
   align-items: start;
-  gap: var(--space-6) clamp(2rem, 4vw, 4rem);
+  gap: var(--space-6) clamp(2.5rem, 6vw, 6rem);
 }
 
 .gallery {
@@ -87,13 +87,6 @@
   color: var(--color-accent);
 }
 
-.attribution {
-  margin-top: var(--space-2);
-  color: var(--color-ink-3);
-  font-size: var(--text-xs);
-  text-align: center;
-}
-
 .lightbox {
   max-width: min(92vw, 640px);
   max-height: 94vh;
@@ -133,12 +126,6 @@
   min-width: 0;
 }
 
-.context {
-  color: var(--color-ink-3);
-  font-size: 0.9375rem;
-  font-weight: var(--weight-semibold);
-}
-
 .name {
   margin-top: var(--space-1);
   font-size: var(--text-xl);
@@ -150,7 +137,32 @@
 
 .facts {
   margin-top: var(--space-2);
-  color: var(--color-ink-2);
+  color: var(--color-ink-3);
+  font-size: 1rem;
+}
+
+.headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-3);
+  margin-top: var(--space-6);
+}
+
+.price {
+  font-size: 2.25rem;
+  line-height: 2.75rem;
+  font-weight: var(--weight-heavy);
+  letter-spacing: -0.025em;
+}
+
+.priceNote {
+  color: var(--color-ink-3);
+}
+
+.inStock {
+  color: var(--color-positive);
+  font-weight: var(--weight-bold);
 }
 
 /* Selectors */
@@ -241,20 +253,6 @@
 .chip input:focus-visible + .chipBody {
   outline: 3px solid var(--color-focus);
   outline-offset: 2px;
-}
-
-.more {
-  min-height: var(--touch);
-  padding: 0 var(--space-3);
-  border: 0;
-  background: none;
-  color: var(--color-accent);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-bold);
-}
-
-.more:hover {
-  text-decoration: underline;
 }
 
 @media (max-width: 960px) {

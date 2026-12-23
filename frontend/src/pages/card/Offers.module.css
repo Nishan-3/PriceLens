@@ -1,101 +1,111 @@
 .offers {
-  margin-top: var(--space-6);
+  margin-top: var(--space-10);
   container-type: inline-size;
 }
 
 .title {
-  margin-bottom: var(--space-3);
+  margin-bottom: var(--space-2);
   font-size: 1.125rem;
   line-height: 1.5rem;
-  font-weight: var(--weight-heavy);
-  letter-spacing: -0.01em;
 }
 
-.icon {
-  flex: none;
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9375rem;
 }
 
-.list {
-  overflow: hidden;
-  background: var(--color-surface);
-  border: var(--border);
-  border-radius: var(--radius-lg);
+.table th,
+.table td {
+  padding: var(--space-3) var(--space-3) var(--space-3) 0;
+  text-align: left;
+  vertical-align: middle;
 }
 
-.row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: var(--space-2) var(--space-5);
-  padding: var(--space-4) var(--space-5);
+.table thead th {
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
 }
 
-.row + .row {
+.table tbody tr {
   border-top: var(--border);
 }
 
-.row[data-lowest] {
-  background: var(--color-positive-soft);
-}
-
-.store {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.storeName {
+.table .store {
   font-weight: var(--weight-bold);
   overflow-wrap: anywhere;
 }
 
-.meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 6px;
+.more {
+  display: block;
   color: var(--color-ink-3);
-  font-size: var(--text-sm);
-}
-
-.inStock {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--color-positive);
-  font-weight: var(--weight-semibold);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-regular);
 }
 
 .price {
-  display: grid;
-  justify-items: end;
-  min-width: 88px;
-}
-
-.amount {
-  font-size: 1.375rem;
-  line-height: 1.75rem;
+  font-size: 1.125rem;
   font-weight: var(--weight-heavy);
   white-space: nowrap;
 }
 
-.lowest,
-.priceNote {
+.lowest {
+  display: block;
+  color: var(--color-positive);
   font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+}
+
+.shipping,
+.stock,
+.checked {
+  color: var(--color-ink-3);
+  font-size: 0.875rem;
   white-space: nowrap;
 }
 
-.lowest {
+.inStock {
   color: var(--color-positive);
   font-weight: var(--weight-bold);
 }
 
-.priceNote {
-  color: var(--color-ink-3);
+/* Records are quieter than offers: same facts, no emphasis. */
+.table tr[data-recorded] .price {
+  color: var(--color-ink-2);
+  font-size: 1rem;
+  font-weight: var(--weight-semibold);
 }
 
-.muted {
+.table tr[data-recorded] .store {
+  font-weight: var(--weight-semibold);
+}
+
+.table .divider th {
+  padding-top: var(--space-6);
+  font-size: 0.9375rem;
+  font-weight: var(--weight-bold);
+}
+
+.table tbody:first-of-type .divider {
+  border-top: 0;
+}
+
+.table tbody:nth-of-type(1) .divider th {
+  padding-top: var(--space-2);
+}
+
+.divider span {
+  margin-left: var(--space-1);
   color: var(--color-ink-3);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-regular);
+}
+
+.table .action {
+  padding-right: 0;
+  text-align: right;
 }
 
 .buy,
@@ -103,26 +113,24 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
   min-height: var(--touch);
-  padding: 0 var(--space-5);
-  border-radius: var(--radius-pill);
-  font-size: 0.9375rem;
+  font-size: 0.875rem;
   font-weight: var(--weight-bold);
   text-decoration: none;
   white-space: nowrap;
 }
 
 .buy {
-  border: 1px solid var(--color-accent);
   color: var(--color-accent);
 }
 
 .buy:hover {
-  background: var(--color-accent-soft);
+  text-decoration: underline;
 }
 
 .buyPrimary {
+  padding: 0 var(--space-5);
+  border-radius: var(--radius-pill);
   background: var(--color-accent);
   color: #fff;
 }
@@ -132,99 +140,68 @@
   color: #fff;
 }
 
-.buyText {
-  color: var(--color-ink-3);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-semibold);
-}
-
-.none {
-  padding: var(--space-4) var(--space-5);
-  background: var(--color-surface);
-  border: var(--border);
-  border-radius: var(--radius-lg);
-  color: var(--color-ink-3);
-}
-
-/* Unavailable offers: one quiet disclosure. */
-.notCompared {
-  margin-top: var(--space-2);
-}
-
-.ncToggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: var(--touch);
-  padding: 0 var(--space-1);
-  border: 0;
-  background: none;
-  color: var(--color-ink-3);
-  font-size: 0.875rem;
-  font-weight: var(--weight-bold);
-}
-
-.ncToggle:hover {
-  color: var(--color-ink);
-}
-
-.sign {
-  width: 12px;
-}
-
-.ncList {
-  padding: 0 var(--space-4);
-  background: var(--color-surface);
-  border: var(--border);
-  border-radius: var(--radius-md);
-}
-
-.ncList[hidden] {
-  display: none;
-}
-
-.ncRow {
-  display: grid;
-  grid-template-columns: minmax(120px, 1fr) auto minmax(0, 1.6fr) auto;
-  align-items: center;
-  gap: var(--space-1) var(--space-4);
-  min-height: 48px;
-  padding-block: var(--space-2);
-  font-size: 0.875rem;
-}
-
-.ncRow + .ncRow {
-  border-top: var(--border);
-}
-
-.ncStore {
-  font-weight: var(--weight-bold);
-}
-
-.ncPrice,
-.ncWhy {
-  color: var(--color-ink-3);
-}
-
-/* Stack the visit button under the offer whenever the list itself is narrow. */
-@container (max-width: 560px) {
-  .row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    padding: var(--space-4);
+/* Narrow: each row becomes store + price, facts on one line below, link at the end. */
+@container (max-width: 600px) {
+  .table,
+  .table tbody {
+    display: block;
   }
-  .action {
-    grid-column: 1 / -1;
+  .table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
   }
-  .action a {
-    width: 100%;
+  .table tbody tr {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: var(--space-3);
+    padding-block: var(--space-3);
   }
-}
-
-@media (max-width: 640px) {
-  .ncRow {
-    grid-template-columns: 1fr auto;
+  .table th,
+  .table td {
+    padding: 0;
   }
-  .ncWhy {
-    grid-column: 1 / -1;
+  .table .store {
+    grid-column: 1 / 4;
+    grid-row: 1;
+  }
+  .table .price {
+    grid-column: 4;
+    grid-row: 1;
+    text-align: right;
+  }
+  .table .stock {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .table .checked {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .table .shipping {
+    grid-column: 1 / 4;
+    grid-row: 3;
+  }
+  .table .shipping::before {
+    content: "Shipping: ";
+  }
+  .shipping,
+  .stock,
+  .checked {
+    font-size: var(--text-xs);
+  }
+  .table .action {
+    grid-column: 4;
+    grid-row: 2 / 4;
+  }
+  .table .divider {
+    display: block;
+    padding-bottom: 0;
+  }
+  .table .divider th {
+    padding: 0 0 var(--space-1);
   }
 }

@@ -1,143 +1,123 @@
 import { useEffect, useMemo } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { useCard, useOffers } from "../api/queries";
-import type { CardDetail, OfferGroup } from "../api/types";
+import { useItem } from "../api/queries";
+import type { CatalogItem, OfferGroup } from "../api/types";
+import { cleanSetName } from "../components/ProductCard";
 import { EmptyState, ErrorState, PageLoading } from "../components/States";
-import {
-  conditionKeyLabel,
-  currentOffers,
-  lowestRecommendation,
-  partitionExcluded,
-  pickDefaultGroup,
-  variantOptions,
-} from "../lib/comparison";
-import { gameLabel } from "../lib/format";
+import { conditionKeyLabel, pickDefaultGroup, summarizeGroup, variantOptions } from "../lib/comparison";
+import { formatRecorded, gameLabel, plural } from "../lib/format";
+import { formatCents } from "../lib/money";
 import { searchHref } from "../lib/searchState";
 import { GroupPicker } from "./card/GroupPicker";
 import { ImageViewer } from "./card/ImageViewer";
-import { NotCompared, OfferList } from "./card/Offers";
+import { OfferTable } from "./card/Offers";
 import NotFoundPage from "./NotFoundPage";
 import styles from "./card/CardPage.module.css";
 
-const ID_PATTERN = /^[1-9]\d{0,18}$/;
+const ID_PATTERN = /^s?[1-9]\d{0,17}$/;
+const NOT_A_VALUE = new Set(["none", "unspecified", "unknown", "n/a"]);
 
-/** Printing facts in one line of values ("Holo Rare · Holofoil · English · Unlimited"). */
-function printingFacts(card: CardDetail, group: OfferGroup | null): string {
-  const c = group?.compatibility;
-  const values = [
-    c?.rarity ?? card.rarity,
-    c?.finish,
-    c?.language,
-    c?.edition ?? card.edition,
-    card.artworkVariant,
-    card.parallelName,
-    card.isPromo ? "Promo" : null,
-    card.playerName,
-    card.team,
-    card.releaseYear ? String(card.releaseYear) : null,
-    card.serialNumbered,
-    card.packCount ? `${card.packCount} packs${card.cardsPerPack ? ` × ${card.cardsPerPack} cards` : ""}` : null,
-  ];
-  const skip = new Set(["none", "unspecified", "unknown", "n/a"]);
-  return values
-    .filter((v): v is string => Boolean(v) && !skip.has(String(v).trim().toLowerCase()))
-    .filter((v, i, all) => all.indexOf(v) === i)
+function facts(item: CatalogItem): string {
+  return [cleanSetName(item), item.number ? `No. ${item.number}` : null, item.rarity, item.category === "SEALED" ? "Sealed" : null, item.isPromo ? "Promo" : null]
+    .filter((v, i, all): v is string => Boolean(v) && !NOT_A_VALUE.has(v!.toLowerCase()) && all.indexOf(v) === i)
     .join(" · ");
 }
 
 export default function CardPage() {
   const { id = "" } = useParams();
   if (!ID_PATTERN.test(id)) return <NotFoundPage />;
-  return <CardView id={id} />;
+  return <CardView key={id} id={id} />;
+}
+
+/** Headline price of ONE printing and condition: a current offer, or a clearly dated record. */
+function Headline({ group }: { group: OfferGroup }) {
+  const s = summarizeGroup(group);
+  if (!s) return null;
+  return (
+    <p className={styles.headline}>
+      <span className={`num ${styles.price}`}>{formatCents(s.cents, s.currency)}</span>
+      {s.isCurrent ? (
+        <span className={styles.priceNote}>
+          <span className={styles.inStock}>In stock</span> at {plural(s.inStockStores, "store")}
+        </span>
+      ) : (
+        <span className={styles.priceNote}>Lowest recorded price, {formatRecorded(s.observedAt)}</span>
+      )}
+    </p>
+  );
 }
 
 function CardView({ id }: { id: string }) {
   const [params, setParams] = useSearchParams();
-  const card = useCard(id);
-  const offers = useOffers(id);
-
-  const groups = useMemo(() => offers.data?.groups ?? [], [offers.data]);
+  const detail = useItem(id);
+  const groups = useMemo(() => detail.data?.groups ?? [], [detail.data]);
   const variants = useMemo(() => variantOptions(groups), [groups]);
   const requested = params.get("group");
   const selected: OfferGroup | null = groups.find(g => g.groupKey === requested) ?? pickDefaultGroup(groups);
+  const item = detail.data?.item;
 
   useEffect(() => {
-    if (card.data) document.title = `${card.data.name} · PriceLens`;
-  }, [card.data]);
+    if (item) document.title = `${item.name} · PriceLens`;
+  }, [item]);
 
-  if (card.isPending) return <PageLoading label="Loading card" />;
-  if (card.isError) {
+  if (detail.isPending) return <PageLoading label="Loading card" />;
+  if (!item) {
     return (
       <div className={`page ${styles.page}`}>
-        <ErrorState error={card.error} onRetry={() => void card.refetch()} />
+        <ErrorState error={detail.error} onRetry={() => void detail.refetch()} />
       </div>
     );
   }
-  const c = card.data;
   const selectGroup = (groupKey: string) => {
     const next = new URLSearchParams(params);
     next.set("group", groupKey);
     setParams(next, { replace: true, preventScrollReset: true });
   };
-
-  const variantImage = selected && c.variants.find(v => v.variantId === selected.compatibility.variantId)?.imageUrl;
-  const recommendation = selected ? lowestRecommendation(selected) : null;
-  const current = selected ? currentOffers(selected) : [];
-  const excluded = selected ? partitionExcluded(selected) : { stale: [], other: [] };
-  const cond = selected ? conditionKeyLabel(selected.compatibility) : "";
-  const set = c.setName ?? c.setCode;
-  const facts = printingFacts(c, selected);
+  const variant = selected?.compatibility.variantId;
+  const offerImage = [...(selected?.offers ?? []), ...(selected?.excludedOffers ?? [])].find(o => o.imageUrl)?.imageUrl;
+  const line = facts(item);
 
   return (
     <div className={`page ${styles.page}`}>
       <nav aria-label="Breadcrumb" className={styles.crumbs}>
         <ol role="list">
           <li>
-            <Link to="/">Home</Link>
+            <Link to={searchHref({ domain: item.domain, game: item.game })}>{gameLabel(item.game)}</Link>
           </li>
-          <li>
-            <Link to={searchHref({ domain: c.collectibleDomain, game: c.game })}>{gameLabel(c.game)}</Link>
-          </li>
-          {c.setName && (
+          {item.setName && (
             <li>
-              <Link to={searchHref({ domain: c.collectibleDomain, game: c.game, set: c.setName })}>{c.setName}</Link>
+              <Link to={searchHref({ game: item.game, set: cleanSetName(item) ?? item.setName })}>{cleanSetName(item)}</Link>
             </li>
           )}
-          <li aria-current="page">{c.name}</li>
+          <li aria-current="page">{item.name}</li>
         </ol>
       </nav>
 
       <div className={styles.layout}>
-        <ImageViewer src={c.imageUrl ?? variantImage} alt={[c.name, set, c.collectorNumber].filter(Boolean).join(", ")} />
+        {/* The selected printing's own artwork first, then the catalog image. */}
+        <ImageViewer
+          key={variant}
+          src={(variants.length > 1 ? offerImage : null) ?? item.imageUrl ?? offerImage}
+          alt={[item.name, cleanSetName(item), item.number].filter(Boolean).join(", ")}
+        />
 
         <div className={styles.main}>
-          <p className={styles.context}>
-            {[gameLabel(c.game), set, c.collectorNumber ? `No. ${c.collectorNumber}` : null, c.category === "SEALED" ? "Sealed" : null]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
-          <h1 className={styles.name}>{c.name}</h1>
-          {facts && <p className={styles.facts}>{facts}</p>}
-
-          {offers.isPending && <PageLoading label="Loading offers" />}
-          {offers.isError && <ErrorState error={offers.error} onRetry={() => void offers.refetch()} compact />}
-          {offers.data && !selected && (
-            <EmptyState title="No store offers yet">
-              <p>No store listing has been matched to this card yet.</p>
-            </EmptyState>
-          )}
-          {selected && (
+          <h1 className={styles.name}>{item.name}</h1>
+          {line && <p className={styles.facts}>{line}</p>}
+          {selected ? (
             <>
+              <Headline group={selected} />
               <GroupPicker variants={variants} selected={selected} onSelect={selectGroup} />
-              <OfferList
-                group={selected}
-                offers={current}
-                rec={recommendation}
-                label={cond}
-                otherHasStock={groups.some(g => g.groupKey !== selected.groupKey && lowestRecommendation(g) !== null)}
-              />
-              <NotCompared offers={[...excluded.stale, ...excluded.other]} />
+              <OfferTable group={selected} label={conditionKeyLabel(selected.compatibility)} />
             </>
+          ) : (
+            <EmptyState title="No store lists this card right now">
+              {item.price && (
+                <p>
+                  Last recorded price: {formatCents(item.price.cents, item.price.currency)} on {formatRecorded(item.price.observedAt)}.
+                </p>
+              )}
+            </EmptyState>
           )}
         </div>
       </div>

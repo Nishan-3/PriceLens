@@ -6,8 +6,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding-top: var(--space-16);
-  padding-bottom: var(--space-14);
+  padding-top: clamp(4rem, 10vh, 7rem);
+  padding-bottom: clamp(3.5rem, 8vh, 6rem);
   text-align: center;
 }
 
@@ -18,46 +18,10 @@
   letter-spacing: -0.03em;
 }
 
-.lead {
-  margin-top: var(--space-3);
-  color: var(--color-ink-3);
-  font-size: 1.125rem;
-  line-height: 1.75rem;
-}
-
 .search {
   width: 100%;
   max-width: 760px;
   margin-top: var(--space-8);
-}
-
-.try {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: center;
-  gap: var(--space-2);
-  margin-top: var(--space-4);
-  color: var(--color-ink-3);
-  font-size: 0.875rem;
-}
-
-.tryLink {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  padding: 0 var(--space-4);
-  background: var(--color-surface);
-  border: var(--border);
-  border-radius: var(--radius-pill);
-  color: var(--color-ink);
-  font-weight: var(--weight-semibold);
-  text-decoration: none;
-}
-
-.tryLink:hover {
-  color: var(--color-ink);
-  border-color: var(--color-control);
 }
 
 .sectionHead {
@@ -68,15 +32,37 @@
   margin-bottom: var(--space-4);
 }
 
-.sectionSub {
-  margin-top: var(--space-1);
+.counts {
+  margin-top: var(--space-5);
   color: var(--color-ink-3);
-  font-size: 0.875rem;
+}
+
+.counts strong {
+  color: var(--color-ink);
+  font-weight: var(--weight-bold);
+}
+
+.tileName {
+  padding: var(--space-3) var(--space-4) 0;
+  font-weight: var(--weight-bold);
+  line-height: 1.25rem;
+}
+
+.tileCount {
+  padding: 0 var(--space-4) var(--space-3);
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
+}
+
+.tileSkeleton {
+  display: block;
+  height: 268px;
+  border-radius: var(--radius-lg);
 }
 
 .tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
   gap: var(--space-4);
 }
 
@@ -104,7 +90,7 @@
   display: grid;
   place-items: center;
   height: 208px;
-  background: var(--color-accent-soft);
+  background: var(--color-surface-muted);
 }
 
 /* Fanned hand of real cards; every card is shown whole, never cropped. */
@@ -140,17 +126,6 @@
   transform: translate(-8%, -48%) rotate(11deg);
 }
 
-.tileSkeleton {
-  width: 108px;
-  height: 151px;
-}
-
-.tileName {
-  padding: var(--space-3) var(--space-4);
-  font-size: 1rem;
-  font-weight: var(--weight-heavy);
-}
-
 .gamesTitle {
   margin-bottom: var(--space-4);
 }
@@ -163,28 +138,18 @@
   margin-top: var(--space-4);
 }
 
-.moreLabel {
-  margin-right: var(--space-1);
-  color: var(--color-ink-3);
-  font-size: 0.875rem;
-}
-
 .moreList {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
 }
 
-.moreLink,
-.allGames {
+.moreLink {
   display: inline-flex;
   align-items: center;
   min-height: 36px;
   font-size: 0.875rem;
   text-decoration: none;
-}
-
-.moreLink {
   padding: 0 var(--space-4);
   background: var(--color-surface);
   border: var(--border);
@@ -198,25 +163,14 @@
   border-color: var(--color-control);
 }
 
-.allGames {
-  padding: 0 var(--space-2);
-  font-weight: var(--weight-bold);
-}
-
 .section {
-  padding-top: var(--space-14);
+  padding-top: 5rem;
 }
 
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
-  gap: var(--space-4);
-}
-
-.cardSkeleton {
-  display: block;
-  height: 320px;
-  border-radius: var(--radius-lg);
+  gap: var(--space-8) var(--space-5);
 }
 
 @media (max-width: 560px) {
@@ -226,27 +180,23 @@
     padding-bottom: var(--space-8);
     text-align: left;
   }
-  .lead {
-    font-size: 1rem;
-  }
   .search {
     margin-top: var(--space-5);
-  }
-  .try {
-    justify-content: flex-start;
   }
   .tiles,
   .cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-3);
   }
-  .tiles {
+  /* `ul` outranks the global list reset, which would drop the padding. */
+  ul.tiles {
     display: flex;
     gap: var(--space-3);
     margin-inline: calc(var(--page-pad) * -1);
     padding: 0 var(--page-pad) var(--space-2);
     overflow-x: auto;
     scroll-snap-type: x mandatory;
+    scroll-padding-inline: var(--page-pad);
   }
   .tiles > li {
     flex: 0 0 62%;
@@ -267,42 +217,4 @@
   .tile:hover {
     transform: none;
   }
-}
-
-/* Beta: a short list of games, each with its real product count. */
-.gameList {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
-  gap: var(--space-4);
-}
-
-.gameLink {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  padding: var(--space-4);
-  background: var(--color-surface);
-  border: var(--border);
-  border-radius: var(--radius-lg);
-  color: var(--color-ink);
-  text-decoration: none;
-}
-
-.gameLink:hover {
-  color: var(--color-ink);
-  box-shadow: var(--shadow-lift);
-}
-
-.gameName {
-  font-weight: var(--weight-bold);
-}
-
-.gameCount,
-.counts {
-  color: var(--color-ink-3);
-  font-size: 0.875rem;
-}
-
-.counts {
-  margin-top: var(--space-4);
 }

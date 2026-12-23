@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "note": "Order in which products enter a compact catalog. Lower bands enter first; the list is cut where the size target is reached.",
+  "storage": { "planBytes": 2000000000, "reserveBytes": 500000000, "minimumBytes": 1450000000, "targetBytes": 1475000000, "maximumBytes": 1500000000 },
+  "bandFloorsCents": [2500, 1000, 500, 200, 100, 0],
+  "boosts": { "comparable": 1, "sealed": 1, "sports": 1, "graded": 1, "vintage": 1, "rare": 1 },
+  "vintageUntilYear": 2003,
+  "vintageSets": "^(base set|jungle|fossil|team rocket( |$)|gym (heroes|challenge)|neo |legendary collection$|expedition|aquapolis|skyridge|alpha edition|beta edition|unlimited edition|arabian nights|antiquities|legends$|the dark$|fallen empires|revised|ice age|chronicles$|homelands|alliances$|legend of blue eyes|metal raiders|spell ruler|magic ruler|pharaoh's servant)",
+  "notVintageSets": "anniversary|returns",
+  "rareRarities": ["ultra rare", "secret rare", "mythic", "ultimate rare", "starlight rare", "quarter century secret rare", "platinum secret rare", "prismatic secret rare", "special illustration rare", "special rare", "illustration rare", "hyper rare", "collector's rare", "ghost rare", "gold rare", "enchanted", "legendary", "marvel", "showcase", "super legendary"],
+  "notCards": "\\m(action figures?|figurines?|scale figure|nendoroid|funko|(plastic )?model kit|gunpla|graphic novel|hardcover|paperback|blu-ray|keychain|enamel pin|comic books?|marvel comics|choose your own adventure|slab bumpers|beyblade)\\M|warhammer (40k|40,000|age of sigmar|tone)|#\\d+ \\((19|20)\\d\\d\\)",
+  "notCardsUnless": "\\m(commander|mtg|magic|booster|card game)\\M",
+  "publicRetailers": ["holo-reserve", "iron-forge-tcg", "real-sportscards", "sunshine-games"]
+}

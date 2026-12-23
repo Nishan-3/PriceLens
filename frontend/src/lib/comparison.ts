@@ -64,11 +64,17 @@ export function isRecommendable(o: Offer): boolean {
 
 const CONDITION_ORDER = ["NM", "LP", "MP", "HP", "DMG", "SEALED", "UNKNOWN"];
 
+/** Distinct stores in a group, whether their price is current or a past record. */
+export function groupStores(g: OfferGroup): number {
+  return new Set([...g.offers, ...g.excludedOffers].map(o => o.retailer.id)).size;
+}
+
 function groupRank(g: OfferGroup): number[] {
-  const eligible = g.comparisonBasis === "NONE" ? 1 : 0;
+  const current = g.offers.some(isRecommendable) ? 0 : 1;
+  const usd = g.compatibility.currency === "USD" ? 0 : 1;
   const graded = g.compatibility.isGraded ? 1 : 0;
   const cond = CONDITION_ORDER.indexOf(g.compatibility.condition ?? "UNKNOWN");
-  return [eligible, graded, cond === -1 ? CONDITION_ORDER.length : cond, -g.summary.retailerCount];
+  return [current, usd, graded, cond === -1 ? CONDITION_ORDER.length : cond, -groupStores(g)];
 }
 
 function compareRanks(a: number[], b: number[]): number {
@@ -79,14 +85,14 @@ function compareRanks(a: number[], b: number[]): number {
   return 0;
 }
 
-/** Default group: one with a recommendation, preferring ungraded, then better condition, then more retailers. */
+/** Default group: one with a current offer, then US dollars, ungraded, better condition, more stores. */
 export function pickDefaultGroup(groups: OfferGroup[]): OfferGroup | null {
   if (!groups.length) return null;
   return [...groups].sort((a, b) => compareRanks(groupRank(a), groupRank(b)))[0] ?? null;
 }
 
 export function sortGroupsForPicker(groups: OfferGroup[]): OfferGroup[] {
-  return [...groups].sort((a, b) => compareRanks(groupRank(a).slice(1, 3), groupRank(b).slice(1, 3)));
+  return [...groups].sort((a, b) => compareRanks(groupRank(a).slice(2, 4), groupRank(b).slice(2, 4)));
 }
 
 export interface Recommendation {
@@ -149,39 +155,36 @@ export function lowestListingIds(group: OfferGroup, rec: Recommendation | null):
   );
 }
 
-export function isStale(o: Offer): boolean {
-  return !o.freshness.isFresh || o.eligibility.exclusionReasons.includes("STALE_OBSERVATION");
+/** Everything that is not a current offer (older checks, sold out, unconfirmed stock), cheapest first. */
+export function recordedOffers(group: OfferGroup): Offer[] {
+  return [...group.offers.filter(o => !isRecommendable(o)), ...group.excludedOffers]
+    .filter(o => o.itemPriceCents !== null)
+    .sort((a, b) => a.itemPriceCents! - b.itemPriceCents! || a.retailer.name.localeCompare(b.retailer.name));
 }
 
-/** Splits excluded offers into stale observations and other exclusions (out of stock, mismatch…). */
-export function partitionExcluded(group: OfferGroup): { stale: Offer[]; other: Offer[] } {
-  const stale: Offer[] = [];
-  const other: Offer[] = [];
-  for (const o of group.excludedOffers) (isStale(o) ? stale : other).push(o);
-  // A stale offer that somehow appears in `offers` is moved out, never shown as current.
-  for (const o of group.offers) if (isStale(o)) stale.push(o);
-  return { stale, other };
-}
-
-/** Current (fresh) offers in backend order. */
+/** Offers verified in the last 24 hours, in backend order. */
 export function currentOffers(group: OfferGroup): Offer[] {
-  return group.offers.filter(o => !isStale(o));
+  return group.offers.filter(isRecommendable);
 }
 
-const REASON_LABELS: Record<string, string> = {
-  STALE_OBSERVATION: "Not checked in the last 24 hours",
-  OUT_OF_STOCK: "Out of stock",
-  UNKNOWN_AVAILABILITY: "Availability unknown",
-  UNKNOWN_SHIPPING: "Shipping cost unknown",
-  MISSING_PRICE: "No price listed",
-  ZERO_PRICE: "No valid price",
-  CURRENCY_MISMATCH: "Different currency",
-  INACTIVE_RETAILER: "Retailer inactive",
-  UNMATCHED: "Not confirmed as this card",
-};
+export interface GroupSummary {
+  cents: number;
+  currency: string;
+  observedAt: string;
+  isCurrent: boolean;
+  inStockStores: number;
+}
 
-export function reasonLabel(code: string): string {
-  if (REASON_LABELS[code]) return REASON_LABELS[code];
-  if (code.endsWith("_MISMATCH")) return `${code.replace(/_MISMATCH$/, "").toLowerCase().replace(/_/g, " ")} does not match`;
-  return code.toLowerCase().replace(/_/g, " ");
+/** Headline of one group: its lowest current price, else its lowest past price with the date it was seen. */
+export function summarizeGroup(group: OfferGroup): GroupSummary | null {
+  const current = minBy(currentOffers(group), o => o.itemPriceCents);
+  const offer = current ?? recordedOffers(group)[0];
+  if (!offer || offer.itemPriceCents === null) return null;
+  return {
+    cents: offer.itemPriceCents,
+    currency: offer.currency,
+    observedAt: offer.freshness.observedAt,
+    isCurrent: current !== null,
+    inStockStores: new Set(currentOffers(group).map(o => o.retailer.id)).size,
+  };
 }

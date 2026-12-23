@@ -1,5 +1,5 @@
 # PriceLens hosted beta. Free plans only: no databases, disks or paid instance types belong in this file.
-# The database is a separate free Neon project. Steps: backend/docs/HOSTED_BETA.md
+# The database is a separate free Prisma Postgres project. Steps: backend/docs/HOSTED_CATALOG.md
 services:
   - type: web
     name: pricelens-beta-api
@@ -18,15 +18,20 @@ services:
         value: 24.x
       - key: NODE_ENV
         value: production
-      - key: DATABASE_URL # the read-only pricelens_api role, typed into the dashboard
+      - key: PRICELENS_PUBLIC_CATALOG # catalog routes only, read-only sessions, cleared stores only
+        value: "1"
+      - key: DATABASE_URL # the direct db.prisma.io address, typed into the dashboard
         sync: false
+      # Prisma Postgres Free stops at 200,000 statements a month.
+      - key: DATABASE_STATEMENTS_PER_MONTH
+        value: "180000"
       - key: DATABASE_POOL_MAX
         value: "5"
       - key: API_ALLOWED_ORIGINS
         value: https://pricelens-beta.onrender.com
       - key: API_RATE_LIMIT_PER_MINUTE
         value: "120"
-      # Confirm with `npm run beta:check` after the first deploy.
+      # Confirm with `npm run hosted:check` after the first deploy.
       - key: TRUST_PROXY_HOPS
         value: "1"
 
@@ -54,7 +59,7 @@ services:
     headers:
       - path: /*
         name: Content-Security-Policy
-        value: "default-src 'self'; connect-src 'self' https://pricelens-beta-api.onrender.com; img-src 'self' https: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        value: "default-src 'self'; connect-src 'self' https://pricelens-beta-api.onrender.com; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
       - path: /*
         name: X-Content-Type-Options
         value: nosniff

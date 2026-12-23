@@ -1,14 +1,8 @@
-import { QueryClient, keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+import { QueryClient, keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiGet } from "./client";
-import type {
-  CardDetail,
-  CardSummary,
-  CatalogStats,
-  OffersComparison,
-  Pagination,
-  Suggestions,
-} from "./types";
-import { toApiParams, type SearchState } from "../lib/searchState";
+import type { CatalogItem, CatalogSummary, ItemDetail, Pagination, Suggestions } from "./types";
+import { parseSearchParams, toApiParams, toSearchParams, type SearchState } from "../lib/searchState";
 
 const MAX_RETRIES = 2;
 const MAX_RETRY_AFTER_SECONDS = 30;
@@ -40,72 +34,66 @@ export function createQueryClient(): QueryClient {
   });
 }
 
-export const keys = {
-  stats: ["stats"] as const,
-  search: (s: SearchState, limit?: number) => ["search", toApiParams(s, limit)] as const,
-  suggestions: (q: string) => ["suggestions", q] as const,
-  card: (id: string) => ["card", id] as const,
-  offers: (id: string) => ["offers", id] as const,
-};
-
-export function useStats() {
+export function useSummary() {
   return useQuery({
-    queryKey: keys.stats,
-    queryFn: async ({ signal }) => (await apiGet<CatalogStats>("/api/cards/stats", {}, signal)).data,
+    queryKey: ["summary"],
+    queryFn: async ({ signal }) => (await apiGet<CatalogSummary>("/api/catalog/summary", {}, signal)).data,
     staleTime: 10 * 60_000,
   });
 }
 
 export interface SearchResult {
-  cards: CardSummary[];
+  items: CatalogItem[];
   pagination: Pagination;
 }
 
 export async function fetchSearch(s: SearchState, signal?: AbortSignal, limit?: number): Promise<SearchResult> {
-  const res = await apiGet<CardSummary[]>("/api/cards", toApiParams(s, limit), signal);
+  const res = await apiGet<CatalogItem[]>("/api/catalog/search", toApiParams(s, limit), signal);
   return {
-    cards: res.data,
+    items: res.data,
     pagination: res.pagination ?? { page: 1, limit: res.data.length, total: res.data.length, totalPages: 1 },
   };
 }
 
-export function useSearch(s: SearchState, options: { enabled?: boolean; limit?: number; keepPrevious?: boolean } = {}) {
-  const { enabled = true, limit, keepPrevious = true } = options;
+const searchKey = (s: SearchState, limit?: number) => ["search", toApiParams(s, limit)] as const;
+
+export function useSearch(s: SearchState, options: { enabled?: boolean; limit?: number } = {}) {
+  const { enabled = true, limit } = options;
   return useQuery({
-    queryKey: keys.search(s, limit),
+    queryKey: searchKey(s, limit),
     queryFn: ({ signal }) => fetchSearch(s, signal, limit),
-    placeholderData: keepPrevious ? keepPreviousData : undefined,
+    placeholderData: keepPreviousData,
     enabled,
   });
 }
 
-export async function fetchOffers(id: string, signal?: AbortSignal): Promise<OffersComparison> {
-  return (await apiGet<OffersComparison>(`/api/cards/${encodeURIComponent(id)}/offers`, {}, signal)).data;
+/** Loads the next page ahead of the click, so paging through results feels instant. */
+export function usePrefetchNextPage(s: SearchState, result: SearchResult | undefined) {
+  const client = useQueryClient();
+  const page = s.page ?? 1;
+  const next = result && result.pagination.page === page && page < result.pagination.totalPages ? toSearchParams({ ...s, page: page + 1 }).toString() : null;
+  useEffect(() => {
+    if (next === null) return;
+    const state = parseSearchParams(new URLSearchParams(next));
+    void client.prefetchQuery({ queryKey: searchKey(state), queryFn: ({ signal }) => fetchSearch(state, signal) });
+  }, [client, next]);
 }
 
 export function useSuggestions(q: string) {
   const trimmed = q.trim();
   return useQuery({
-    queryKey: keys.suggestions(trimmed.toLowerCase()),
+    queryKey: ["suggestions", trimmed.toLowerCase()],
     // TanStack Query aborts the signal when the key changes, cancelling superseded requests.
-    queryFn: async ({ signal }) =>
-      (await apiGet<Suggestions>("/api/cards/suggestions", { q: trimmed, limit: 8 }, signal)).data,
+    queryFn: async ({ signal }) => (await apiGet<Suggestions>("/api/catalog/suggestions", { q: trimmed, limit: 6 }, signal)).data,
     enabled: trimmed.length >= 2,
     staleTime: 5 * 60_000,
     retry: false,
   });
 }
 
-export function useCard(id: string) {
+export function useItem(id: string) {
   return useQuery({
-    queryKey: keys.card(id),
-    queryFn: async ({ signal }) => (await apiGet<CardDetail>(`/api/cards/${encodeURIComponent(id)}`, {}, signal)).data,
-  });
-}
-
-export function useOffers(id: string) {
-  return useQuery({
-    queryKey: keys.offers(id),
-    queryFn: ({ signal }) => fetchOffers(id, signal),
+    queryKey: ["item", id],
+    queryFn: async ({ signal }) => (await apiGet<ItemDetail>(`/api/catalog/items/${encodeURIComponent(id)}`, {}, signal)).data,
   });
 }

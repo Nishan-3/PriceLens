@@ -1,13 +1,13 @@
 import { useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useSearch, useSuggestions } from "../api/queries";
-import type { CardSummary } from "../api/types";
-import { formatCount, gameLabel, plural } from "../lib/format";
+import type { CatalogItem } from "../api/types";
+import { formatCount, gameLabel } from "../lib/format";
 import { formatCents } from "../lib/money";
 import { searchHref } from "../lib/searchState";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { CardImage } from "./CardImage";
-import { cleanSetName, printingLine } from "./ProductCard";
+import { PriceStatus, itemHref, setLine } from "./ProductCard";
 import styles from "./SearchBox.module.css";
 
 interface Props {
@@ -34,11 +34,11 @@ function Highlight({ text, typed }: { text: string; typed: string }) {
 type Option =
   | { kind: "didYouMean"; text: string }
   | { kind: "suggestion"; text: string; game: string; itemCount: number }
-  | { kind: "product"; card: CardSummary }
+  | { kind: "product"; card: CatalogItem }
   | { kind: "all"; text: string; total: number };
 
 export const SUGGEST_DEBOUNCE_MS = 200;
-const MATCH_LIMIT = 3;
+const MATCH_LIMIT = 4;
 
 function optionKey(o: Option): string {
   if (o.kind === "product") return `p-${o.card.id}`;
@@ -61,7 +61,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
   // Results are only shown for the text currently in the box: a response for an
   // older keystroke (still in flight or cached) is never displayed.
   const isCurrent = trimmed === value.trim();
-  // In-stock matches are an independent request: if it is slow or fails, suggestions and
+  // Matching cards are an independent request: if it is slow or fails, suggestions and
   // plain search still work. For a likely typo they follow the API's "did you mean".
   const corrected = isCurrent && suggestions.data?.query.trim() === trimmed ? suggestions.data.didYouMean : null;
   const matchTerm = corrected ?? trimmed;
@@ -79,8 +79,8 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
       itemCount: s.itemCount,
     }));
     const m = isCurrent && matches.data && !matches.isPlaceholderData ? matches.data : undefined;
-    const prod: Option[] = (m?.cards ?? []).map(card => ({ kind: "product", card }));
-    const seeAll: Option[] = m && m.pagination.total > m.cards.length ? [{ kind: "all", text: matchTerm, total: m.pagination.total }] : [];
+    const prod: Option[] = (m?.items ?? []).map(card => ({ kind: "product", card }));
+    const seeAll: Option[] = m && m.pagination.total > m.items.length ? [{ kind: "all", text: matchTerm, total: m.pagination.total }] : [];
     return { didYouMean: dym, named: sug, products: prod, all: seeAll };
   }, [suggestions.data, matches.data, matches.isPlaceholderData, isCurrent, value, matchTerm]);
   const options = useMemo(() => [...didYouMean, ...named, ...products, ...all], [didYouMean, named, products, all]);
@@ -97,7 +97,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
     close();
     if (option?.kind === "product") {
       inputRef.current?.blur();
-      navigate(`/cards/${encodeURIComponent(option.card.id)}`);
+      navigate(itemHref(option.card));
       return;
     }
     const q = (option && option.kind !== "all" ? option.text : option?.text ?? value).trim();
@@ -168,7 +168,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
     }
     if (o.kind === "product") {
       const c = o.card;
-      const price = formatCents(c.lowestInStockPriceCents, c.lowestInStockCurrency);
+      const price = c.price && formatCents(c.price.cents, c.price.currency);
       return (
         <div key={optionKey(o)} {...common} className={styles.product}>
           <span className={styles.productImg}>
@@ -176,12 +176,14 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
           </span>
           <span className={styles.productBody}>
             <span className={styles.optText}>{c.name}</span>
-            <span className={styles.optMeta}>{[cleanSetName(c), c.collectorNumber, printingLine(c)].filter(Boolean).join(" · ")}</span>
+            <span className={styles.optMeta}>{setLine(c)}</span>
           </span>
           {price && (
             <span className={styles.productPrice}>
-              <span className="num">from {price}</span>
-              <span className={styles.productStores}>{plural(c.retailerCount, "store")}</span>
+              <span className="num">{price}</span>
+              <span className={styles.productStores}>
+                <PriceStatus item={c} />
+              </span>
             </span>
           )}
         </div>
@@ -190,7 +192,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
     return (
       <div key={optionKey(o)} {...common} className={styles.seeAll}>
         <span>
-          See all <span className="num">{formatCount(o.total)}</span> in-stock results for “{o.text}”
+          See all <span className="num">{formatCount(o.total)}</span> results for “{o.text}”
         </span>
         <span className={styles.enter} aria-hidden="true">
           Enter
@@ -256,7 +258,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
           {products.length > 0 && (
             <div role="group" aria-labelledby={`${listId}-g2`} className={styles.groupProducts}>
               <p id={`${listId}-g2`} role="presentation" className={styles.groupHead}>
-                Cards in stock
+                Cards
               </p>
               {products.map(renderOption)}
             </div>

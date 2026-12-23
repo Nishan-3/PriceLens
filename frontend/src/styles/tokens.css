@@ -1,17 +1,17 @@
 /*
- * PriceLens design tokens: bright consumer palette.
+ * PriceLens design tokens: warm white, navy ink.
  * One accent (electric blue) for actions and selection, emerald only for verified availability.
  * Contrast (WCAG 2.2 AA) noted next to each text colour.
  */
 :root {
   /* Color */
-  --color-bg: #f7f8fc; /* cloud white page */
+  --color-bg: #fdfcf9; /* warm off-white page */
   --color-surface: #ffffff; /* product surfaces, header */
-  --color-surface-muted: #eef1f7; /* image wells, skeletons */
-  --color-ink: #172033; /* deep ink, 15.3:1 on page */
+  --color-surface-muted: #f4f2ec; /* image wells, skeletons */
+  --color-ink: #131c36; /* navy, 16:1 on page */
   --color-ink-2: #2a3448;
   --color-ink-3: #586276; /* slate, 6.1:1 on white, 5.8:1 on page */
-  --color-border: #e2e6ee; /* decorative dividers only (1.25:1) */
+  --color-border: #e8e5dd; /* decorative dividers only (1.25:1) */
   --color-control: #7f889b; /* input and outline-button edges, 3.4:1 on page */
   --color-accent: #2457eb; /* electric blue, 5.8:1 on white */
   --color-accent-hover: #1c47c9;

@@ -1,5 +1,6 @@
 import "dotenv/config";
 import pg from "pg";
+import { localCatalogEnabled } from "../catalog/config.js";
 
 function databaseUrl(): string {
   const value = process.env.DATABASE_URL?.trim();
@@ -20,17 +21,14 @@ function databaseUrl(): string {
   throw new Error("DATABASE_URL must specify a PostgreSQL host and database");
 }
 
-function poolMax(): number {
-  const parsed = Number(process.env.DATABASE_POOL_MAX || 10);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 50 ? parsed : 10;
-}
-
 export const pool = new pg.Pool({
   connectionString: databaseUrl(),
-  max: poolMax(),
+  max: 10,
   statement_timeout: 15_000,
   idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 5_000,
+  // The private local experience only ever reads the master database.
+  ...(localCatalogEnabled() ? { options: "-c default_transaction_read_only=on" } : {}),
 });
 
 pool.on("error", () => {

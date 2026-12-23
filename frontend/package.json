@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:full": "VITE_DEV_PORT=5180 VITE_DEV_API_TARGET=http://127.0.0.1:4100 vite --host 127.0.0.1",
     "dev:mock": "VITE_USE_MOCKS=true vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",

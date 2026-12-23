@@ -1,6 +1,9 @@
 import express, { type ErrorRequestHandler } from "express";
 import { pool } from "./config/database.js";
 import { createRateLimiter, rateLimitPerMinuteFromEnv, trustedProxyHopsFromEnv } from "./middleware/rateLimit.js";
+import { localCatalogEnabled, publicCatalog } from "./catalog/config.js";
+import { CatalogBusyError, catalogReady } from "./catalog/database.js";
+import { catalogRoutes } from "./catalog/routes.js";
 import { cardRoutes } from "./routes/cardRoutes.js";
 import { productRoutes } from "./routes/productRoutes.js";
 
@@ -37,7 +40,9 @@ app.get("/health", (_req, res) => {
 app.get("/ready", async (_req, res) => {
   res.set("Cache-Control", "no-store");
   try {
-    await pool.query("SELECT 1");
+    if (publicCatalog()) {
+      if (!(await catalogReady())) throw new Error("not ready");
+    } else await pool.query("SELECT 1");
     res.json({ success: true });
   } catch {
     res.status(503).json({ success: false, message: "Database unavailable" });
@@ -49,8 +54,12 @@ app.use("/api", createRateLimiter({
   limit: rateLimitPerMinuteFromEnv(process.env.API_RATE_LIMIT_PER_MINUTE),
   windowMs: 60_000,
 }));
-app.use("/api/products", productRoutes);
-app.use("/api/cards", cardRoutes);
+// The hosted site has no master database behind it, so only the catalog routes exist there.
+if (!publicCatalog()) {
+  app.use("/api/products", productRoutes);
+  app.use("/api/cards", cardRoutes);
+}
+if (localCatalogEnabled() || publicCatalog()) app.use("/api/catalog", catalogRoutes);
 
 const handleError: ErrorRequestHandler = (error: unknown, _req, res, next) => {
   if (res.headersSent) {
@@ -69,6 +78,11 @@ const handleError: ErrorRequestHandler = (error: unknown, _req, res, next) => {
 
   if (error instanceof URIError) {
     res.status(400).json({ success: false, message: "Invalid request URI" });
+    return;
+  }
+
+  if (error instanceof CatalogBusyError) {
+    res.set("Retry-After", String(error.retryAfterSeconds)).status(503).json({ success: false, message: "The catalog is busy. Try again later." });
     return;
   }
 

@@ -1,5 +1,5 @@
 import { ApiError, type ApiResult, type QueryParams } from "./client";
-import { CARDS, STATS, makeCardDetail, makeOffersComparison, makeSuggestions } from "./fixtures";
+import { ITEMS, SUMMARY, makeDetail, makeSuggestions } from "./fixtures";
 
 /**
  * Explicit mock transport for isolated UI development (VITE_USE_MOCKS=true). It is never used
@@ -9,28 +9,28 @@ export async function mockTransport(path: string, params: QueryParams, signal?: 
   await new Promise(r => setTimeout(r, 120));
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 
-  if (path === "/api/cards/stats") return { data: STATS };
-  if (path === "/api/cards/suggestions") return { data: makeSuggestions(String(params.q ?? "")) };
-  if (path === "/api/cards") {
+  if (path === "/api/catalog/summary") return { data: SUMMARY };
+  if (path === "/api/catalog/suggestions") return { data: makeSuggestions(String(params.q ?? "")) };
+  if (path === "/api/catalog/search") {
     const q = String(params.q ?? "").toLowerCase();
-    let cards = CARDS.filter(c => !q || c.name.toLowerCase().includes(q));
-    if (params.category) cards = cards.filter(c => c.category === params.category);
-    if (params.game) cards = cards.filter(c => c.game === params.game);
-    if (params.domain) cards = cards.filter(c => c.collectibleDomain === params.domain);
-    if (params.inStockOnly) cards = cards.filter(c => c.lowestInStockPriceCents !== null);
+    const items = ITEMS.filter(
+      c =>
+        (!q || c.name.toLowerCase().includes(q)) &&
+        (!params.category || c.category === params.category) &&
+        (!params.game || c.game === params.game) &&
+        (!params.domain || c.domain === params.domain) &&
+        (!params.minStores || c.storeCount >= Number(params.minStores)) &&
+        (!params.inStock || c.price?.isCurrent === true),
+    );
     const limit = Number(params.limit ?? 24);
     const page = Number(params.page ?? 1);
     return {
-      data: cards.slice((page - 1) * limit, page * limit),
-      pagination: { page, limit, total: cards.length, totalPages: Math.max(1, Math.ceil(cards.length / limit)) },
+      data: items.slice((page - 1) * limit, page * limit),
+      pagination: { page, limit, total: items.length, totalPages: Math.ceil(items.length / limit) },
     };
   }
-  const m = /^\/api\/cards\/(\d+)(\/offers|\/variants)?$/.exec(path);
-  if (m) {
-    const card = CARDS.find(c => c.id === m[1]);
-    if (!card) throw new ApiError("http", 404, "Card not found");
-    if (!m[2]) return { data: makeCardDetail(card) };
-    if (m[2] === "/offers") return { data: { ...makeOffersComparison(), card } };
-  }
+  const id = /^\/api\/catalog\/items\/(s?\d+)$/.exec(path)?.[1];
+  const item = ITEMS.find(c => c.id === id);
+  if (item) return { data: { ...makeDetail(), item } };
   throw new ApiError("http", 404, "Not found");
 }

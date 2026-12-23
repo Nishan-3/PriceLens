@@ -1,6 +1,8 @@
 import { useState } from "react";
-import { safeHttpUrl } from "../lib/format";
+import { sizedImageUrl } from "../lib/image";
 import styles from "./CardImage.module.css";
+
+const WIDTHS = { thumb: 160, tile: 520, detail: 1000 } as const;
 
 interface Props {
   src: string | null | undefined;
@@ -8,28 +10,24 @@ interface Props {
   /** "card" = 63:88 trading card ratio; fixed box prevents layout shift. */
   size?: "tile" | "detail" | "thumb";
   eager?: boolean;
-  /** "clear" drops the frame background, e.g. on the dark display case. */
-  tone?: "frame" | "clear";
   className?: string;
-  /** Shown in place of a missing image, e.g. the game. */
-  fallbackLabel?: string;
 }
 
 /** Real retailer/catalog image with a neutral branded fallback; never invents artwork. */
-export function CardImage({ src, alt, size = "tile", eager = false, tone = "frame", className = "", fallbackLabel }: Props) {
-  const url = safeHttpUrl(src);
+export function CardImage({ src, alt, size = "tile", eager = false, className = "" }: Props) {
+  const url = sizedImageUrl(src, WIDTHS[size]);
   const [failed, setFailed] = useState<string | null>(null);
   const broken = !url || failed === url;
 
   return (
-    <div className={`${styles.frame} ${styles[size]} ${tone === "clear" ? styles.clear : ""} ${className}`}>
+    <div className={`${styles.frame} ${styles[size]} ${className}`}>
       {broken ? (
         <div
           className={styles.fallback}
           {...(alt ? { role: "img", "aria-label": `${alt} (no image available)` } : { "aria-hidden": true })}
         >
-          <span className={fallbackLabel ? styles.fallbackLabel : styles.fallbackMark} aria-hidden="true">
-            {fallbackLabel ?? "PL"}
+          <span className={styles.fallbackMark} aria-hidden="true">
+            PL
           </span>
           <span className={styles.fallbackText} aria-hidden="true">
             No image

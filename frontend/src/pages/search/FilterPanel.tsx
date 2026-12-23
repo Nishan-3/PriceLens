@@ -1,9 +1,8 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
-import { isBeta } from "../../api/client";
-import { useStats } from "../../api/queries";
-import { CONDITION_LABELS, DOMAIN_LABELS, gameLabel } from "../../lib/format";
+import { useSummary } from "../../api/queries";
+import { CONDITION_LABELS, gameLabel } from "../../lib/format";
 import { centsToDollarsInput, dollarsInputToCents } from "../../lib/money";
-import { CONDITIONS, DOMAINS, GRADING_COMPANIES, isInStockOnly, type SearchState } from "../../lib/searchState";
+import { CONDITIONS, GRADERS, type SearchState } from "../../lib/searchState";
 import styles from "./FilterPanel.module.css";
 
 interface Props {
@@ -145,7 +144,6 @@ function PriceFilter({ state, onChange }: Props) {
           Apply price
         </button>
       </form>
-      <p className={styles.hint}>Any in-stock offer in range.</p>
     </>
   );
 }
@@ -181,20 +179,24 @@ function TextFilter({
   );
 }
 
+function Switch({ label, checked, onToggle }: { label: string; checked: boolean; onToggle: (on: boolean) => void }) {
+  return (
+    <label className={styles.switchRow}>
+      <span>{label}</span>
+      <input type="checkbox" role="switch" className={styles.switch} checked={checked} onChange={e => onToggle(e.target.checked)} />
+    </label>
+  );
+}
+
 export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () => void }) {
-  const stats = useStats();
-  const games = (stats.data?.games ?? [])
-    .filter(g => g.itemCount > 0 && (!state.domain || g.domain === state.domain))
-    .sort((a, b) => b.itemCount - a.itemCount);
-  // Keep a game from the URL selectable even if stats are unavailable.
+  const summary = useSummary();
+  const games = (summary.data?.games ?? []).filter(g => !state.domain || g.domain === state.domain);
+  // Keep a game from the URL selectable even if the summary is unavailable.
   if (state.game && !games.some(g => g.game === state.game)) {
-    games.unshift({ domain: state.domain ?? "TCG", game: state.game, itemCount: 0 });
+    games.unshift({ domain: state.domain ?? "TCG", game: state.game, products: 0, sealed: 0 });
   }
-  // The beta catalog is small: offer only the types it holds, plus the one in the URL.
-  const held = stats.data?.domains;
-  const domains = isBeta() && held ? DOMAINS.filter(d => d === state.domain || held.some(h => h.domain === d && h.itemCount > 0)) : DOMAINS;
-  const rarities = stats.data?.rarities ?? [];
-  const inStock = isInStockOnly(state);
+  // A game can appear under two domains; one option per game is enough.
+  const options = games.filter((g, i) => games.findIndex(x => x.game === g.game) === i);
 
   return (
     <div className={styles.panel}>
@@ -208,38 +210,19 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
       )}
 
       <div className={styles.availability}>
-        <label className={styles.switchRow}>
-          <span>Include out-of-stock</span>
-          <input
-            type="checkbox"
-            role="switch"
-            className={styles.switch}
-            checked={!inStock}
-            onChange={e => onChange({ inStockOnly: e.target.checked ? false : undefined })}
-          />
-        </label>
+        <Switch label="In stock today" checked={state.inStock === true} onToggle={on => onChange({ inStock: on ? true : undefined })} />
+        {(summary.data?.multiStoreCards !== 0 || state.minStores !== undefined) && (
+          <Switch label="2 or more stores" checked={state.minStores !== undefined} onToggle={on => onChange({ minStores: on ? 2 : undefined })} />
+        )}
       </div>
 
       <Section title="Game" defaultOpen>
-        <RadioList
-          legend="Collectible type"
-          value={state.domain}
-          look="pills"
-          anyLabel="All"
-          options={domains.map(d => ({ value: d, label: DOMAIN_LABELS[d] ?? d }))}
-          onSelect={v => {
-            // Keep the selected game unless it belongs to a different domain.
-            const gameDomain = stats.data?.games.find(g => g.game === state.game)?.domain;
-            const keepGame = !v || !state.game || gameDomain === undefined || gameDomain === v;
-            onChange(keepGame ? { domain: v } : { domain: v, game: undefined });
-          }}
-        />
         <label className={styles.selectField}>
           <span className="visually-hidden">Game</span>
           <select value={state.game ?? ""} onChange={e => onChange({ game: e.target.value || undefined })}>
             <option value="">Any game</option>
-            {games.map(g => (
-              <option key={`${g.domain}-${g.game}`} value={g.game}>
+            {options.map(g => (
+              <option key={g.game} value={g.game}>
                 {gameLabel(g.game)}
               </option>
             ))}
@@ -247,9 +230,9 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
         </label>
       </Section>
 
-      <Section title="Product type" defaultOpen>
+      <Section title="Type" defaultOpen>
         <RadioList
-          legend="Product type"
+          legend="Type"
           value={state.category}
           look="pills"
           anyLabel="All"
@@ -261,107 +244,23 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
         />
       </Section>
 
-      <Section title="Set" defaultOpen>
-        <TextFilter key={state.set ?? ""} label="Set name or code" placeholder="e.g. Fossil" value={state.set} onCommit={set => onChange({ set })} />
-      </Section>
-
       <Section title="Price" defaultOpen>
         <PriceFilter key={`${state.minPriceCents}-${state.maxPriceCents}`} state={state} onChange={onChange} />
       </Section>
-
-      {(rarities.length > 0 || state.rarity) && (
-        <Section title="Rarity" defaultOpen>
-          <label className={styles.selectField}>
-            <span className="visually-hidden">Rarity</span>
-            <select value={state.rarity ?? ""} onChange={e => onChange({ rarity: e.target.value || undefined })}>
-              <option value="">Any rarity</option>
-              {state.rarity && !rarities.some(r => r.rarity === state.rarity) && <option value={state.rarity}>{state.rarity}</option>}
-              {rarities.map(r => (
-                <option key={r.rarity} value={r.rarity}>
-                  {r.rarity}
-                </option>
-              ))}
-            </select>
-          </label>
-        </Section>
-      )}
 
       <Section title="Condition" defaultOpen={Boolean(state.condition)}>
         <RadioList
           legend="Condition"
           value={state.condition}
           look="pills"
-          options={CONDITIONS.map(c => ({ value: c, label: c === "UNKNOWN" ? "Not stated" : (CONDITION_LABELS[c] ?? c) }))}
+          options={[...CONDITIONS, ...GRADERS].map(c => ({ value: c, label: CONDITION_LABELS[c] ?? c }))}
           onSelect={v => onChange({ condition: v })}
         />
       </Section>
 
-      <Section title="Language" defaultOpen={Boolean(state.language)}>
-        <TextFilter key={state.language ?? ""} label="Language" placeholder="e.g. English" value={state.language} onCommit={language => onChange({ language })} />
-      </Section>
-
-      <Section title="Finish and edition" defaultOpen={Boolean(state.finish || state.edition)}>
-        <TextFilter key={`f${state.finish ?? ""}`} label="Finish" placeholder="e.g. Holofoil" value={state.finish} onCommit={finish => onChange({ finish })} />
-        <TextFilter key={`e${state.edition ?? ""}`} label="Edition" placeholder="e.g. 1st Edition" value={state.edition} onCommit={edition => onChange({ edition })} />
-      </Section>
-
-      <Section title="Grading" defaultOpen={state.isGraded !== undefined || Boolean(state.gradingCompany || state.grade)}>
-        <RadioList
-          legend="Grading"
-          value={state.isGraded === undefined ? undefined : state.isGraded ? "true" : "false"}
-          look="pills"
-          options={[
-            { value: "false", label: "Ungraded" },
-            { value: "true", label: "Graded" },
-          ]}
-          onSelect={v => onChange({ isGraded: v === undefined ? undefined : v === "true" })}
-        />
-        {state.isGraded !== false && (
-          <div className={styles.pair}>
-            <label className={styles.selectField}>
-              <span>Grader</span>
-              <select
-                value={state.gradingCompany ?? ""}
-                onChange={e => onChange({ gradingCompany: (e.target.value || undefined) as SearchState["gradingCompany"] })}
-              >
-                <option value="">Any</option>
-                {GRADING_COMPANIES.map(g => (
-                  <option key={g} value={g}>
-                    {g === "OTHER" ? "Other" : g}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <GradeInput key={state.grade ?? ""} value={state.grade} onCommit={grade => onChange({ grade })} />
-          </div>
-        )}
+      <Section title="Set" defaultOpen={Boolean(state.set)}>
+        <TextFilter key={state.set ?? ""} label="Set name or code" placeholder="e.g. Fossil" value={state.set} onCommit={set => onChange({ set })} />
       </Section>
     </div>
-  );
-}
-
-function GradeInput({ value, onCommit }: { value: string | undefined; onCommit: (v: string | undefined) => void }) {
-  const [draft, setDraft] = useState(value ?? "");
-  const commit = () => {
-    const v = draft.trim() || undefined;
-    if (v !== value) onCommit(v);
-  };
-  return (
-    <label className={styles.textField}>
-      <span>Grade</span>
-      <input
-        value={draft}
-        maxLength={10}
-        placeholder="e.g. 10"
-        onChange={e => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={e => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            commit();
-          }
-        }}
-      />
-    </label>
   );
 }

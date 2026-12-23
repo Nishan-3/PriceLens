@@ -218,7 +218,7 @@ function buildCanonicalReferenceOffer(card: CardSummaryRecord, sample: CardOffer
   };
 }
 
-function toOfferView(
+export function toOfferView(
   row: CardOfferCandidateRow,
   eligibleForItem: boolean,
   eligibleForDelivered: boolean,

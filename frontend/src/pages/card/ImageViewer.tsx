@@ -1,13 +1,13 @@
 import { useRef, useState } from "react";
 import { CardImage } from "../../components/CardImage";
-import { safeHttpUrl } from "../../lib/format";
+import { sizedImageUrl } from "../../lib/image";
 import styles from "./CardPage.module.css";
 
 /** Large product image with a full-size view; the image is shown whole, never cropped. */
 export function ImageViewer({ src, alt }: { src: string | null | undefined; alt: string }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [failed, setFailed] = useState(false);
-  const url = safeHttpUrl(src);
+  const url = sizedImageUrl(src, 1000);
 
   if (!url || failed) {
     return (
@@ -28,7 +28,6 @@ export function ImageViewer({ src, alt }: { src: string | null | undefined; alt:
           </svg>
         </span>
       </button>
-      <figcaption className={styles.attribution}>Image from a store listing</figcaption>
       <dialog
         ref={dialogRef}
         className={styles.lightbox}

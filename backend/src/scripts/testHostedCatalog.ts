@@ -1,0 +1,112 @@
+/**
+ * Hosted mode against a throwaway database with two made-up products. Needs TEST_DATABASE_URL, an empty database.
+ *   npm run test:hosted
+ */
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import pg from "pg";
+import { COMPACT_TABLES_SQL } from "../catalog/compactSchema.js";
+import { CatalogBusyError, createStatementBudget } from "../catalog/database.js";
+import { encodePack } from "../catalog/offerPack.js";
+import { pickValuable, type CatalogItem } from "../catalog/repository.js";
+import { NORMALIZE_FUNCTION_SQL } from "../catalog/text.js";
+
+const passed = (s: string) => console.log(`ok  ${s}`);
+
+{
+  let t = 0;
+  const spend = createStatementBudget(730_000, () => t); // 1,000 an hour
+  let used = 0;
+  const drain = () => { for (;;) { try { spend(); used++; } catch (e) { assert.ok(e instanceof CatalogBusyError); return; } } };
+  drain();
+  assert.equal(used, Math.ceil(730_000 / 60));
+  used = 0;
+  for (let h = 0; h < 24; h++) { t += 3_600_000; drain(); }
+  assert.ok(used >= 23_990 && used <= 24_001, String(used));
+  passed("the statement budget never exceeds its hourly share after the reserve");
+
+  const item = (id: string, game: string, cents: number, isCurrent = false) => ({ id, game, price: { cents, isCurrent } }) as CatalogItem;
+  const list = [item("a", "X", 900_000), item("b", "Y", 900_000), item("c", "X", 500_000), item("d", "X", 400_000), item("e", "X", 300_000), item("f", "Y", 5_000, true), item("g", "Y", 5_000)];
+  assert.deepEqual(pickValuable(list, false).map(i => i.id), ["c", "d", "f", "g"]);
+  assert.equal(pickValuable(list, true)[0]!.id, "f");
+  passed("high-value picks skip repeated placeholder prices and keep two per game");
+}
+
+const url = process.env.TEST_DATABASE_URL;
+if (!url) throw new Error("TEST_DATABASE_URL is required");
+const admin = new pg.Client({ connectionString: url });
+await admin.connect();
+assert.equal((await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'")).rowCount, 0, "TEST_DATABASE_URL must be empty");
+await admin.query("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+await admin.query(NORMALIZE_FUNCTION_SQL.replace("FUNCTION catalog_norm", "FUNCTION public.catalog_norm"));
+await admin.query(COMPACT_TABLES_SQL);
+const dictionary = Buffer.from("[test dictionary");
+const hosts = new Map([[1, "https://store.example/products/"]]);
+const now = Math.floor(Date.now() / 1000);
+await admin.query("INSERT INTO store VALUES (7, 'Cleared Store', 'holo-reserve', 'US'); INSERT INTO host VALUES (1, 7, 'https://store.example/products/')");
+await admin.query("INSERT INTO attr (id, rookie, autograph, memorabilia, graded, condition, currency) VALUES (1, false, false, false, false, 'NM', 'USD')");
+await admin.query("INSERT INTO pack_dictionary VALUES ($1)", [dictionary]);
+for (const [id, name, cents] of [[1, "test alpha", 500], [2, "test beta", 9900]] as const) {
+  const pack = encodePack(name, [{ hostId: 1, slug: `p${id}`, title: name, checkedAt: now, seenAt: now, variantId: id, attrId: 1, priceCents: cents, inStock: true, quantity: 1,
+    certNumber: null, url: `https://store.example/products/p${id}`, offerKey: `k${id}` }], hosts, dictionary);
+  await admin.query(`INSERT INTO product (id, retailer_id, offers, low_cents, now_cents, low_at, now_at, stores, comparable_stores, now_stores, name_len, set_len, promo, domain, game, category, name,
+    currency, cond, search_text, pack) VALUES (-$1::int, 7, 1, $2::int, $2::int, now(), now(), 1, 0, 1, length($3::text), 0, false, 'TCG', 'POKEMON', 'SINGLE', $3::text, 'USD', ARRAY[$2::int::bigint * 1000 + 1], ' ' || $3::text, $4)`, [id, cents, name, pack]);
+}
+await admin.query("CREATE TABLE suggestion AS SELECT name_norm, name, game, 1 AS items, 1 AS stores FROM item");
+await admin.query(`CREATE TABLE summary AS SELECT now() AS built_at, '{"products":2,"cards":0,"storeItems":2,"listings":2,"stores":1,"multiStoreCards":0,"comparableCards":0,"games":[]}'::jsonb AS data`);
+
+process.env.DATABASE_URL = url;
+process.env.PRICELENS_PUBLIC_CATALOG = "1";
+process.env.API_RATE_LIMIT_PER_MINUTE = "0";
+const { app } = await import("../app.js");
+const { db, shutdownCatalogPool } = await import("../catalog/database.js");
+const server = app.listen(0, "127.0.0.1");
+await once(server, "listening");
+const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+const get = async (path: string) => {
+  const res = await fetch(base + path);
+  return { status: res.status, body: res.headers.get("content-type")?.includes("json") ? await res.json() as any : null };
+};
+try {
+  await admin.query("UPDATE store SET slug = 'not-cleared'");
+  assert.equal((await get("/api/catalog/summary")).status, 500);
+  assert.equal((await get("/ready")).status, 503);
+  await admin.query("UPDATE store SET slug = 'holo-reserve'; UPDATE product SET photo = 'https://x.example/a.jpg' WHERE id = -1");
+  assert.equal((await get("/api/catalog/summary")).status, 500);
+  await admin.query("UPDATE product SET photo = NULL");
+  passed("a database with an uncleared store or a photo is refused");
+
+  const summary = (await get("/api/catalog/summary")).body.data;
+  assert.deepEqual(summary.valuable.map((i: CatalogItem) => i.id), ["s2", "s1"]);
+  assert.deepEqual((await get("/api/catalog/search")).body.data.map((i: CatalogItem) => i.id), ["s2", "s1"]);
+  assert.equal((await get("/api/catalog/search?condition=NM")).body.data[0].price.cents, 9900);
+  assert.equal((await get("/api/catalog/suggestions?q=test")).body.data.suggestions.length, 2);
+  const detail = (await get("/api/catalog/items/s1")).body.data;
+  assert.equal(detail.groups[0].offers[0].itemPriceCents, 500);
+  assert.equal(detail.groups[0].offers[0].productUrl, "https://store.example/products/p1");
+  passed("search, filters, suggestions and product pages work, with the most valuable product first");
+
+  for (const path of ["/api/cards", "/api/products", "/api/cards/stats"]) assert.equal((await get(path)).status, 404);
+  assert.equal((await get("/ready")).status, 200);
+  await assert.rejects(db().query("DELETE FROM product"), /read-only transaction/);
+  passed("only catalog routes exist and the session cannot write");
+
+  // Republish while the API runs, with other dictionaries: offers must decode with the new ones.
+  const next = Buffer.from("[another dictionary");
+  const pack = encodePack("test beta", [{ hostId: 1, slug: "new", title: "test beta", checkedAt: now, seenAt: now, variantId: 2, attrId: 2, priceCents: 7700, inStock: true, quantity: 1,
+    certNumber: null, url: "https://store.example/products/new", offerKey: "k2" }], hosts, next);
+  await admin.query("BEGIN");
+  await admin.query("INSERT INTO attr (id, rookie, autograph, memorabilia, graded, condition, currency) VALUES (2, false, false, false, false, 'LP', 'USD')");
+  await admin.query("UPDATE pack_dictionary SET dictionary = $1", [next]);
+  await admin.query("UPDATE product SET pack = $1 WHERE id = -2", [pack]);
+  await admin.query("COMMIT");
+  const offer = (await get("/api/catalog/items/s2")).body.data.groups[0].offers[0];
+  assert.deepEqual([offer.itemPriceCents, offer.condition, offer.productUrl], [7700, "LP", "https://store.example/products/new"]);
+  passed("a republished catalog is read with its own dictionaries, without a restart");
+} finally {
+  server.close();
+  server.closeAllConnections();
+  await shutdownCatalogPool();
+  await admin.end();
+}

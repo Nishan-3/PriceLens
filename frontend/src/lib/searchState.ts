@@ -1,37 +1,26 @@
 import type { QueryParams } from "../api/client";
 
 /**
- * URL ⇄ search-state mapping. Keys are exactly the backend's documented `/api/cards`
- * parameter names, so the URL is shareable and the API never receives unknown keys
- * (which it rejects with 400). Invalid values in a hand-edited URL are dropped.
+ * URL ⇄ search-state mapping. Keys are exactly the catalog API's parameter names, so the URL is
+ * shareable and the API never receives unknown keys (which it rejects with 400). Invalid values in
+ * a hand-edited URL are dropped.
  */
 
 export const DOMAINS = ["TCG", "SPORTS", "NON_SPORTS"] as const;
 export const CATEGORIES = ["SINGLE", "SEALED"] as const;
-export const CONDITIONS = ["NM", "LP", "MP", "HP", "DMG", "SEALED", "UNKNOWN"] as const;
-export const GRADING_COMPANIES = ["PSA", "BGS", "CGC", "SGC", "TAG", "ACE", "OTHER"] as const;
-export const SORTS = [
-  "relevance",
-  "available_first",
-  "price_asc",
-  "price_desc",
-  "name_asc",
-  "name_desc",
-  "offers_desc",
-  "newest",
-] as const;
+export const CONDITIONS = ["NM", "LP", "MP", "HP", "DMG"] as const;
+export const GRADERS = ["PSA", "BGS", "CGC", "SGC"] as const;
+export const SORTS = ["relevance", "popular", "price_asc", "price_desc", "name_asc"] as const;
 
 export type Sort = (typeof SORTS)[number];
+export type ConditionFilter = (typeof CONDITIONS)[number] | (typeof GRADERS)[number];
 
 export const SORT_LABELS: Record<Sort, string> = {
   relevance: "Best match",
-  available_first: "In stock first",
+  popular: "Most stores",
   price_asc: "Price: low to high",
   price_desc: "Price: high to low",
   name_asc: "Name: A to Z",
-  name_desc: "Name: Z to A",
-  offers_desc: "Most offers",
-  newest: "Newest",
 };
 
 export interface SearchState {
@@ -40,24 +29,20 @@ export interface SearchState {
   game?: string;
   category?: (typeof CATEGORIES)[number];
   set?: string;
-  rarity?: string;
-  condition?: (typeof CONDITIONS)[number];
-  edition?: string;
-  language?: string;
-  finish?: string;
-  isGraded?: boolean;
-  gradingCompany?: (typeof GRADING_COMPANIES)[number];
-  grade?: string;
+  /** A raw condition, or a grading company for graded copies. */
+  condition?: ConditionFilter;
+  /** 2 = only cards listed by two or more stores. */
+  minStores?: number;
+  /** Only cards with an in-stock offer checked in the last 24 hours. */
+  inStock?: true;
   minPriceCents?: number;
   maxPriceCents?: number;
-  /** Defaults to true (fresh, purchasable offers first); only `false` is written to the URL. */
-  inStockOnly?: boolean;
   sort?: Sort;
   page?: number;
 }
 
 export const PAGE_SIZE = 24;
-const MAX_PAGE = 10_000;
+const MAX_PAGE = 1_000_000;
 
 function oneOf<T extends string>(values: readonly T[], raw: string | null): T | undefined {
   return raw !== null && (values as readonly string[]).includes(raw) ? (raw as T) : undefined;
@@ -68,14 +53,10 @@ function text(raw: string | null, max = 200): string | undefined {
   return v ? v.slice(0, max) : undefined;
 }
 
-function bool(raw: string | null): boolean | undefined {
-  return raw === "true" ? true : raw === "false" ? false : undefined;
-}
-
-function cents(raw: string | null): number | undefined {
+function int(raw: string | null, min: number, max: number): number | undefined {
   if (raw === null || !/^\d{1,12}$/.test(raw)) return undefined;
   const n = Number(raw);
-  return Number.isSafeInteger(n) ? n : undefined;
+  return n >= min && n <= max ? n : undefined;
 }
 
 export function parseSearchParams(sp: URLSearchParams): SearchState {
@@ -89,53 +70,21 @@ export function parseSearchParams(sp: URLSearchParams): SearchState {
   if (game && /^[A-Z0-9_]{2,40}$/.test(game)) s.game = game;
   assign("category", oneOf(CATEGORIES, sp.get("category")));
   assign("set", text(sp.get("set")));
-  assign("rarity", text(sp.get("rarity")));
-  assign("condition", oneOf(CONDITIONS, sp.get("condition")));
-  assign("edition", text(sp.get("edition")));
-  assign("language", text(sp.get("language")));
-  assign("finish", text(sp.get("finish")));
-  assign("isGraded", bool(sp.get("isGraded")));
-  assign("gradingCompany", oneOf(GRADING_COMPANIES, sp.get("gradingCompany")));
-  assign("grade", text(sp.get("grade"), 10));
-  assign("minPriceCents", cents(sp.get("minPriceCents")));
-  assign("maxPriceCents", cents(sp.get("maxPriceCents")));
-  if (sp.get("inStockOnly") === "false") s.inStockOnly = false;
+  assign("condition", oneOf<ConditionFilter>([...CONDITIONS, ...GRADERS], sp.get("condition")));
+  assign("minStores", int(sp.get("minStores"), 2, 1000));
+  if (sp.get("inStock") === "true") s.inStock = true;
+  assign("minPriceCents", int(sp.get("minPriceCents"), 0, Number.MAX_SAFE_INTEGER));
+  assign("maxPriceCents", int(sp.get("maxPriceCents"), 0, Number.MAX_SAFE_INTEGER));
   const sort = oneOf(SORTS, sp.get("sort"));
   // `relevance` is only meaningful with a query.
   if (sort && !(sort === "relevance" && !s.q)) s.sort = sort;
-  const page = Number(sp.get("page"));
-  if (Number.isInteger(page) && page > 1 && page <= MAX_PAGE) s.page = page;
-
-  // Constraints the API enforces: grading company requires isGraded !== false, min <= max.
-  if (s.isGraded === false) {
-    delete s.gradingCompany;
-    delete s.grade;
-  }
-  if (s.minPriceCents !== undefined && s.maxPriceCents !== undefined && s.minPriceCents > s.maxPriceCents) {
-    delete s.maxPriceCents;
-  }
+  assign("page", int(sp.get("page"), 2, MAX_PAGE));
+  if (s.minPriceCents !== undefined && s.maxPriceCents !== undefined && s.minPriceCents > s.maxPriceCents) delete s.maxPriceCents;
   return s;
 }
 
 const ORDER: (keyof SearchState)[] = [
-  "q",
-  "domain",
-  "game",
-  "category",
-  "set",
-  "rarity",
-  "condition",
-  "edition",
-  "language",
-  "finish",
-  "isGraded",
-  "gradingCompany",
-  "grade",
-  "minPriceCents",
-  "maxPriceCents",
-  "inStockOnly",
-  "sort",
-  "page",
+  "q", "domain", "game", "category", "set", "condition", "minStores", "inStock", "minPriceCents", "maxPriceCents", "sort", "page",
 ];
 
 /** Canonical, stable URL query string for a state (used for links and history). */
@@ -143,7 +92,7 @@ export function toSearchParams(s: SearchState): URLSearchParams {
   const sp = new URLSearchParams();
   for (const key of ORDER) {
     const v = s[key];
-    if (v === undefined || v === "" || (key === "page" && v === 1) || (key === "inStockOnly" && v !== false)) continue;
+    if (v === undefined || v === "" || (key === "page" && v === 1)) continue;
     sp.set(key, String(v));
   }
   return sp;
@@ -154,29 +103,9 @@ export function searchHref(s: SearchState): string {
   return qs ? `/search?${qs}` : "/search";
 }
 
-/** Parameters sent to GET /api/cards. */
+/** Parameters sent to GET /api/catalog/search. */
 export function toApiParams(s: SearchState, limit: number = PAGE_SIZE): QueryParams {
-  return {
-    q: s.q,
-    domain: s.domain,
-    game: s.game,
-    category: s.category,
-    set: s.set,
-    rarity: s.rarity,
-    condition: s.condition,
-    edition: s.edition,
-    language: s.language,
-    finish: s.finish,
-    isGraded: s.isGraded,
-    gradingCompany: s.gradingCompany,
-    grade: s.grade,
-    minPriceCents: s.minPriceCents,
-    maxPriceCents: s.maxPriceCents,
-    inStockOnly: isInStockOnly(s) ? true : undefined,
-    sort: s.sort,
-    page: s.page ?? 1,
-    limit,
-  };
+  return { ...s, page: s.page ?? 1, limit };
 }
 
 /** Changing any filter resets pagination; changing only `page` keeps the rest. */
@@ -186,21 +115,13 @@ export function withChange(s: SearchState, patch: Partial<SearchState>): SearchS
     if (patch[k] === undefined) delete next[k];
   }
   if (!("page" in patch)) delete next.page;
-  if (next.isGraded === false) {
-    delete next.gradingCompany;
-    delete next.grade;
-  }
   if (next.sort === "relevance" && !next.q) delete next.sort;
   return next;
 }
 
-/** In-stock-only is the default; users opt in to unavailable cards with `inStockOnly=false`. */
-export function isInStockOnly(s: SearchState): boolean {
-  return s.inStockOnly !== false;
-}
-
-export function effectiveSort(s: SearchState): Sort {
-  return s.sort ?? (s.q ? "relevance" : "available_first");
+/** The order the API uses when none is chosen. Without any multi-store card, the most valuable products lead. */
+export function effectiveSort(s: SearchState, multiStore = true): Sort {
+  return s.sort ?? (s.q ? "relevance" : multiStore ? "popular" : "price_desc");
 }
 
 export type NavKey = "TCG" | "SPORTS" | "NON_SPORTS" | "SEALED";

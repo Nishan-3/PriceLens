@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { useSearch } from "../api/queries";
+import { usePrefetchNextPage, useSearch, useSummary } from "../api/queries";
 import { ProductCard } from "../components/ProductCard";
 import { Pagination } from "../components/Pagination";
 import { EmptyState, ErrorState, Skeleton } from "../components/States";
@@ -11,7 +11,6 @@ import {
   SORT_LABELS,
   SORTS,
   effectiveSort,
-  isInStockOnly,
   parseSearchParams,
   searchHref,
   withChange,
@@ -27,30 +26,26 @@ interface Chip {
   remove: Partial<SearchState>;
 }
 
-/** Active filters as removable chips. In stock is the default, so only opting out shows a chip. */
+/** Active filters as removable chips. */
 export function filterChips(s: SearchState): Chip[] {
   const chips: Chip[] = [];
   const usd = (c: number) => formatCents(c, "USD") ?? String(c);
-  if (s.domain) chips.push({ key: "domain", label: DOMAIN_LABELS[s.domain] ?? s.domain, remove: { domain: undefined } });
-  if (s.category) chips.push({ key: "category", label: s.category === "SEALED" ? "Sealed" : "Singles", remove: { category: undefined } });
-  if (s.game) chips.push({ key: "game", label: gameLabel(s.game), remove: { game: undefined } });
-  if (!isInStockOnly(s)) chips.push({ key: "inStockOnly", label: "Including out-of-stock", remove: { inStockOnly: undefined } });
-  if (s.condition) chips.push({ key: "condition", label: CONDITION_LABELS[s.condition] ?? s.condition, remove: { condition: undefined } });
-  if (s.isGraded !== undefined) chips.push({ key: "isGraded", label: s.isGraded ? "Graded" : "Ungraded", remove: { isGraded: undefined } });
-  if (s.gradingCompany) chips.push({ key: "gradingCompany", label: s.gradingCompany, remove: { gradingCompany: undefined } });
-  if (s.grade) chips.push({ key: "grade", label: `Grade ${s.grade}`, remove: { grade: undefined } });
-  if (s.minPriceCents !== undefined) chips.push({ key: "min", label: `From ${usd(s.minPriceCents)}`, remove: { minPriceCents: undefined } });
-  if (s.maxPriceCents !== undefined) chips.push({ key: "max", label: `Up to ${usd(s.maxPriceCents)}`, remove: { maxPriceCents: undefined } });
-  if (s.set) chips.push({ key: "set", label: `Set: ${s.set}`, remove: { set: undefined } });
-  if (s.rarity) chips.push({ key: "rarity", label: `Rarity: ${s.rarity}`, remove: { rarity: undefined } });
-  if (s.edition) chips.push({ key: "edition", label: `Edition: ${s.edition}`, remove: { edition: undefined } });
-  if (s.language) chips.push({ key: "language", label: `Language: ${s.language}`, remove: { language: undefined } });
-  if (s.finish) chips.push({ key: "finish", label: `Finish: ${s.finish}`, remove: { finish: undefined } });
+  const { domain, category, game, set, condition, minStores, minPriceCents: min, maxPriceCents: max } = s;
+  if (domain) chips.push({ key: "domain", label: DOMAIN_LABELS[domain] ?? domain, remove: { domain: undefined } });
+  if (category) chips.push({ key: "category", label: category === "SEALED" ? "Sealed" : "Singles", remove: { category: undefined } });
+  if (game) chips.push({ key: "game", label: gameLabel(game), remove: { game: undefined } });
+  if (s.inStock) chips.push({ key: "inStock", label: "In stock", remove: { inStock: undefined } });
+  if (minStores) chips.push({ key: "minStores", label: `${minStores}+ stores`, remove: { minStores: undefined } });
+  if (condition) chips.push({ key: "condition", label: CONDITION_LABELS[condition] ?? `${condition} graded`, remove: { condition: undefined } });
+  if (min !== undefined) chips.push({ key: "min", label: `From ${usd(min)}`, remove: { minPriceCents: undefined } });
+  if (max !== undefined) chips.push({ key: "max", label: `Up to ${usd(max)}`, remove: { maxPriceCents: undefined } });
+  if (set) chips.push({ key: "set", label: `Set: ${set}`, remove: { set: undefined } });
   return chips;
 }
 
 function heading(s: SearchState): string {
   if (s.q) return `Results for “${s.q}”`;
+  if (s.game === "UNKNOWN") return gameLabel(s.game);
   if (s.game) return `${gameLabel(s.game)}${s.category === "SEALED" ? " sealed products" : " cards"}`;
   if (s.domain && s.category === "SEALED") return `${DOMAIN_LABELS[s.domain]} sealed products`;
   if (s.domain) return `${DOMAIN_LABELS[s.domain]} cards`;
@@ -67,9 +62,10 @@ export default function SearchPage() {
   const drawerRef = useRef<HTMLDialogElement>(null);
   const resultsRef = useRef<HTMLHeadingElement>(null);
   const [filtersHidden, setFiltersHidden] = useState(false);
-  const sort = effectiveSort(state);
+  const multiStore = useSummary().data?.multiStoreCards !== 0;
+  const sort = effectiveSort(state, multiStore);
   const chips = filterChips(state);
-  const inStock = isInStockOnly(state);
+  usePrefetchNextPage(state, result.isPlaceholderData ? undefined : result.data);
 
   useEffect(() => {
     document.title = `${heading(state)} · PriceLens`;
@@ -87,7 +83,7 @@ export default function SearchPage() {
 
   const update = (patch: Partial<SearchState>) => navigate(searchHref(withChange(state, patch)));
   const reset = () => navigate(searchHref(state.q ? { q: state.q } : {}));
-  const sortOptions = SORTS.filter(s => s !== "relevance" || state.q);
+  const sortOptions = SORTS.filter(s => (s !== "relevance" || state.q) && (s !== "popular" || multiStore || sort === s));
   const data = result.data;
   const total = data?.pagination.total ?? 0;
   const totalPages = data?.pagination.totalPages ?? 0;
@@ -127,7 +123,7 @@ export default function SearchPage() {
                     <span className="num">{formatCount(total)}</span> {resultsWord} ·{" "}
                   </>
                 )}
-                {inStock ? "In stock · lowest price in any condition" : "Including out of stock"}
+                {state.condition ? `Lowest recorded price, ${CONDITION_LABELS[state.condition] ?? `${state.condition} graded`}` : "Lowest recorded price, any condition"}
                 {result.isFetching && <span> · updating…</span>}
               </>
             ) : result.isPending ? (
@@ -215,19 +211,19 @@ export default function SearchPage() {
                 </li>
               ))}
             </ul>
-          ) : data.cards.length === 0 ? (
-            <EmptyState title={inStock ? "Nothing in stock matches" : "No cards match these filters"}>
+          ) : data.items.length === 0 ? (
+            <EmptyState title={chips.length ? "No cards match these filters" : "No cards found"}>
               <p>
-                {inStock
-                  ? "Only cards with an in-stock offer checked in the last 24 hours are shown."
+                {state.inStock
+                  ? "Only cards with a store offer checked in the last 24 hours are shown."
                   : chips.length
                     ? "Try removing a filter."
                     : "Try a different spelling, a set name or a collector number."}
               </p>
               <div className={styles.emptyActions}>
-                {inStock && (
-                  <button type="button" className={styles.primary} onClick={() => update({ inStockOnly: false })}>
-                    Include out-of-stock cards
+                {state.inStock && (
+                  <button type="button" className={styles.primary} onClick={() => update({ inStock: undefined })}>
+                    Show all recorded prices
                   </button>
                 )}
                 {chips.length > 0 && (
@@ -241,9 +237,9 @@ export default function SearchPage() {
             <>
               {result.isError && <ErrorState error={result.error} onRetry={() => void result.refetch()} compact />}
               <ul role="list" className={`${styles.grid} ${result.isPlaceholderData ? styles.stale : ""}`}>
-                {data.cards.map((c, i) => (
+                {data.items.map((c, i) => (
                   <li key={c.id}>
-                    <ProductCard card={c} eagerImage={i < 8} />
+                    <ProductCard item={c} eagerImage={i < 5} />
                   </li>
                 ))}
               </ul>
@@ -251,7 +247,7 @@ export default function SearchPage() {
                 <Pagination page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
                 <p className={styles.pageInfo}>
                   <span className="num">{formatCount((page - 1) * PAGE_SIZE + 1)}</span>–
-                  <span className="num">{formatCount((page - 1) * PAGE_SIZE + data.cards.length)}</span> of{" "}
+                  <span className="num">{formatCount((page - 1) * PAGE_SIZE + data.items.length)}</span> of{" "}
                   <span className="num">{formatCount(total)}</span>
                 </p>
               </div>

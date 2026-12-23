@@ -1,54 +1,25 @@
-import { useId, useState } from "react";
 import type { Offer, OfferGroup } from "../../api/types";
-import { isRecommendable, isStale, lowestListingIds, reasonLabel, type Recommendation } from "../../lib/comparison";
-import { formatDateTime, hostOf, plural, safeHttpUrl } from "../../lib/format";
+import { currentOffers, isRecommendable, lowestListingIds, lowestRecommendation, recordedOffers, type Recommendation } from "../../lib/comparison";
+import { formatAge, formatDateTime, hostOf, plural, safeHttpUrl } from "../../lib/format";
 import { formatCents } from "../../lib/money";
 import { describeShipping } from "../../lib/shipping";
 import styles from "./Offers.module.css";
 
-export function CheckIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" className={styles.icon}>
-      <circle cx="7" cy="7" r="6.2" fill="currentColor" />
-      <path d="M4 7.2l2 2 4-4.2" fill="none" stroke="#fff" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function ExternalIcon() {
-  return (
-    <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true" className={styles.icon}>
-      <path d="M5.5 2.5H2.5v9h9V8.5M8 2.5h3.5V6M11.5 2.5L6.5 7.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-export function BuyLink({ offer, primary = false, text = false }: { offer: Offer; primary?: boolean; text?: boolean }) {
+function StoreLink({ offer, primary }: { offer: Offer; primary: boolean }) {
   const url = safeHttpUrl(offer.productUrl);
-  if (!url) return <span className={styles.muted}>Link unavailable</span>;
+  if (!url) return null;
   return (
     <a
       href={url}
       target="_blank"
       rel="noopener noreferrer nofollow"
-      className={text ? styles.buyText : primary ? styles.buyPrimary : styles.buy}
+      className={primary ? styles.buyPrimary : styles.buy}
       title={`Opens ${hostOf(url)} in a new tab`}
     >
-      {text ? "View listing" : "Visit store"}
-      <span className="visually-hidden">
-        {" "}
-        at {offer.retailer.name} (opens in a new tab)
-      </span>
-      {!text && <ExternalIcon />}
+      Visit store
+      <span className="visually-hidden"> {offer.retailer.name} (opens in a new tab)</span>
     </a>
   );
-}
-
-/** When the store was read. Kept as a date, so an open page never makes an old price look newer. */
-function Recorded({ o }: { o: Offer }) {
-  const at = formatDateTime(o.freshness.lastCheckedAt);
-  if (!at) return <>no date recorded</>;
-  return <time dateTime={o.freshness.lastCheckedAt ?? undefined}>recorded {at}</time>;
 }
 
 /** Price the row is ranked and shown on: delivered only where the backend gives an exact total. */
@@ -73,121 +44,112 @@ export function rankOffers(offers: Offer[], rec: Recommendation | null | undefin
     .map(x => x.o);
 }
 
-interface Props {
-  group: OfferGroup;
-  offers: Offer[];
-  rec: Recommendation | null;
-  label: string;
-  /** Another condition or printing of this card has a current offer. */
-  otherHasStock?: boolean;
+/** Stock is stated in the present tense only for a check from the last 24 hours. */
+function availability(o: Offer, current: boolean): string {
+  if (current) return "In stock";
+  const out = o.inStock === false || o.availableQuantity === 0;
+  if (o.freshness.isFresh) return out ? "Sold out" : "Not confirmed";
+  return out ? "Was sold out" : o.inStock ? "Was in stock" : "Not confirmed";
+}
+
+/** One row per store: its first (cheapest) listing, and how many more it has in the same printing and condition. */
+export function byStore(offers: Offer[]): { offer: Offer; more: number }[] {
+  const rows = new Map<string, { offer: Offer; more: number }>();
+  for (const offer of offers) {
+    const row = rows.get(offer.retailer.id);
+    if (row) row.more++;
+    else rows.set(offer.retailer.id, { offer, more: 0 });
+  }
+  return [...rows.values()];
+}
+
+function Row({ o, more, current, rec, lowest }: { o: Offer; more: number; current: boolean; rec: Recommendation | null; lowest: boolean }) {
+  const p = current ? rowPrice(o, rec) : { cents: o.itemPriceCents, delivered: false };
+  const ship = describeShipping(o);
+  const checked = o.freshness.lastCheckedAt;
+  return (
+    <tr data-lowest={lowest || undefined} data-recorded={!current || undefined}>
+      <th scope="row" className={styles.store}>
+        {o.retailer.name}
+        {more > 0 && <span className={styles.more}>{plural(more, "more listing")} from this price</span>}
+      </th>
+      <td className={styles.price}>
+        <span className="num">{formatCents(p.cents, o.currency) ?? "No price"}</span>
+        {lowest && <span className={styles.lowest}>{p.delivered ? "Lowest delivered" : "Lowest price"}</span>}
+      </td>
+      <td className={styles.shipping} title={ship.detail}>
+        {p.delivered ? `Included (${ship.label.toLowerCase()})` : ship.kind === "unknown" ? "At checkout" : ship.label}
+      </td>
+      <td className={styles.stock}>
+        <span className={current ? styles.inStock : undefined}>{availability(o, current)}</span>
+      </td>
+      <td className={styles.checked}>
+        {checked ? (
+          <time dateTime={checked} title={formatDateTime(checked) ?? undefined}>
+            {formatAge(checked)}
+          </time>
+        ) : (
+          "Never"
+        )}
+      </td>
+      <td className={styles.action}>
+        <StoreLink offer={o} primary={current} />
+      </td>
+    </tr>
+  );
 }
 
 /**
- * Current offers for ONE comparison group as a ranked list. The first row carries the only filled
- * "Visit store" button. "Lowest price" appears only when two or more stores are really compared.
+ * Retailer comparison for ONE printing and condition. Offers verified in the last 24 hours come first
+ * and are the only ones ranked or marked lowest; older records follow under their own heading.
  */
-export function OfferList({ group, offers, rec, label, otherHasStock = false }: Props) {
-  const rows = rankOffers(offers, rec);
-  const stores = new Set(offers.filter(isRecommendable).map(o => o.retailer.id)).size;
+export function OfferTable({ group, label }: { group: OfferGroup; label: string }) {
+  const rec = lowestRecommendation(group);
+  const current = rankOffers(currentOffers(group), rec);
+  const recorded = recordedOffers(group);
   const lowest = rec?.isCrossRetailer ? lowestListingIds(group, rec) : new Set<string>();
-  const delivered = rec?.basis === "DELIVERED";
-  // An old check says nothing about today's stock, so it is never reported as "out of stock".
-  const unconfirmed = [...group.offers, ...group.excludedOffers].some(isStale);
+  const stores = new Set([...current, ...recorded].map(o => o.retailer.id)).size;
+  if (!stores) return null;
 
   return (
     <section className={styles.offers} aria-labelledby="offers-title">
       <h2 id="offers-title" className={styles.title}>
-        {stores ? `${plural(stores, "store")} in stock` : unconfirmed ? "No prices checked in the last 24 hours" : "No stores in stock"}
+        {plural(stores, "store")}
         <span className="visually-hidden"> · {label}</span>
       </h2>
-      {rows.length === 0 ? (
-        otherHasStock && <p className={styles.none}>Other conditions are in stock.</p>
-      ) : (
-        <ul role="list" className={styles.list} aria-label={`Store offers, ${label}`}>
-          {rows.map((o, i) => {
-            const p = rowPrice(o, rec);
-            const isLowest = lowest.has(o.listingId);
-            const gap = rec && rec.isCrossRetailer && !isLowest && p.cents !== null && (!delivered || p.delivered) ? p.cents - rec.priceCents : null;
-            const ship = describeShipping(o);
-            return (
-              <li key={o.listingId} className={styles.row} data-lowest={isLowest || undefined}>
-                <div className={styles.store}>
-                  <span className={styles.storeName}>{o.retailer.name}</span>
-                  <span className={styles.meta}>
-                    {o.inStock === true ? (
-                      <span className={styles.inStock}>
-                        <CheckIcon />
-                        In stock
-                      </span>
-                    ) : o.inStock === false ? (
-                      <span>Out of stock</span>
-                    ) : (
-                      <span>Availability unknown</span>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <span title={ship.detail}>{p.delivered ? `Item ${formatCents(o.itemPriceCents, o.currency)} ${ship.label.toLowerCase()}` : ship.label}</span>
-                    <span aria-hidden="true">·</span>
-                    <Recorded o={o} />
-                  </span>
-                </div>
-                <div className={styles.price}>
-                  <span className={`num ${styles.amount}`}>{formatCents(p.cents, o.currency) ?? "No price"}</span>
-                  <span className={isLowest ? styles.lowest : styles.priceNote}>
-                    {isLowest
-                      ? delivered
-                        ? "Lowest delivered"
-                        : "Lowest price"
-                      : gap !== null && gap > 0
-                        ? `+${formatCents(gap, o.currency)}`
-                        : p.delivered
-                          ? "Delivered"
-                          : "Item price"}
-                  </span>
-                </div>
-                <div className={styles.action}>
-                  <BuyLink offer={o} primary={i === 0} />
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <table className={styles.table} aria-label={`Store prices, ${label}`}>
+        <thead>
+          <tr>
+            <th scope="col">Store</th>
+            <th scope="col">Price</th>
+            <th scope="col">Shipping</th>
+            <th scope="col">Availability</th>
+            <th scope="col">Last checked</th>
+            <th scope="col">
+              <span className="visually-hidden">Link</span>
+            </th>
+          </tr>
+        </thead>
+        {current.length > 0 && (
+          <tbody aria-label="Current offers">
+            {byStore(current).map(({ offer: o, more }) => (
+              <Row key={o.listingId} o={o} more={more} current rec={rec} lowest={lowest.has(o.listingId)} />
+            ))}
+          </tbody>
+        )}
+        {recorded.length > 0 && (
+          <tbody aria-label="Past prices">
+            <tr className={styles.divider}>
+              <th scope="rowgroup" colSpan={6}>
+                Past prices <span>may have changed or sold</span>
+              </th>
+            </tr>
+            {byStore(recorded).map(({ offer: o, more }) => (
+              <Row key={o.listingId} o={o} more={more} current={false} rec={null} lowest={false} />
+            ))}
+          </tbody>
+        )}
+      </table>
     </section>
-  );
-}
-
-function whyNot(o: Offer): string {
-  if (isStale(o)) return "Not checked in the last 24 hours";
-  if (o.inStock === false) return "Out of stock";
-  const reasons = o.eligibility.exclusionReasons.filter(r => r !== "UNKNOWN_SHIPPING").map(reasonLabel);
-  return reasons.length ? reasons.join(", ") : "Not comparable";
-}
-
-/** Stale, out-of-stock or otherwise excluded offers: never ranked, collapsed, status in words. */
-export function NotCompared({ offers }: { offers: Offer[] }) {
-  const [open, setOpen] = useState(false);
-  const id = useId();
-  if (!offers.length) return null;
-  return (
-    <div className={styles.notCompared}>
-      <button type="button" className={styles.ncToggle} aria-expanded={open} aria-controls={id} onClick={() => setOpen(v => !v)}>
-        <span aria-hidden="true" className={styles.sign}>
-          {open ? "−" : "+"}
-        </span>
-        {offers.every(isStale) ? plural(offers.length, "older price") : plural(offers.length, "unavailable offer")}
-      </button>
-      <ul role="list" id={id} className={styles.ncList} hidden={!open}>
-        {offers.map(o => (
-          <li key={o.listingId} className={styles.ncRow}>
-            <span className={styles.ncStore}>{o.retailer.name}</span>
-            <span className={`num ${styles.ncPrice}`}>{formatCents(o.itemPriceCents, o.currency) ?? "No price"}</span>
-            <span className={styles.ncWhy}>
-              {whyNot(o)} · <Recorded o={o} />
-            </span>
-            <BuyLink offer={o} text />
-          </li>
-        ))}
-      </ul>
-    </div>
   );
 }

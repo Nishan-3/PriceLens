@@ -1,7 +1,6 @@
 import { Suspense } from "react";
 import { Link, Outlet, useLocation, useSearchParams } from "react-router-dom";
 import { MOCK_MODE, isBeta } from "../api/client";
-import { useStats } from "../api/queries";
 import { activeNav, parseSearchParams, searchHref, type NavKey } from "../lib/searchState";
 import { Logo } from "./Logo";
 import { SearchBox } from "./SearchBox";
@@ -22,9 +21,8 @@ function Footer() {
     <footer className={styles.footer}>
       <div className={`page-wide ${styles.footerInner}`}>
         <p>
-          PriceLens {isBeta() ? "shows" : "compares"} item prices listed by independent US card stores. You buy from the store, not from
-          PriceLens. The retailer's checkout sets the final
-          amount, including shipping and tax.
+          Prices are recorded from independent card stores and can change. The store's checkout has the final price, shipping
+          and stock.
         </p>
         <p className={styles.copy}>© {new Date().getFullYear()} PriceLens</p>
       </div>
@@ -38,9 +36,6 @@ export function Layout() {
   const onHome = location.pathname === "/";
   const state = location.pathname === "/search" ? parseSearchParams(params) : {};
   const active = new Set(activeNav(state));
-  // The beta catalog is small: leave out sections that hold nothing.
-  const domains = useStats().data?.domains;
-  const nav = isBeta() && domains ? NAV_ITEMS.filter(i => i.key === "SEALED" || domains.some(d => d.domain === i.key && d.itemCount > 0)) : NAV_ITEMS;
 
   return (
     <>
@@ -54,8 +49,8 @@ export function Layout() {
       )}
       {isBeta() && (
         <aside className={styles.mockBanner} aria-label="Beta notice">
-          Beta: a small catalog from a few US stores, with prices recorded about once a day. Confirm the price at the store.
-          The first load can take a minute.
+          Beta: a small catalog from a few US stores, not a full price comparison. Prices are recorded about once a day, and the
+          first load can take a minute.
         </aside>
       )}
       <header className={styles.header}>
@@ -63,7 +58,7 @@ export function Layout() {
           <Logo />
           <nav aria-label="Browse" className={styles.nav}>
             <ul role="list" className={styles.navList}>
-              {nav.map(item => (
+              {NAV_ITEMS.map(item => (
                 <li key={item.key}>
                   <Link to={item.href} className={styles.navLink} aria-current={active.has(item.key) ? "page" : undefined}>
                     {item.label}

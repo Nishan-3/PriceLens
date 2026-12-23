@@ -1,0 +1,55 @@
+# Hosted catalog: deployment
+
+Status 2026-12-23: built and rehearsed locally on PostgreSQL 17. **Nothing is deployed.**
+
+| Part | Host | Free limits |
+|---|---|---|
+| Website | Render static site | Shares Render's free outbound allowance |
+| API | Render free web service | 512 MB RAM; sleeps after 15 idle minutes, about 1 minute to wake |
+| Database | Prisma Postgres Free | 2 GB and 200,000 statements a month per workspace, PostgreSQL 17, no card |
+
+## What it contains
+Every eligible product of the four stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`): 585 products and 585 offers on Dec 23, 2026, about 10 MB. No minimum price is applied. **No product is sold by two of these stores, so there are no comparisons**, and the site does not offer comparison controls until there are. Store photos are not published.
+
+The most valuable products lead the homepage and the default order of the product list.
+
+## Set up
+Both accounts are free. If either asks for a card, stop.
+
+**1. Prisma Postgres**
+1. Create a workspace on the Free plan and one database in it, region `us-east-1` (next to Render's Virginia region; it cannot be changed later). Put nothing else in the workspace: the limits are shared.
+2. Copy the **direct** connection string (`db.prisma.io`, `sslmode=require`), not the pooled one.
+3. On the private computer, put it in `backend/.env.prisma`, then `chmod 600` that file:
+   ```
+   CATALOG_ADMIN_DATABASE_URL=postgres://...@db.prisma.io:5432/postgres?sslmode=require
+   ```
+4. There, run `npm run compact:publish` to check the local copy, then `npm run compact:publish -- --upload`.
+
+**2. Render**
+1. New > Blueprint > this repository > branch `deploy/hosted-beta`. It lists two free services. Turn the Blueprint's auto sync off.
+2. Create a second credential for the database in Prisma and paste its direct connection string as `DATABASE_URL`, so it can be revoked on its own.
+3. Apply. If Render gave a host another name, change `API_ALLOWED_ORIGINS`, `VITE_API_BASE_URL` and the Content-Security-Policy in `render.yaml`, push, and sync the Blueprint by hand.
+4. Run `npm run hosted:check -- <API URL> <website URL>`. All checks must pass before the link is shared.
+   - "Rate limit ignores invented addresses" fails: lower `TRUST_PROXY_HOPS` to 0.
+   - It passes, but two people on different networks share one allowance: raise it by 1 and check again.
+
+## Read-only access
+Prisma has no read-only logins, so the API's password could change data if it leaked. Safeguards:
+- each database session is set to read-only before its first use;
+- only GET catalog routes exist, and every value is a bound parameter;
+- the API refuses to serve a database that holds a store outside `publicRetailers`, or any store photo;
+- the database holds only published data, and the private computer can replace it in seconds.
+
+## Statement limit
+At 200,000 statements in a month Prisma stops the database until the next month (one 24-hour grace period). The API therefore answers repeated requests from memory for 10 minutes and spreads 180,000 statements over the month, about 246 an hour plus a reserve of 3,000. When that is used up, new searches return "busy" (503) while cached pages keep working. The count restarts when the API restarts, so also watch Prisma's dashboard.
+
+## Prices expire after 24 hours
+Only prices checked in the last 24 hours count as in stock. Older ones stay visible with their date. Publish again after each daily store check. The upload is one transaction, so visitors keep the previous catalog until it succeeds, and the running API picks up the new one by itself (cached pages within 10 minutes, homepage totals within an hour).
+
+## Undo
+- Take the site down: suspend both services in Render.
+- Bad data: fix the local copy and upload again.
+- Leaked password: revoke that credential in Prisma and update `DATABASE_URL` in Render.
+
+## Not verified until accounts exist
+Certificate checking and `CREATE EXTENSION pg_trgm` on Prisma itself, its speed from Render, Render's proxy count and wake-up time, and whether either signup asks for a card.

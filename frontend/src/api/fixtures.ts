@@ -1,122 +1,74 @@
 /**
  * Representative, typed fixtures for isolated development (VITE_USE_MOCKS=true) and tests.
- * Shapes follow backend/docs/API.md. Values are illustrative, NOT live prices.
+ * Shapes follow backend/src/catalog. Values are illustrative, NOT live prices.
  */
-import type {
-  CardDetail,
-  CardSummary,
-  CatalogStats,
-  GroupCompatibility,
-  Offer,
-  OfferGroup,
-  OffersComparison,
-  Suggestions,
-} from "./types";
+import type { CatalogItem, CatalogSummary, GroupCompatibility, ItemDetail, Offer, OfferGroup, Suggestions } from "./types";
 
 export const FIXTURE_NOW = Date.parse("2026-12-19T12:00:00.000Z");
 const iso = (hoursAgo: number) => new Date(FIXTURE_NOW - hoursAgo * 3_600_000).toISOString();
 
-export function makeCard(over: Partial<CardSummary> = {}): CardSummary {
+export function makeItem(over: Partial<CatalogItem> = {}): CatalogItem {
   return {
     id: "152168",
-    collectibleDomain: "TCG",
+    kind: "CARD",
+    domain: "TCG",
     game: "POKEMON",
     category: "SINGLE",
     name: "Lapras",
-    setCode: "FO",
     setName: "Fossil",
-    collectorNumber: "10/62",
+    setCode: "FO",
+    number: "10/62",
     rarity: "Holo Rare",
-    series: null,
     edition: "Unlimited",
-    artworkVariant: null,
+    artwork: null,
+    note: null,
+    year: null,
     isPromo: false,
     imageUrl: null,
-    sport: null,
-    league: null,
-    playerName: null,
-    team: null,
-    releaseYear: null,
-    parallelName: null,
-    serialNumbered: null,
-    isRookie: false,
-    isAutograph: false,
-    isMemorabilia: false,
-    packCount: null,
-    cardsPerPack: null,
-    variantCount: 2,
-    activeOfferCount: 9,
-    inStockOfferCount: 6,
-    retailerCount: 4,
-    lowestInStockPriceCents: 1450,
-    lowestInStockCurrency: "USD",
-    priceByCurrency: [
-      { currency: "USD", lowestInStockPriceCents: 1450, highestInStockPriceCents: 5300, inStockOfferCount: 6, retailerCount: 4 },
-    ],
-    createdAt: iso(500),
-    updatedAt: iso(2),
+    storeCount: 4,
+    storeName: null,
+    price: { cents: 1450, currency: "USD", observedAt: iso(2), isCurrent: true, inStockStores: 3 },
     ...over,
   };
 }
 
-export const CARDS: CardSummary[] = [
-  makeCard(),
-  makeCard({
-    id: "122809",
-    name: "Charizard Spirit Link",
-    setCode: "XY",
-    setName: "Evolutions",
-    collectorNumber: "75/108",
-    rarity: "Uncommon",
-    edition: null,
-    lowestInStockPriceCents: 25,
-    retailerCount: 3,
-  }),
-  makeCard({
-    id: "9000000000000000001",
-    name: "Black Lotus",
-    game: "MTG",
-    setCode: "LEB",
-    setName: "Beta",
-    collectorNumber: "232",
-    rarity: "Rare",
-    edition: null,
-    lowestInStockPriceCents: null,
-    lowestInStockCurrency: null,
-    retailerCount: 0,
-    inStockOfferCount: 0,
-    priceByCurrency: [],
-  }),
-  makeCard({
-    id: "77",
-    name: "Scarlet & Violet Booster Box",
-    category: "SEALED",
-    setCode: "SVI",
-    setName: "Scarlet & Violet",
-    collectorNumber: null,
-    rarity: null,
-    edition: null,
-    lowestInStockPriceCents: 12999,
-    retailerCount: 2,
-  }),
+const recorded = (cents: number, hoursAgo: number, currency = "USD"): CatalogItem["price"] => ({
+  cents,
+  currency,
+  observedAt: iso(hoursAgo),
+  isCurrent: false,
+  inStockStores: 0,
+});
+
+export const ITEMS: CatalogItem[] = [
+  makeItem(),
+  makeItem({ id: "122809", name: "Charizard Spirit Link", setCode: "XY", setName: "Evolutions", number: "75/108", rarity: "Uncommon", edition: null, storeCount: 3, price: recorded(25, 96) }),
+  makeItem({ id: "900000000000000001", name: "Black Lotus", game: "MTG", setCode: "LEB", setName: "Beta", number: "232", rarity: "Rare", edition: null, storeCount: 0, price: null }),
+  makeItem({ id: "77", name: "Scarlet & Violet Booster Box", category: "SEALED", setCode: "SVI", setName: "Scarlet & Violet", number: null, rarity: null, edition: null, storeCount: 2, price: recorded(12999, 120) }),
+  makeItem({ id: "s501", kind: "STORE_ITEM", domain: "SPORTS", game: "BASEBALL", name: "1989 Upper Deck Ken Griffey Jr. #1", setName: null, setCode: null, number: null, rarity: null, edition: null, storeCount: 1, storeName: "Dapper Games", price: recorded(8999, 200) }),
 ];
 
-export const STATS: CatalogStats = {
-  totalItems: 4,
-  totalVariants: 6,
-  registeredRetailers: 5,
-  stockedRetailers: 4,
-  activeListings: 20,
-  inStockListings: 12,
-  domains: [
-    { domain: "TCG", itemCount: 4 },
-    { domain: "SPORTS", itemCount: 0 },
-  ],
+export const SUMMARY: CatalogSummary = {
+  builtAt: iso(1),
+  products: 1234567,
+  cards: 234567,
+  storeItems: 1000000,
+  listings: 7654321,
+  stores: 123,
+  multiStoreCards: 4321,
+  comparableCards: 3210,
   games: [
-    { domain: "TCG", game: "POKEMON", itemCount: 3 },
-    { domain: "TCG", game: "MTG", itemCount: 1 },
+    { domain: "TCG", game: "POKEMON", products: 30000, sealed: 400 },
+    { domain: "TCG", game: "MTG", products: 80000, sealed: 900 },
+    { domain: "SPORTS", game: "BASEBALL", products: 5000, sealed: 10 },
+    { domain: "TCG", game: "UNKNOWN", products: 700, sealed: 0 },
   ],
-  retailers: [],
+  shelves: [
+    { game: "POKEMON", items: [makeItem({ id: "1", name: "Pikachu" }), makeItem({ id: "2", name: "Eevee" }), makeItem({ id: "3", name: "Mew" }), makeItem()] },
+    { game: "MTG", items: [makeItem({ id: "4", game: "MTG", name: "Sol Ring", setName: "Commander", number: "1", price: recorded(150, 96) })] },
+  ],
+  inStock: [makeItem({ id: "5", name: "Snorlax" })],
+  valuable: [makeItem({ id: "6", name: "Mewtwo Star", rarity: "Ultra Rare", price: recorded(579600, 90) })],
 };
 
 export function makeSuggestions(q: string): Suggestions {
@@ -130,18 +82,8 @@ export function makeSuggestions(q: string): Suggestions {
   const hits = pool.filter(p => p.text.toLowerCase().includes(lower));
   return {
     query: q,
-    normalizedQuery: lower,
     didYouMean: lower === "charzard" ? "Charizard" : null,
-    suggestions: (lower === "charzard" ? pool.slice(0, 2) : hits).map((p, i) => ({
-      text: p.text,
-      normalizedText: p.text.toLowerCase(),
-      sampleProductId: String(1000 + i),
-      collectibleDomain: "TCG",
-      game: p.game,
-      itemCount: p.itemCount,
-      matchType: "PREFIX",
-      similarity: 1,
-    })),
+    suggestions: lower === "charzard" ? pool.slice(0, 2) : hits,
   };
 }
 
@@ -149,6 +91,7 @@ const RETAILERS = {
   a: { id: "8", name: "Dapper Games", slug: "dapper-games" },
   b: { id: "181", name: "Dragon Egg Games", slug: "dragon-egg-games" },
   c: { id: "42", name: "Anubis Games", slug: "anubis-games-and-hobby" },
+  e: { id: "61", name: "Northside Cards", slug: "northside-cards" },
   d: { id: "55", name: "Baxter's Cards", slug: "baxters" },
 };
 
@@ -274,7 +217,7 @@ export function nmItemGroup(): OfferGroup {
     [
       makeOffer({ retailer: RETAILERS.b, itemPriceCents: 1999, hoursAgo: 60 }),
       makeOffer({
-        retailer: RETAILERS.b,
+        retailer: RETAILERS.e,
         itemPriceCents: 2500,
         inStock: false,
         eligibility: { eligibleForItemComparison: false, eligibleForDeliveredComparison: false, exclusionReasons: ["OUT_OF_STOCK", "UNKNOWN_SHIPPING"] },
@@ -344,46 +287,9 @@ export function allStaleGroup(): OfferGroup {
   return makeGroup(compat({ condition: "MP" }), [], [makeOffer({ condition: "MP", itemPriceCents: 900, hoursAgo: 72 })], "NONE");
 }
 
-export function makeOffersComparison(groups?: OfferGroup[]): OffersComparison {
-  const g = groups ?? [japaneseGradedGroup(), hpSingleRetailerGroup(), nmItemGroup(), lpDeliveredGroup(), allStaleGroup()];
+export function makeDetail(groups?: OfferGroup[], over: Partial<CatalogItem> = {}): ItemDetail {
   return {
-    card: makeCard(),
-    freshnessPolicyHours: 24,
-    summary: {
-      totalActiveCandidates: 12,
-      comparableGroupCount: g.length,
-      totalGroupCount: g.length,
-      availableOfferCount: g.reduce((n, x) => n + x.offers.length, 0),
-      deliveredComparableCount: 2,
-      excludedOfferCount: g.reduce((n, x) => n + x.excludedOffers.length, 0),
-      lowestItemPriceCents: 999,
-      lowestItemCurrency: "USD",
-      lowestDeliveredPriceCents: 4325,
-      lowestDeliveredCurrency: "USD",
-    },
-    groups: g,
-  };
-}
-
-export function makeCardDetail(over: Partial<CardSummary> = {}): CardDetail {
-  return {
-    ...makeCard(over),
-    variants: [
-      {
-        variantId: "201783",
-        productId: "152168",
-        language: "English",
-        finish: "Holofoil",
-        imageUrl: null,
-        activeOfferCount: 8,
-        inStockOfferCount: 6,
-        retailerCount: 4,
-        lowestInStockPriceCents: 1450,
-        lowestInStockCurrency: "USD",
-        priceByCurrency: [],
-        createdAt: iso(500),
-        updatedAt: iso(2),
-      },
-    ],
+    item: makeItem(over),
+    groups: groups ?? [japaneseGradedGroup(), hpSingleRetailerGroup(), nmItemGroup(), lpDeliveredGroup(), allStaleGroup()],
   };
 }
