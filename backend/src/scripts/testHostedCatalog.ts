@@ -9,9 +9,16 @@ import pg from "pg";
 import { COMPACT_TABLES_SQL } from "../catalog/compactSchema.js";
 import { CatalogBusyError, createStatementBudget } from "../catalog/database.js";
 import { encodePack } from "../catalog/offerPack.js";
-import { pickValuable, type CatalogItem } from "../catalog/repository.js";
+import type { CatalogItem } from "../catalog/repository.js";
 import { NORMALIZE_FUNCTION_SQL } from "../catalog/text.js";
 
+const url = process.env.TEST_DATABASE_URL;
+if (!url) throw new Error("TEST_DATABASE_URL is required");
+// The app reads its settings while loading, so they are set before anything that imports it.
+process.env.DATABASE_URL = url;
+process.env.PRICELENS_PUBLIC_CATALOG = "1";
+process.env.API_RATE_LIMIT_PER_MINUTE = "0";
+const { pickValuable } = await import("../catalog/repository.js");
 const passed = (s: string) => console.log(`ok  ${s}`);
 
 {
@@ -33,8 +40,6 @@ const passed = (s: string) => console.log(`ok  ${s}`);
   passed("high-value picks skip repeated placeholder prices and keep two per game");
 }
 
-const url = process.env.TEST_DATABASE_URL;
-if (!url) throw new Error("TEST_DATABASE_URL is required");
 const admin = new pg.Client({ connectionString: url });
 await admin.connect();
 assert.equal((await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'")).rowCount, 0, "TEST_DATABASE_URL must be empty");
@@ -56,9 +61,6 @@ for (const [id, name, cents] of [[1, "test alpha", 500], [2, "test beta", 9900]]
 await admin.query("CREATE TABLE suggestion AS SELECT name_norm, name, game, 1 AS items, 1 AS stores FROM item");
 await admin.query(`CREATE TABLE summary AS SELECT now() AS built_at, '{"products":2,"cards":0,"storeItems":2,"listings":2,"stores":1,"multiStoreCards":0,"comparableCards":0,"games":[]}'::jsonb AS data`);
 
-process.env.DATABASE_URL = url;
-process.env.PRICELENS_PUBLIC_CATALOG = "1";
-process.env.API_RATE_LIMIT_PER_MINUTE = "0";
 const { app } = await import("../app.js");
 const { db, shutdownCatalogPool } = await import("../catalog/database.js");
 const server = app.listen(0, "127.0.0.1");
