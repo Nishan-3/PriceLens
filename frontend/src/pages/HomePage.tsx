@@ -43,7 +43,8 @@ function Games({ summary }: { summary: CatalogSummary }) {
     ? pictured
     : [...new Set(summary.games.map(g => g.game))].filter(g => g !== "UNKNOWN").sort((a, b) => count(b) - count(a)).slice(0, 6).map(game => ({ game, items: [] }));
   const shown = new Set(featured.map(s => s.game));
-  const small = summary.products < SMALL_CATALOG;
+  // Cards without a price say nothing about how many games the stores really cover.
+  const small = (summary.priced ?? summary.products) < SMALL_CATALOG;
   const more = summary.games.filter(g => !shown.has(g.game) && (small || (g.game !== "UNKNOWN" && g.products >= 100)));
   return (
     <>

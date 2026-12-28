@@ -77,6 +77,8 @@ describe("homepage", () => {
   it("says how many cards have a price when most do not", async () => {
     renderApp("/", call => (call.path === "/api/catalog/summary" ? { data: { ...SUMMARY, priced: 1021 } } : defaultHandler(call)));
     expect((await screen.findByText("1,021")).closest("p")).toHaveTextContent("Look up 1,234,567 cards and sealed products. 1,021 have prices, from 123 stores.");
+    // Few prices means a small catalog: every game stays reachable, even "other cards".
+    expect(within(screen.getByRole("navigation", { name: "More games and sports" })).getByRole("link", { name: "Other cards" })).toBeInTheDocument();
   });
 
   it("links each game to its cards and lists the smaller games", async () => {
