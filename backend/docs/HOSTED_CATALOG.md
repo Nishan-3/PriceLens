@@ -1,6 +1,6 @@
 # Hosted catalog: deployment
 
-Status 2026-12-23: built and rehearsed locally on PostgreSQL 17. **Nothing is deployed.**
+Live since Dec 28, 2026: https://pricelens-beta.onrender.com, API https://pricelens-beta-api.onrender.com.
 
 | Part | Host | Free limits |
 |---|---|---|
@@ -9,9 +9,10 @@ Status 2026-12-23: built and rehearsed locally on PostgreSQL 17. **Nothing is de
 | Database | Prisma Postgres Free | 2 GB and 200,000 statements a month per workspace, PostgreSQL 17, no card |
 
 ## What it contains
-Every eligible product of the four stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`): 585 products and 585 offers on Dec 23, 2026, about 10 MB. No minimum price is applied. **No product is sold by two of these stores, so there are no comparisons**, and the site does not offer comparison controls until there are. Store photos are not published.
+- Every eligible product of the four stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`), with prices. **No product is sold by two of these stores, so there are no comparisons**, and the site offers no comparison controls until there are. Store photos are not published.
+- Magic and Pokémon card lists from MTGJSON and TCGdex (MIT License, `frontend/public/licenses.txt`): names, sets, numbers and rarity only. These cards carry no price, say so, and rank after every priced product.
 
-The most valuable products lead the homepage and the default order of the product list.
+About 127,000 products and 95 MB on Dec 28, 2026.
 
 ## Set up
 Both accounts are free. If either asks for a card, stop.
@@ -30,8 +31,8 @@ Both accounts are free. If either asks for a card, stop.
 2. Create a second credential for the database in Prisma and paste its direct connection string as `DATABASE_URL`, so it can be revoked on its own.
 3. Apply. If Render gave a host another name, change `API_ALLOWED_ORIGINS`, `VITE_API_BASE_URL` and the Content-Security-Policy in `render.yaml`, push, and sync the Blueprint by hand.
 4. Run `npm run hosted:check -- <API URL> <website URL>`. All checks must pass before the link is shared.
-   - "Rate limit ignores invented addresses" fails: lower `TRUST_PROXY_HOPS` to 0.
-   - It passes, but two people on different networks share one allowance: raise it by 1 and check again.
+   - "Rate limit counts each visitor once" fails and the counts jump between several values: visitors are grouped under proxy addresses; raise `TRUST_PROXY_HOPS` by 1.
+   - It fails and requests with an invented address start again at the full allowance: lower it by 1.
 
 ## Read-only access
 Prisma has no read-only logins, so the API's password could change data if it leaked. Safeguards:

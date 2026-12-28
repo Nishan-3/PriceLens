@@ -56,6 +56,8 @@ export interface Suggestions {
 export interface CatalogSummary {
   builtAt: string;
   products: number;
+  /** Products with at least one store offer; absent in older builds. */
+  priced?: number;
   cards: number;
   storeItems: number;
   listings: number;

@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
+import { isBeta } from "../api/client";
 import { useItem } from "../api/queries";
 import type { CatalogItem, OfferGroup } from "../api/types";
 import { cleanSetName } from "../components/ProductCard";
@@ -18,7 +19,7 @@ const ID_PATTERN = /^s?[1-9]\d{0,17}$/;
 const NOT_A_VALUE = new Set(["none", "unspecified", "unknown", "n/a"]);
 
 function facts(item: CatalogItem): string {
-  return [cleanSetName(item), item.number ? `No. ${item.number}` : null, item.rarity, item.category === "SEALED" ? "Sealed" : null, item.isPromo ? "Promo" : null]
+  return [cleanSetName(item), item.number ? `No. ${item.number}` : null, item.rarity, item.artwork, item.category === "SEALED" ? "Sealed" : null, item.isPromo ? "Promo" : null]
     .filter((v, i, all): v is string => Boolean(v) && !NOT_A_VALUE.has(v!.toLowerCase()) && all.indexOf(v) === i)
     .join(" · ");
 }
@@ -112,6 +113,7 @@ function CardView({ id }: { id: string }) {
             </>
           ) : (
             <EmptyState title="No store lists this card right now">
+              {!item.price && isBeta() && <p>PriceLens covers only a few stores so far, so this card has no price yet.</p>}
               {item.price && (
                 <p>
                   Last recorded price: {formatCents(item.price.cents, item.price.currency)} on {formatRecorded(item.price.observedAt)}.

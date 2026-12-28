@@ -57,7 +57,7 @@ export function ProductCard({ item, eagerImage = false }: { item: CatalogItem; e
               </span>
             </>
           ) : (
-            <span className={styles.status}>No longer listed</span>
+            <span className={styles.status}>No store price</span>
           )}
         </span>
       </Link>

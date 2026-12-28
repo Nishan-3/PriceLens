@@ -39,9 +39,11 @@ for (const path of ["/api/cards", "/api/products"]) check(`${path} is not served
 const limit = Number(first.headers.get("ratelimit-limit"));
 check("Rate limit is on", limit > 0 && limit <= 300, `${limit}/min`);
 // Invented client addresses must not get a fresh allowance.
+// Every request, whatever address it claims, must be counted against this computer alone.
 const left: number[] = [];
-for (let i = 1; i <= 4; i++) left.push(Number((await get(`${api}/api/catalog/summary`, { "X-Forwarded-For": `203.0.113.${i}` })).headers.get("ratelimit-remaining")));
-check("Rate limit ignores invented addresses", left.some((n, i) => i > 0 && n < left[i - 1]!), `remaining ${left.join(", ")}`);
+if (60 - new Date().getSeconds() < 15) await new Promise(done => setTimeout(done, 15_000));
+for (let i = 1; i <= 8; i++) left.push(Number((await get(`${api}/api/catalog/summary`, { Connection: "close", ...(i % 2 ? { "X-Forwarded-For": `203.0.113.${i}` } : {}) })).headers.get("ratelimit-remaining")));
+check("Rate limit counts each visitor once, and ignores invented addresses", left.every((n, i) => i === 0 || n === left[i - 1]! - 1), `remaining ${left.join(", ")}`);
 
 const { data: summary } = await read<Summary>("/summary");
 const { data: items, pagination } = (await first.json()) as { data: Item[]; pagination: { total: number } };

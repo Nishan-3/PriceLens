@@ -24,6 +24,12 @@ function Footer() {
           Prices are recorded from independent card stores and can change. The store's checkout has the final price, shipping
           and stock.
         </p>
+        {isBeta() && (
+          <p>
+            Magic card list from MTGJSON and Pokémon card list from TCGdex, both under the MIT License (<a href="/licenses.txt">licenses</a>). PriceLens is an
+            independent project, not affiliated with or endorsed by any store, game publisher or card manufacturer.
+          </p>
+        )}
         <p className={styles.copy}>© {new Date().getFullYear()} PriceLens</p>
       </div>
     </footer>
@@ -49,8 +55,8 @@ export function Layout() {
       )}
       {isBeta() && (
         <aside className={styles.mockBanner} aria-label="Beta notice">
-          Beta: a small catalog from a few US stores, not a full price comparison. Prices are recorded about once a day, and the
-          first load can take a minute.
+          Beta: prices come from a few US stores, so most cards have no price yet and this is not a full price comparison. Prices
+          are recorded about once a day, and the first load can take a minute.
         </aside>
       )}
       <header className={styles.header}>

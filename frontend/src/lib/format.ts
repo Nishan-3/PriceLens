@@ -17,6 +17,9 @@ const GAME_LABELS: Record<string, string> = {
   CARDFIGHT_VANGUARD: "Cardfight!! Vanguard",
   FINAL_FANTASY_TCG: "Final Fantasy TCG",
   UFC: "UFC",
+  HAIKYU: "Haikyu!!",
+  MY_LITTLE_PONY: "My Little Pony",
+  HOLOLIVE: "hololive",
   UNKNOWN: "Other cards",
 };
 

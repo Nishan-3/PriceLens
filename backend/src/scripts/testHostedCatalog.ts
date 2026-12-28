@@ -89,6 +89,14 @@ try {
   assert.equal(detail.groups[0].offers[0].productUrl, "https://store.example/products/p1");
   passed("search, filters, suggestions and product pages work, with the most valuable product first");
 
+  await admin.query(`INSERT INTO product (id, offers, stores, comparable_stores, now_stores, name_len, set_len, promo, domain, game, category, name, search_text)
+    VALUES (1000000001, 0, 0, 0, 0, 4, 0, false, 'TCG', 'POKEMON', 'SINGLE', 'test', ' test')`);
+  const mixed = (await get("/api/catalog/search?q=test")).body.data;
+  assert.deepEqual(mixed.map((i: CatalogItem) => [i.id, i.price?.cents ?? null]), [["s2", 9900], ["s1", 500], ["1000000001", null]]);
+  assert.deepEqual((await get("/api/catalog/items/1000000001")).body.data.groups, []);
+  await admin.query("DELETE FROM product WHERE id > 0");
+  passed("a card without a store price is findable, says so, and ranks after priced ones");
+
   for (const path of ["/api/cards", "/api/products", "/api/cards/stats"]) assert.equal((await get(path)).status, 404);
   assert.equal((await get("/ready")).status, 200);
   await assert.rejects(db().query("DELETE FROM product"), /read-only transaction/);

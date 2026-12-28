@@ -202,7 +202,8 @@ export async function searchCatalog(query: CatalogSearchQuery): Promise<CatalogP
   else if (sort === "name_asc") order = "i.name_norm, i.id DESC";
   else if (sort === "relevance" && text) {
     const t = add(text);
-    order = `CASE WHEN i.name_norm = ${t} THEN 0 WHEN starts_with(i.name_norm, ${t} || ' ') THEN 1 WHEN strpos(' ' || i.name_norm, ' ' || ${t}) > 0 THEN 2 ELSE 3 END,
+    // Cards nobody has a price for come after every match that has one.
+    order = `(${p}.show_cents IS NULL), CASE WHEN i.name_norm = ${t} THEN 0 WHEN starts_with(i.name_norm, ${t} || ' ') THEN 1 WHEN strpos(' ' || i.name_norm, ' ' || ${t}) > 0 THEN 2 ELSE 3 END,
       (i.id > 0) DESC, ${popular}`;
   } else order = popular;
 
@@ -293,6 +294,8 @@ export async function suggestCatalog(query: CatalogSuggestQuery): Promise<Catalo
 export interface CatalogSummary {
   builtAt: string;
   products: number;
+  /** Products with at least one store offer; absent in older builds. */
+  priced?: number;
   cards: number;
   storeItems: number;
   listings: number;

@@ -62,3 +62,13 @@ export function splitGameAlias(normalized: string): { game: string | null; rest:
 export const NON_CARD_TITLE = String.raw`\m(paint|paints|sleeves|playmat|play mat|deck box|toploaders?|binder|dice|miniatures?|t-shirt|hoodie|plush|funko|jigsaw|board game)\M`;
 /** Paid slots in a live pack opening, not a card or a sealed product. Must not match "Fast Break" or "BREAK" cards. */
 export const BREAK_SLOT_TITLE = String.raw`\m(case|box) (random team )?break\M|\mbox (foot|base|basket)ball break\M|\mbreak #0\d{3,}|\mpick your team\M`;
+
+/** "Name (RARITY) – CODE – Set": a single card a store lists under a game the classifier does not know. */
+export const CODED_SINGLE_TITLE = String.raw`\([^)]+\) – ※?[A-Za-z]{1,4}[0-9]{0,2}-[A-Z]*[0-9]{2,3}(-[0-9]{3})? – `;
+/** Games recognised by their own set codes or name, for listings the classifier left unnamed. */
+export const GAMES_BY_CODE: readonly (readonly [string, string])[] = [
+  ["HAIKYU", String.raw`– ※?HV-[PD][0-9]{2}-[0-9]{3}`],
+  ["MY_LITTLE_PONY", String.raw`– Discord!!!$|My Little Pony`],
+  ["NEOPETS", String.raw`– ※?TVW-[0-9]{3}|Neopets`],
+  ["HOLOLIVE", String.raw`– ※?h(BP|SD)[0-9]{2}-|\[hBP[0-9]{2}\]|\mhololive\M`],
+];

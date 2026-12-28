@@ -27,6 +27,7 @@ describe("hosted beta build", () => {
     expect(await screen.findByRole("complementary", { name: "Beta notice" })).toBeInTheDocument();
     expect((await screen.findAllByRole("article")).length).toBeGreaterThan(0);
     expect(screen.queryByText("No image")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "licenses" })).toHaveAttribute("href", "/licenses.txt");
   });
 });
 
@@ -71,6 +72,11 @@ describe("homepage", () => {
     renderApp("/", defaultHandler);
     expect(await screen.findByText("1,234,567")).toBeInTheDocument();
     expect(screen.getByText("123").closest("p")).toHaveTextContent("1,234,567 cards and sealed products from 123 stores");
+  });
+
+  it("says how many cards have a price when most do not", async () => {
+    renderApp("/", call => (call.path === "/api/catalog/summary" ? { data: { ...SUMMARY, priced: 1021 } } : defaultHandler(call)));
+    expect((await screen.findByText("1,021")).closest("p")).toHaveTextContent("Look up 1,234,567 cards and sealed products. 1,021 have prices, from 123 stores.");
   });
 
   it("links each game to its cards and lists the smaller games", async () => {
@@ -179,7 +185,7 @@ describe("search results", () => {
     expect(within(current!).getByRole("link")).toHaveAttribute("href", "/cards/152168");
     expect(past).toHaveTextContent(/\$0\.25.*Seen \w{3} \d+.*3 stores/);
     expect(past).not.toHaveTextContent(/in stock/i);
-    expect(none).toHaveTextContent("No longer listed");
+    expect(none).toHaveTextContent("No store price");
     expect(none).not.toHaveTextContent("$");
     expect(storeItem).toHaveTextContent(/Dapper Games.*1 store/);
     expect(within(storeItem!).getByRole("link")).toHaveAttribute("href", "/cards/s501");

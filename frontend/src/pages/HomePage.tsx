@@ -118,7 +118,12 @@ export default function HomePage() {
           <SearchBox size="hero" />
         </div>
         <p className={`num ${styles.counts}`} aria-live="polite">
-          {s ? (
+          {s && s.priced !== undefined && s.priced < s.products ? (
+            <>
+              Look up <strong>{formatCount(s.products)}</strong> cards and sealed products. <strong>{formatCount(s.priced)}</strong> have prices, from{" "}
+              <strong>{formatCount(s.stores)}</strong> stores.
+            </>
+          ) : s ? (
             <>
               <strong>{formatCount(s.products)}</strong> cards and sealed products from <strong>{formatCount(s.stores)}</strong> stores
             </>

@@ -1,7 +1,17 @@
 {
-  "version": 2,
+  "version": 3,
   "note": "Order in which products enter a compact catalog. Lower bands enter first; the list is cut where the size target is reached.",
   "storage": { "planBytes": 2000000000, "reserveBytes": 500000000, "minimumBytes": 1450000000, "targetBytes": 1475000000, "maximumBytes": 1500000000 },
+  "selection": { "preset": "premium", "games": [], "excludeGames": [] },
+  "presets": {
+    "premium": "Highest price band first; comparable, sealed, sports, graded, vintage and rare products move up.",
+    "comparison": "Products with the most stores selling the same printing and condition first, then premium order.",
+    "broad": "The best product of every game, then the second of every game, and so on."
+  },
+  "openSources": {
+    "mtgjson": { "enabled": true, "game": "MTG", "license": "MIT", "url": "https://mtgjson.com" },
+    "tcgdex": { "enabled": true, "game": "POKEMON", "license": "MIT", "url": "https://github.com/tcgdex/cards-database" }
+  },
   "bandFloorsCents": [2500, 1000, 500, 200, 100, 0],
   "boosts": { "comparable": 1, "sealed": 1, "sports": 1, "graded": 1, "vintage": 1, "rare": 1 },
   "vintageUntilYear": 2003,
