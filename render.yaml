@@ -31,10 +31,10 @@ services:
         value: https://pricelens-beta.onrender.com
       - key: API_RATE_LIMIT_PER_MINUTE
         value: "120"
-      # Cloudflare and Render's own balancer. With 1, live visitors shared the balancer's allowance (Dec 28, 2026).
+      # Cloudflare and two Render balancers. With 1 or 2, live visitors were counted under proxy addresses (Dec 28, 2026).
       # Confirm with `npm run hosted:check` after changing it.
       - key: TRUST_PROXY_HOPS
-        value: "2"
+        value: "3"
 
   - type: web
     name: pricelens-beta
