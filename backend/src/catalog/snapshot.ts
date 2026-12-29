@@ -26,10 +26,10 @@ export interface CardIdentity {
 
 /** Reasons that say "not buyable right now", as opposed to "this is a different card". */
 export const NOT_IDENTITY = new Set<OfferEligibilityReason>([
-  "STALE_OBSERVATION", "MISSING_PRICE", "OUT_OF_STOCK", "UNKNOWN_AVAILABILITY", "UNKNOWN_SHIPPING", "UNSAFE_TOTAL", "UNKNOWN_CONDITION", "MISSING_GRADE",
+  "STALE_OBSERVATION", "MISSING_PRICE", "OUT_OF_STOCK", "UNKNOWN_AVAILABILITY", "UNKNOWN_SHIPPING", "UNSAFE_TOTAL", "UNKNOWN_CONDITION", "MISSING_GRADE", "MISSING_FINISH",
 ]);
 
-function summary(card: CardIdentity): CardSummaryRecord {
+export function cardSummary(card: CardIdentity): CardSummaryRecord {
   return {
     id: card.id, collectibleDomain: card.domain as CardSummaryRecord["collectibleDomain"], game: card.game, category: card.category as CardSummaryRecord["category"],
     name: card.name, setCode: card.setCode, setName: card.setName, collectorNumber: card.number, rarity: card.rarity, series: null, edition: card.edition,
@@ -42,7 +42,7 @@ function summary(card: CardIdentity): CardSummaryRecord {
 /** Comparison groups, without offers whose own title, set or number names a different card. */
 export function identityGroups(card: CardIdentity, candidates: readonly CardOfferCandidateRow[]): ComparisonGroupView[] {
   const query = { market: "ALL" as const, includeIneligible: true, includeUnavailable: true };
-  return buildCardOffersComparison(summary(card), candidates, query as Parameters<typeof buildCardOffersComparison>[2]).groups
+  return buildCardOffersComparison(cardSummary(card), candidates, query as Parameters<typeof buildCardOffersComparison>[2]).groups
     .map(g => ({ ...g, excludedOffers: g.excludedOffers.filter(o => o.eligibility.exclusionReasons.every(r => NOT_IDENTITY.has(r))) }))
     .filter(g => g.offers.length + g.excludedOffers.length > 0);
 }

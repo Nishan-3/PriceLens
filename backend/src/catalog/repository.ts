@@ -1,8 +1,6 @@
 import { pool as masterPool } from "../config/database.js";
-import { findCardOfferCandidates } from "../repositories/cardRepository.js";
 import type { CardOfferCandidateRow } from "../repositories/cardRepository.js";
 import {
-  buildCardOffersComparison,
   toOfferView,
   type ComparableOfferView,
   type ComparisonGroupView,
@@ -12,7 +10,8 @@ import { publicCatalog, snapshotMode } from "./config.js";
 import { db } from "./database.js";
 import { BUCKETS, COND_STORES } from "./offerPack.js";
 import type { CatalogSearchQuery, CatalogSuggestQuery } from "./schema.js";
-import { CATALOG_VERSION, dictionaries, identityGroups, NOT_IDENTITY, unpackCandidates } from "./snapshot.js";
+import { CARD_OFFERS_SQL, comparableOffers, withSpread, type CatalogGroupView, type OfferRow } from "./offers.js";
+import { CATALOG_VERSION, dictionaries, identityGroups, unpackCandidates } from "./snapshot.js";
 import { likeEscape, normalizeSearchText, splitGameAlias } from "./text.js";
 
 export interface CatalogPrice {
@@ -146,10 +145,52 @@ async function knownTotal(q: CatalogSearchQuery): Promise<number | null> {
 
 export interface CatalogPage {
   items: CatalogItem[];
+  /** Set when nothing matched what was typed and these are the results for a corrected spelling. */
+  corrected: string | null;
   pagination: { page: number; limit: number; total: number; totalPages: number };
 }
 
+/** Letters changed, added, removed or swapped between two short texts; stops counting at 3. */
+export function slips(a: string, b: string): number {
+  if (Math.abs(a.length - b.length) > 2) return 3;
+  let before: number[] = [];
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + Number(a[i - 1] !== b[j - 1]));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) next[j] = Math.min(next[j]!, before[j - 2]! + 1);
+    }
+    before = row;
+    row = next;
+  }
+  return Math.min(3, row[b.length]!);
+}
+
+/** The known product name closest to a search that found nothing. Words with digits are kept as typed. */
+async function correctSpelling(text: string, game: string | undefined): Promise<string | null> {
+  const words = text.split(" ");
+  const letters = words.filter(w => !/\d/.test(w)).join(" ");
+  if (letters.length < 4) return null;
+  const allowed = letters.length < 8 ? 1 : 2;
+  const rows = publicCatalog() ? await closeNamesFromMemory(letters, game, allowed) : (await db().query<{ name_norm: string }>(
+    `SELECT name_norm FROM suggestion WHERE (' ' || name_norm) % $1 AND ($2::text IS NULL OR game = $2)
+     ORDER BY similarity(name_norm, $1) DESC, stores DESC, name_norm LIMIT 25`, [letters, game ?? null])).rows;
+  const best = rows.map(r => ({ name: r.name_norm, off: slips(letters, r.name_norm) })).filter(r => r.off > 0 && r.off <= allowed).sort((a, b) => a.off - b.off)[0];
+  return best ? [best.name, ...words.filter(w => /\d/.test(w))].join(" ") : null;
+}
+
 export async function searchCatalog(query: CatalogSearchQuery): Promise<CatalogPage> {
+  const found = await searchExactly(query);
+  if (found.pagination.total > 0 || !query.q) return { ...found, corrected: null };
+  const alias = query.game ? { game: query.game, rest: normalizeSearchText(query.q) } : splitGameAlias(normalizeSearchText(query.q));
+  const corrected = await correctSpelling(alias.rest, alias.game ?? undefined);
+  if (!corrected) return { ...found, corrected: null };
+  const second = await searchExactly({ ...query, q: corrected, ...(alias.game ? { game: alias.game } : {}) });
+  return second.pagination.total > 0 ? { ...second, corrected } : { ...found, corrected: null };
+}
+
+async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPage, "corrected">> {
   const params: unknown[] = [];
   const add = (v: unknown) => `$${params.push(v)}`;
   const where: string[] = [];
@@ -174,7 +215,8 @@ export async function searchCatalog(query: CatalogSearchQuery): Promise<CatalogP
       text = alias.rest;
     }
   }
-  for (const token of text.split(" ").filter(Boolean).slice(0, 8)) where.push(`i.search_text LIKE ${add(`% ${likeEscape(token)}%`)}`);
+  const tokens = text.split(" ").filter(Boolean).slice(0, 8);
+  for (const token of tokens) where.push(`i.search_text LIKE ${add(`% ${likeEscape(token)}%`)}`);
   // Punctuation-only input matches nothing rather than everything.
   if (query.q && !text && !game) where.push("FALSE");
   if (game) where.push(`i.game = ${add(game)}`);
@@ -214,8 +256,12 @@ export async function searchCatalog(query: CatalogSearchQuery): Promise<CatalogP
   else if (sort === "name_asc") order = "i.name_norm, i.id DESC";
   else if (sort === "relevance" && text) {
     const t = add(text);
-    // Cards nobody has a price for come after every match that has one.
-    order = `(${p}.show_cents IS NULL), CASE WHEN i.name_norm = ${t} THEN 0 WHEN starts_with(i.name_norm, ${t} || ' ') THEN 1 WHEN strpos(' ' || i.name_norm, ' ' || ${t}) > 0 THEN 2 ELSE 3 END,
+    const typed = add(normalizeSearchText(query.q!));
+    // Whole words before beginnings of words ("mew" before "mewtwo", 4/102 before 4/1020), then priced cards, then the
+    // closest name. A name followed by a number or set ("charizard ex 6/165") counts as that name.
+    const whole = tokens.map(w => `(strpos(i.search_text || ' ', ${add(` ${w} `)}) > 0)::int`).join(" + ");
+    order = `(${whole}) DESC, (${p}.show_cents IS NULL), CASE WHEN i.name_norm IN (${t}, ${typed}) THEN 0 WHEN starts_with(${t} || ' ', i.name_norm || ' ') THEN 1 WHEN starts_with(i.name_norm, ${t} || ' ') THEN 2
+        WHEN strpos(' ' || i.name_norm, ' ' || ${t}) > 0 THEN 3 ELSE 4 END,
       (i.id > 0) DESC, ${popular}`;
   } else order = popular;
 
@@ -291,6 +337,18 @@ function names(): Promise<NameRow[]> {
   return nameList;
 }
 
+/** The same correction without a database statement, which the hosted plan counts. Most names are ruled out by length and first letter. */
+async function closeNamesFromMemory(text: string, game: string | undefined, allowed: number): Promise<{ name_norm: string }[]> {
+  const close: { name_norm: string }[] = [];
+  for (const row of await names()) {
+    const n = row.name_norm; // starts with a space
+    if (Math.abs(n.length - 1 - text.length) > allowed || (n[1] !== text[0] && n[2] !== text[1]) || (game && row.game !== game)) continue;
+    const name = n.slice(1);
+    if (slips(text, name) <= allowed) close.push({ name_norm: name });
+  }
+  return close;
+}
+
 /** Same matches and order as the SQL below, without a statement: exact name, then names starting with the text, then the rest. */
 async function suggestFromMemory(text: string, game: string | null, limit: number): Promise<NameRow[]> {
   const tokens = text.split(" ").slice(0, 8).map(t => ` ${t}`);
@@ -316,12 +374,14 @@ export async function suggestCatalog(query: CatalogSuggestQuery): Promise<Catalo
   const map = (rows: Row[]) => rows.map(r => ({ text: r.name, game: r.game, itemCount: r.items }));
 
   const tokens = text.split(" ").slice(0, 8).map(t => `% ${likeEscape(t)}%`);
+  // One test per word: LIKE ALL (array) cannot use the trigram index and read every name.
+  const words = tokens.map((_, i) => `' ' || name_norm LIKE $${i + 4}`).join(" AND ");
   const { rows } = publicCatalog() ? { rows: await suggestFromMemory(text, game, query.limit) } : await db().query<Row>(
     `SELECT name, game, items FROM suggestion
-     WHERE ' ' || name_norm LIKE ALL ($1) AND ($2::text IS NULL OR game = $2)
-     ORDER BY (name_norm = $3) DESC, starts_with(name_norm, $3) DESC, stores DESC, items DESC, length(name_norm), name_norm, game
-     LIMIT $4`,
-    [tokens, game, text, query.limit],
+     WHERE ($1::text IS NULL OR game = $1) AND ${words}
+     ORDER BY (name_norm = $2) DESC, starts_with(name_norm, $2) DESC, stores DESC, items DESC, length(name_norm), name_norm, game
+     LIMIT $3`,
+    [game, text, query.limit, ...tokens],
   );
   if (rows.length || text.length < 4) return { ...empty, suggestions: map(rows) };
 
@@ -432,30 +492,25 @@ async function loadSummary(): Promise<CatalogSummary> {
 
 export interface CatalogDetail {
   item: CatalogItem;
-  groups: ComparisonGroupView[];
+  groups: CatalogGroupView[];
 }
 
 /** Index row for identity and counts; every offer is read live from the master database. */
 export async function catalogDetail(id: string): Promise<CatalogDetail | null> {
   if (snapshotMode()) return snapshotDetail(id);
-  const { rows } = await db().query<ItemRow & { listing_ids: string[] | null }>(
-    `SELECT ${ITEM_COLUMNS}, ${priceColumns("i")}, i.listing_ids::text[] FROM item i LEFT JOIN store s ON s.id = i.retailer_id WHERE i.id = $1::bigint`,
-    [indexId(id)],
-  );
+  const { rows } = await db().query<ItemRow & { listing_ids: string[] | null; product_ids: string[] }>({
+    name: "catalog-detail",
+    // A link to an entry that was merged into another card opens that card.
+    text: `SELECT ${ITEM_COLUMNS}, ${priceColumns("i")}, i.listing_ids::text[], COALESCE(i.product_ids, ARRAY[i.id])::text[] AS product_ids FROM item i LEFT JOIN store s ON s.id = i.retailer_id
+      WHERE i.id = COALESCE((SELECT item_id FROM item_alias WHERE id = $1::bigint), $1::bigint)`,
+  }, [indexId(id)]);
   const row = rows[0];
   if (!row) return null;
   const item = toItem(row);
-  if (item.kind === "STORE_ITEM") return { item, groups: await storeItemGroups(row.listing_ids ?? []) };
-
-  const market = "ALL" as const;
-  const found = await findCardOfferCandidates(id, { market, includeIneligible: true, includeUnavailable: true });
-  if (!found) return { item, groups: [] };
-  const comparison = buildCardOffersComparison(found.card, found.candidates, { market, includeIneligible: true, includeUnavailable: true });
-  // Offers whose identity does not match this card are withheld, not shown as history of it.
-  const groups = comparison.groups
-    .map(g => ({ ...g, excludedOffers: g.excludedOffers.filter(o => o.eligibility.exclusionReasons.every(r => NOT_IDENTITY.has(r))) }))
-    .filter(g => g.offers.length + g.excludedOffers.length > 0);
-  return { item: { ...item, imageUrl: item.imageUrl ?? found.card.imageUrl }, groups };
+  if (item.kind === "STORE_ITEM") return { item, groups: withSpread(await storeItemGroups(row.listing_ids ?? [])) };
+  const offers = await masterPool.query<OfferRow>({ name: "card-offers", text: CARD_OFFERS_SQL }, [row.product_ids, row.listing_ids ?? []]);
+  const image = item.imageUrl ?? offers.rows.find(o => o.imageUrl)?.imageUrl ?? null;
+  return { item: { ...item, imageUrl: image }, groups: withSpread(comparableOffers(identity(row), row.promo, offers.rows)) };
 }
 
 async function snapshotDetail(id: string): Promise<CatalogDetail | null> {
@@ -468,7 +523,7 @@ async function snapshotDetail(id: string): Promise<CatalogDetail | null> {
   const item = toItem(row);
   if (!row.pack) return { item, groups: [] };
   const candidates = unpackCandidates(identity(row), row.promo, row.pack, await dictionaries(db(), row.version));
-  return { item, groups: item.kind === "STORE_ITEM" ? groupStoreOffers(candidates) : identityGroups(identity(row), candidates) };
+  return { item, groups: withSpread(item.kind === "STORE_ITEM" ? groupStoreOffers(candidates) : identityGroups(identity(row), candidates)) };
 }
 
 /** One store's own listing: grouped by exact finish, condition and grade, and never ranked against other stores. */

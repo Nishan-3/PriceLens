@@ -1,11 +1,10 @@
-import { lazy } from "react";
 import { createBrowserRouter, RouterProvider, type RouteObject } from "react-router-dom";
 import { Layout } from "./components/Layout";
-
-const HomePage = lazy(() => import("./pages/HomePage"));
-const SearchPage = lazy(() => import("./pages/SearchPage"));
-const CardPage = lazy(() => import("./pages/CardPage"));
-const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
+// Loaded with the app: together they are about 13 KB, and a lazily loaded page is held back 300 ms by React behind its placeholder.
+import HomePage from "./pages/HomePage";
+import SearchPage from "./pages/SearchPage";
+import CardPage from "./pages/CardPage";
+import NotFoundPage from "./pages/NotFoundPage";
 
 export const routes: RouteObject[] = [
   {

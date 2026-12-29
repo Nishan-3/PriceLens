@@ -46,6 +46,7 @@ export function useSummary() {
 }
 
 export interface SearchResult {
+  corrected?: string;
   items: CatalogItem[];
   pagination: Pagination;
 }
@@ -55,12 +56,13 @@ export async function fetchSearch(s: SearchState, signal?: AbortSignal, limit?: 
   return {
     items: res.data,
     pagination: res.pagination ?? { page: 1, limit: res.data.length, total: res.data.length, totalPages: 1 },
+    ...(res.corrected && { corrected: res.corrected }),
   };
 }
 
 async function savedSearch(s: SearchState, limit = PAGE_SIZE): Promise<SearchResult | null> {
   const found = (await savedCatalog()).search(s, limit);
-  return found && { items: found.items, pagination: { page: s.page ?? 1, limit, total: found.total, totalPages: Math.ceil(found.total / limit) } };
+  return found && { items: found.items, pagination: { page: s.page ?? 1, limit, total: found.total, totalPages: Math.ceil(found.total / limit) }, ...(found.corrected && { corrected: found.corrected }) };
 }
 
 const searchKey = (s: SearchState, limit?: number) => ["search", toApiParams(s, limit)] as const;

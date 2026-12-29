@@ -27,6 +27,8 @@ export type QueryParams = Record<string, QueryValue>;
 
 export interface ApiResult<T> {
   data: T;
+  /** Search only: the spelling these results are for, when what was typed matched nothing. */
+  corrected?: string;
   pagination?: Pagination;
 }
 
@@ -93,7 +95,7 @@ export async function apiGet<T>(path: string, params: QueryParams = {}, signal?:
     signal?.removeEventListener("abort", onAbort);
   }
 
-  type Envelope = { success?: boolean; data?: T; pagination?: Pagination; message?: string };
+  type Envelope = { success?: boolean; data?: T; pagination?: Pagination; corrected?: string | null; message?: string };
   let body: Envelope | null = null;
   try {
     body = (await res.json()) as Envelope;
@@ -106,5 +108,5 @@ export async function apiGet<T>(path: string, params: QueryParams = {}, signal?:
     if (!body && res.ok) throw new ApiError("parse", res.status, "The API returned an unreadable response.");
     throw new ApiError("http", res.status, body?.message ?? `Request failed (HTTP ${res.status}).`, retryAfter);
   }
-  return body.pagination ? { data: body.data as T, pagination: body.pagination } : { data: body.data as T };
+  return { data: body.data as T, ...(body.pagination && { pagination: body.pagination }), ...(body.corrected && { corrected: body.corrected }) };
 }

@@ -148,7 +148,7 @@ function buildCompatibilityKey(row: CardOfferCandidateRow): string {
   ]);
 }
 
-function toTcgOffer(row: CardOfferCandidateRow, fallbackTitle?: string): TcgOffer {
+export function toTcgOffer(row: CardOfferCandidateRow, fallbackTitle?: string): TcgOffer {
   const condition = row.isGraded
     ? null
     : (row.cardCondition as TcgOffer["condition"]) ?? "UNKNOWN";
@@ -204,7 +204,7 @@ function toTcgOffer(row: CardOfferCandidateRow, fallbackTitle?: string): TcgOffe
   };
 }
 
-function buildCanonicalReferenceOffer(card: CardSummaryRecord, sample: CardOfferCandidateRow): TcgOffer {
+export function buildCanonicalReferenceOffer(card: CardSummaryRecord, sample: CardOfferCandidateRow): TcgOffer {
   const base = toTcgOffer(sample, card.category === "SEALED" ? card.name : sample.title);
   return {
     ...base,

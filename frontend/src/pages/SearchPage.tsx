@@ -109,7 +109,7 @@ export default function SearchPage() {
           <h1 id="results-title" className={styles.title} ref={resultsRef} tabIndex={-1}>
             {state.q && data ? (
               <>
-                <span className="num">{formatCount(total)}</span> {resultsWord} for “{state.q}”
+                <span className="num">{formatCount(total)}</span> {resultsWord} for “{data.corrected ?? state.q}”
               </>
             ) : (
               heading(state)
@@ -118,6 +118,7 @@ export default function SearchPage() {
           <p className={styles.count} aria-live="polite">
             {data ? (
               <>
+                {data.corrected && <>Nothing matched “{state.q}”. </>}
                 {!state.q && (
                   <>
                     <span className="num">{formatCount(total)}</span> {resultsWord} ·{" "}

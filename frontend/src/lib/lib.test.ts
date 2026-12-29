@@ -280,6 +280,9 @@ describe("saved catalog", () => {
     expect(catalog.search({ q: "lotus" }, 10)!.items.map(i => i.id)).toEqual(["s7", "1000000009", "1000000005"]);
     expect(catalog.search({ q: "mtg black lot alpha" }, 10)!.items.map(i => i.name)).toEqual(["Black Lotus"]);
     expect(catalog.search({ q: "otus" }, 10)!.total).toBe(0);
+    expect(catalog.search({ q: "blakc lotus" }, 10)).toMatchObject({ corrected: "black lotus", total: 1 });
+    expect(catalog.search({ q: "black lotus" }, 10)!.corrected).toBeUndefined();
+    expect(catalog.search({ q: "zzzzzz" }, 10)).toMatchObject({ total: 0 });
     expect(catalog.search({ inStock: true }, 10)!.total).toBe(1);
     expect(catalog.search({ condition: "NM" }, 10)).toBeNull();
     expect(catalog.item("1000000005")).toMatchObject({ item: { name: "Black Lotus", setCode: "LEA", price: null }, groups: [] });

@@ -1,4 +1,3 @@
-import { Suspense } from "react";
 import { Link, Outlet, useLocation, useSearchParams } from "react-router-dom";
 import { MOCK_MODE, isBeta } from "../api/client";
 import { useSavedCopy } from "../api/saved";
@@ -6,7 +5,6 @@ import { formatRecorded } from "../lib/format";
 import { activeNav, parseSearchParams, searchHref, type NavKey } from "../lib/searchState";
 import { Logo } from "./Logo";
 import { SearchBox } from "./SearchBox";
-import { PageLoading } from "./States";
 import styles from "./Layout.module.css";
 
 export { Logo };
@@ -86,9 +84,7 @@ export function Layout() {
         </div>
       </header>
       <main id="main" className={styles.main} tabIndex={-1}>
-        <Suspense fallback={<PageLoading />}>
-          <Outlet />
-        </Suspense>
+        <Outlet />
       </main>
       <Footer />
     </>

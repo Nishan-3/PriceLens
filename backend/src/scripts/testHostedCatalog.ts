@@ -110,6 +110,7 @@ try {
     assert.deepEqual(await cost("search?game=POKEMON&category=SEALED"), [1, 0]);
     assert.deepEqual(await cost("search?inStock=true&minPriceCents=1000"), [1, 1]);
     assert.deepEqual(await cost("search?q=nothing"), [1, 0]);
+    assert.deepEqual(await cost("search?q=tset+beta"), [2, 1], "a corrected spelling costs one more search, never a statement to find it");
     assert.deepEqual(await cost("search?q=test&page=9"), [2, 2]);
     assert.deepEqual(await cost("search?q=beta"), [0, 1]);
     assert.deepEqual(await cost("items/s2"), [1, null]);

@@ -63,7 +63,7 @@ export function byStore(offers: Offer[]): { offer: Offer; more: number }[] {
   return [...rows.values()];
 }
 
-function Row({ o, more, current, rec, lowest }: { o: Offer; more: number; current: boolean; rec: Recommendation | null; lowest: boolean }) {
+function Row({ o, more, current, rec, lowest, language }: { o: Offer; more: number; current: boolean; rec: Recommendation | null; lowest: boolean; language: string | null }) {
   const p = current ? rowPrice(o, rec) : { cents: o.itemPriceCents, delivered: false };
   const ship = describeShipping(o);
   const checked = o.freshness.lastCheckedAt;
@@ -72,6 +72,7 @@ function Row({ o, more, current, rec, lowest }: { o: Offer; more: number; curren
       <th scope="row" className={styles.store}>
         {o.retailer.name}
         {more > 0 && <span className={styles.more}>{plural(more, "more listing")} from this price</span>}
+        {language && !o.language && <span className={styles.more}>Language not stated</span>}
       </th>
       <td className={styles.price}>
         <span className="num">{formatCents(p.cents, o.currency) ?? "No price"}</span>
@@ -133,7 +134,7 @@ export function OfferTable({ group, label }: { group: OfferGroup; label: string 
         {current.length > 0 && (
           <tbody aria-label="Current offers">
             {byStore(current).map(({ offer: o, more }) => (
-              <Row key={o.listingId} o={o} more={more} current rec={rec} lowest={lowest.has(o.listingId)} />
+              <Row key={o.listingId} o={o} more={more} current language={group.compatibility.language} rec={rec} lowest={lowest.has(o.listingId)} />
             ))}
           </tbody>
         )}
@@ -145,7 +146,7 @@ export function OfferTable({ group, label }: { group: OfferGroup; label: string 
               </th>
             </tr>
             {byStore(recorded).map(({ offer: o, more }) => (
-              <Row key={o.listingId} o={o} more={more} current={false} rec={null} lowest={false} />
+              <Row key={o.listingId} o={o} more={more} current={false} language={group.compatibility.language} rec={null} lowest={false} />
             ))}
           </tbody>
         )}

@@ -232,6 +232,14 @@ describe("search results", () => {
     await waitFor(() => expect(calls.filter(c => c.path === SEARCH && c.params.page === 2)).toHaveLength(1));
   });
 
+  it("says when results are for a corrected spelling", async () => {
+    renderApp("/search?q=lapars", call =>
+      call.path === SEARCH ? { data: ITEMS, pagination: { page: 1, limit: 24, total: 60, totalPages: 3 }, corrected: "lapras" } : defaultHandler(call),
+    );
+    expect(await screen.findByRole("heading", { level: 1, name: /60 results for “lapras”/ })).toBeInTheDocument();
+    expect(screen.getByText(/Nothing matched “lapars”/)).toBeInTheDocument();
+  });
+
   it("offers recorded prices when nothing is in stock today", async () => {
     const user = userEvent.setup();
     const { router } = renderApp("/search?q=zzz&inStock=true", call =>
@@ -352,6 +360,16 @@ describe("card page", () => {
     expect(within(t).queryByRole("rowgroup", { name: "Current offers" })).not.toBeInTheDocument();
     expect(screen.getByText(/^Lowest recorded price, \w{3} \d+/)).toBeInTheDocument();
     expect(screen.queryByText("In stock")).not.toBeInTheDocument();
+  });
+
+  it("shows the recorded price range with its dates and says none of it is current", async () => {
+    const recorded = { stores: 3, currentStores: 0, lowestCents: 450, highestCents: 900, spreadCents: 450, spreadPercent: 100, oldestAt: "2026-10-03T12:00:00Z", newestAt: "2026-12-20T12:00:00Z" };
+    const group = { ...allStaleGroup(), recorded };
+    group.excludedOffers = group.excludedOffers.map((o, i) => (i === 0 ? { ...o, language: null } : o));
+    renderApp("/cards/152168", call => (call.path === ITEM ? { data: makeDetail([group]) } : defaultHandler(call)));
+    const line = await screen.findByText(/^Recorded at 3 stores from/);
+    expect(line).toHaveTextContent(/\$4\.50 to \$9\.00, Oct 3.* to Dec 20.*None in stock in the last 24 hours/);
+    expect(screen.getByText("Language not stated")).toBeInTheDocument();
   });
 
   it("claims a delivered price only for a DELIVERED-basis group", async () => {

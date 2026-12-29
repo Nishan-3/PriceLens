@@ -160,6 +160,11 @@
   color: var(--color-ink-3);
 }
 
+.range {
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
+}
+
 .inStock {
   color: var(--color-positive);
   font-weight: var(--weight-bold);

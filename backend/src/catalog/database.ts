@@ -3,7 +3,7 @@ import pg from "pg";
 import { indexDatabaseUrl, publicCatalog, snapshotMode } from "./config.js";
 
 export interface CatalogDb {
-  query<T extends pg.QueryResultRow>(sql: string, params?: unknown[]): Promise<pg.QueryResult<T>>;
+  query<T extends pg.QueryResultRow>(sql: string | { name: string; text: string }, params?: unknown[]): Promise<pg.QueryResult<T>>;
 }
 
 /** The month's allowance of database statements is being used too fast; answers from memory still work. */

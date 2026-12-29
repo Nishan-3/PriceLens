@@ -144,8 +144,22 @@ export interface GroupCompatibility {
 
 export type ComparisonBasis = "DELIVERED" | "ITEM" | "NONE";
 
+/** What different stores were last seen asking for one printing and condition. History, except for `currentStores` of them. */
+export interface RecordedSpread {
+  stores: number;
+  currentStores: number;
+  lowestCents: number;
+  highestCents: number;
+  spreadCents: number;
+  spreadPercent: number;
+  oldestAt: string;
+  newestAt: string;
+}
+
 export interface OfferGroup {
   groupKey: string;
+  /** Null when fewer than two stores can be compared. Older servers do not send it. */
+  recorded?: RecordedSpread | null;
   compatibility: GroupCompatibility;
   comparisonBasis: ComparisonBasis;
   summary: {

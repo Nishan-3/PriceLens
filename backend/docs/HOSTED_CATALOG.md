@@ -15,6 +15,13 @@ Live since Dec 28, 2026: https://pricelens-beta.onrender.com, API https://pricel
 About 131,000 products and 99 MB once the catalog of the evening of Dec 28, 2026 is uploaded.
 - `frontend/public/saved/` is a copy of the same catalog. The website searches it in the browser while the API wakes up, then switches to live answers. Prices in it stop counting as current 24 hours after they were checked, so an old copy is safe. It is made with `npm run static:export` on the private computer, which also checks that it answers like the API.
 
+## How search answers
+- **Order:** whole-word matches first, then priced products, then the closest name. `charizard 4/102` finds that card before longer numbers.
+- **Typing mistakes:** when nothing matches, the closest known name (one letter off, two for longer names) is searched instead, and the page says so. Finding it costs no database statement.
+- **Memory:** finished answers are kept 10 minutes (at most 2,000, or 32 million characters), and identical requests that overlap share one search.
+- **Variants:** offers are grouped only with the same condition, grade, finish, language, edition and artwork. Unclear matches are not compared.
+- The saved copy follows the same rules in `frontend/src/lib/savedCatalog.ts`. Change both together.
+
 ## Release
 1. Push to `deploy/hosted-beta` and wait for CI. Render applies changed settings in `render.yaml` by itself, and a changed API setting restarts the API on the new code. **Other code changes wait for a manual deploy**: in Render, open each service, then Manual Deploy > Deploy latest commit.
 2. Upload data only after the API runs the new code. An API that does not know a store in the database refuses to serve it.

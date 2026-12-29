@@ -67,6 +67,23 @@ function splitGame(text: string): { game: string | null; rest: string } {
 
 const isCurrentAt = (observedAt: string, now: number) => now - Date.parse(observedAt) < DAY_MS;
 
+/** Letters changed, added, removed or swapped between two short texts; stops counting at 3. Same as in the API. */
+export function slips(a: string, b: string): number {
+  if (Math.abs(a.length - b.length) > 2) return 3;
+  let before: number[] = [];
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + Number(a[i - 1] !== b[j - 1]));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) next[j] = Math.min(next[j]!, before[j - 2]! + 1);
+    }
+    before = row;
+    row = next;
+  }
+  return Math.min(3, row[b.length]!);
+}
+
 /** The same product as it stands now: offers checked over 24 hours ago become dated history, as they do in the API. */
 export function ageDetail(detail: ItemDetail, now = Date.now()): ItemDetail {
   const groups = detail.groups.map((g): OfferGroup => {
@@ -83,7 +100,7 @@ export function ageDetail(detail: ItemDetail, now = Date.now()): ItemDetail {
     const deliveredOffers = g.deliveredOffers.map(age).filter(o => o.freshness.isFresh);
     const delivered = deliveredOffers.map(o => o.deliveredPriceCents ?? o.estimatedDeliveredPriceCents).filter((c): c is number => c !== null);
     return {
-      ...g, offers, deliveredOffers, excludedOffers: [...all.filter(o => !o.freshness.isFresh), ...g.excludedOffers.map(age)],
+      ...g, ...(g.recorded && { recorded: { ...g.recorded, currentStores: new Set(offers.map(o => o.retailer.id)).size } }), offers, deliveredOffers, excludedOffers: [...all.filter(o => !o.freshness.isFresh), ...g.excludedOffers.map(age)],
       comparisonBasis: offers.length === 0 ? "NONE" : deliveredOffers.length ? g.comparisonBasis : "ITEM",
       summary: {
         availableOfferCount: offers.length, deliveredComparableCount: deliveredOffers.length, excludedOfferCount: all.length - offers.length + g.excludedOffers.length,
@@ -154,7 +171,37 @@ export class SavedCatalog {
   }
 
   /** Null when the saved copy cannot answer (prices per condition are only in the API). */
-  search(s: SearchState, limit: number): { items: CatalogItem[]; total: number } | null {
+  search(s: SearchState, limit: number): { items: CatalogItem[]; total: number; corrected?: string } | null {
+    const found = this.searchExactly(s, limit);
+    if (!found || found.total > 0 || !s.q) return found;
+    const typed = normalizeText(s.q);
+    const split = s.game ? { game: s.game, rest: typed } : splitGame(typed);
+    const corrected = this.correct(split.rest, split.game);
+    if (!corrected) return found;
+    const second = this.searchExactly({ ...s, q: corrected, ...(split.game ? { game: split.game } : {}) }, limit)!;
+    return second.total > 0 ? { ...second, corrected } : found;
+  }
+
+  /** The known name closest to a search that found nothing; words with digits are kept as typed. */
+  private correct(text: string, game: string | null): string | null {
+    const words = text.split(" ");
+    const letters = words.filter(w => !/\d/.test(w)).join(" ");
+    if (letters.length < 4) return null;
+    const allowed = letters.length < 8 ? 1 : 2;
+    const close = new Map<string, { name: string; off: number; stores: number; items: number }>();
+    for (const r of this.rows) {
+      if (Math.abs(r.name.length - letters.length) > allowed || (r.name[0] !== letters[0] && r.name[1] !== letters[1]) || (game && r.game !== game)) continue;
+      const key = `${r.game} ${r.name}`;
+      const seen = close.get(key);
+      if (seen) { seen.items++; seen.stores = Math.max(seen.stores, r.stores); continue; }
+      const off = slips(letters, r.name);
+      if (off > 0 && off <= allowed) close.set(key, { name: r.name, off, stores: r.stores, items: 1 });
+    }
+    const [best] = [...close.values()].sort((a, b) => a.off - b.off || b.stores - a.stores || b.items - a.items || a.name.length - b.name.length || (a.name < b.name ? -1 : 1));
+    return best ? [best.name, ...words.filter(w => /\d/.test(w))].join(" ") : null;
+  }
+
+  private searchExactly(s: SearchState, limit: number): { items: CatalogItem[]; total: number } | null {
     if (s.condition) return null;
     let text = s.q ? normalizeText(s.q) : "";
     let game = s.game;
@@ -174,13 +221,16 @@ export class SavedCatalog {
     const nullsLast = (a: Row, b: Row) => Number(a.cents === null) - Number(b.cents === null);
     const dearest = (a: Row, b: Row) => usdFirst(a, b) || nullsLast(a, b) || (b.cents ?? 0) - (a.cents ?? 0) || b.order - a.order;
     const popular = this.single ? dearest : (a: Row, b: Row) => b.stores - a.stores || dearest(a, b);
-    const place = (r: Row) => (r.name === text ? 0 : r.name.startsWith(`${text} `) ? 1 : ` ${r.name}`.includes(` ${text}`) ? 2 : 3);
+    // Whole words first, then priced products, then the closest name, as in the API.
+    const typed = normalizeText(s.q ?? "");
+    const rank = new Map(text ? found.map(r => [r, tokens.filter(t => `${r.text} `.includes(`${t} `)).length]) : []);
+    const place = (r: Row) => (r.name === text || r.name === typed ? 0 : `${text} `.startsWith(`${r.name} `) ? 1 : r.name.startsWith(`${text} `) ? 2 : ` ${r.name}`.includes(` ${text}`) ? 3 : 4);
     const sort = s.sort ?? (text ? "relevance" : this.single ? "price_desc" : "popular");
     const by: Record<string, (a: Row, b: Row) => number> = {
       price_asc: (a, b) => usdFirst(a, b) || nullsLast(a, b) || (a.cents ?? 0) - (b.cents ?? 0) || b.order - a.order,
       price_desc: dearest,
       name_asc: (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : b.order - a.order),
-      relevance: text ? (a, b) => nullsLast(a, b) || place(a) - place(b) || Number(b.order > 0) - Number(a.order > 0) || popular(a, b) : popular,
+      relevance: text ? (a, b) => rank.get(b)! - rank.get(a)! || nullsLast(a, b) || place(a) - place(b) || Number(b.order > 0) - Number(a.order > 0) || popular(a, b) : popular,
     };
     found.sort(by[sort] ?? popular);
     const from = ((s.page ?? 1) - 1) * limit;
