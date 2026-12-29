@@ -40,6 +40,10 @@ jobs:
           cache: npm
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
+      # Fails on any known high or critical flaw, and on any known flaw in packages that ship.
+      - run: npm audit --audit-level=high
+      - run: npm audit --omit=dev --audit-level=low
+      - run: npm audit signatures
       - run: npm run typecheck
       - run: npm run build
       - run: npm run test:shipping
@@ -63,6 +67,10 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      # Fails on any known high or critical flaw, and on any known flaw in packages that ship.
+      - run: npm audit --audit-level=high
+      - run: npm audit --omit=dev --audit-level=low
+      - run: npm audit signatures
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build

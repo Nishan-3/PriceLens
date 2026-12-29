@@ -6,6 +6,7 @@ import { ITEMS, SUMMARY, allStaleGroup, makeDetail, makeSuggestions } from "../a
 import { SUGGEST_DEBOUNCE_MS } from "../components/SearchBox";
 import { renderApp, type Call, type Handler } from "./render";
 
+// jsdom 27+ drops the space between some elements in accessible names (" ?" below); journey.spec.ts checks the first two exactly.
 const SEARCH = "/api/catalog/search";
 const SUGGEST = "/api/catalog/suggestions";
 const ITEM = "/api/catalog/items/152168";
@@ -113,7 +114,7 @@ describe("homepage", () => {
   it("links each game to its cards and lists the smaller games", async () => {
     renderApp("/", defaultHandler);
     const section = (await screen.findByRole("heading", { name: "Browse by game" })).closest("section")!;
-    expect(await within(section).findByRole("link", { name: /^Pokémon 30,000/ })).toHaveAttribute("href", "/search?game=POKEMON");
+    expect(await within(section).findByRole("link", { name: /^Pokémon ?30,000/ })).toHaveAttribute("href", "/search?game=POKEMON");
     const more = within(section).getByRole("navigation", { name: "More games and sports" });
     expect(within(more).getByRole("link", { name: "Baseball" })).toHaveAttribute("href", "/search?domain=SPORTS&game=BASEBALL");
     expect(more).not.toHaveTextContent(/Other cards|Pokémon/);
@@ -148,7 +149,7 @@ describe("homepage", () => {
     it("still lists the games and makes no comparison claim", async () => {
       renderApp("/", single);
       const section = (await screen.findByRole("heading", { name: "Browse by game" })).closest("section")!;
-      expect(await within(section).findByRole("link", { name: /^Pokémon 30,000/ })).toBeInTheDocument();
+      expect(await within(section).findByRole("link", { name: /^Pokémon ?30,000/ })).toBeInTheDocument();
       expect(within(section).getByRole("link", { name: "Other cards" })).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Widely stocked" })).not.toBeInTheDocument();
       expect(document.title).not.toMatch(/compare/i);
@@ -338,7 +339,7 @@ describe("card page", () => {
     // Unknown shipping is never "free"; exact $0 is; estimated is labelled.
     expect(rows[1]).toHaveTextContent("Free shipping");
     expect(rows[2]).toHaveTextContent("Est. +$4.99 shipping");
-    const link = within(rows[0]!).getByRole("link", { name: /^Visit store Dapper Games/ });
+    const link = within(rows[0]!).getByRole("link", { name: /^Visit store ?Dapper Games/ });
     expect(link).toHaveAttribute("href", expect.stringMatching(/^https:/));
     expect(link).toHaveAttribute("target", "_blank");
     expect(screen.getByText(/at 3 stores/)).toHaveTextContent("In stock at 3 stores");
@@ -419,7 +420,7 @@ describe("card page", () => {
       call.path === ITEM ? { data: makeDetail(undefined, { imageUrl: "https://images.example.com/lapras.jpg" }) } : defaultHandler(call),
     );
     await user.click(await screen.findByRole("button", { name: /Enlarge image/ }));
-    expect(screen.getByRole("button", { name: "Close image" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Close ?image$/ })).toBeInTheDocument();
   });
 
   it("renders a 404 state for unknown items and rejects malformed ids without a request", async () => {

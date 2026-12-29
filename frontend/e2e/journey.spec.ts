@@ -25,7 +25,7 @@ test("complete search-to-retailer journey", async ({ page }) => {
   const best = table.getByRole("rowgroup", { name: "Current offers" }).getByRole("row").first();
   await expect(best).toContainText("$48.00");
   await expect(best).toContainText("Lowest price");
-  const visit = best.getByRole("link", { name: /^Visit store .* \(opens in a new tab\)/ });
+  const visit = best.getByRole("link", { name: /^Visit store Dapper Games \(opens in a new tab\)$/ });
   await expect(visit).toHaveAttribute("href", /^https?:\/\//);
   await expect(visit).toHaveAttribute("target", "_blank");
   await expect(visit).toHaveAttribute("rel", /noopener/);
@@ -54,7 +54,7 @@ test("filters stay in the URL and survive reload and back navigation", async ({ 
 
 test("homepage tiles and shelves open real searches and cards", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("link", { name: /^Pokémon/ }).first().click();
+  await page.getByRole("link", { name: "Pokémon 30,000", exact: true }).first().click();
   await expect(page).toHaveURL(/\/search\?game=POKEMON$/);
   await page.goBack();
   await page.getByRole("region", { name: "Widely stocked" }).getByRole("article").filter({ hasText: "Lapras" }).getByRole("link").click();
