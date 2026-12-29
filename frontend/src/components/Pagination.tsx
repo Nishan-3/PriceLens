@@ -6,6 +6,8 @@ interface Props {
   page: number;
   totalPages: number;
   hrefFor: (page: number) => string;
+  /** Called when a visitor points at, touches or focuses a page link. */
+  onIntent?: (page: number) => void;
 }
 
 function pageWindow(page: number, total: number): (number | "gap")[] {
@@ -21,14 +23,15 @@ function pageWindow(page: number, total: number): (number | "gap")[] {
   return out;
 }
 
-export function Pagination({ page, totalPages, hrefFor }: Props) {
+export function Pagination({ page, totalPages, hrefFor, onIntent }: Props) {
+  const intent = (p: number) => ({ onPointerEnter: () => onIntent?.(p), onFocus: () => onIntent?.(p) });
   if (totalPages <= 1) return null;
   const prev = page > 1 ? hrefFor(page - 1) : null;
   const next = page < totalPages ? hrefFor(page + 1) : null;
   return (
     <nav aria-label="Pagination" className={styles.nav}>
       {prev ? (
-        <Link className={styles.step} to={prev} rel="prev">
+        <Link className={styles.step} to={prev} rel="prev" {...intent(page - 1)}>
           Previous
         </Link>
       ) : (
@@ -47,8 +50,9 @@ export function Pagination({ page, totalPages, hrefFor }: Props) {
               <Link
                 className={`num ${styles.page}`}
                 to={hrefFor(p)}
+                {...intent(p)}
                 aria-current={p === page ? "page" : undefined}
-                aria-label={`Page ${p}`}
+                aria-label={`Page ${formatCount(p)}`}
               >
                 {formatCount(p)}
               </Link>
@@ -57,7 +61,7 @@ export function Pagination({ page, totalPages, hrefFor }: Props) {
         )}
       </ul>
       {next ? (
-        <Link className={styles.step} to={next} rel="next">
+        <Link className={styles.step} to={next} rel="next" {...intent(page + 1)}>
           Next
         </Link>
       ) : (

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { usePrefetchNextPage, useSearch, useSummary } from "../api/queries";
+import { usePrefetchPage, useSearch, useSummary } from "../api/queries";
 import { ProductCard } from "../components/ProductCard";
 import { Pagination } from "../components/Pagination";
 import { EmptyState, ErrorState, Skeleton } from "../components/States";
@@ -65,7 +65,7 @@ export default function SearchPage() {
   const multiStore = useSummary().data?.multiStoreCards !== 0;
   const sort = effectiveSort(state, multiStore);
   const chips = filterChips(state);
-  usePrefetchNextPage(state, result.isPlaceholderData ? undefined : result.data);
+  const prefetch = usePrefetchPage(state);
 
   useEffect(() => {
     document.title = `${heading(state)} · PriceLens`;
@@ -201,6 +201,7 @@ export default function SearchPage() {
         </dialog>
 
         <section className={styles.results} aria-labelledby="results-title" aria-busy={result.isFetching}>
+          <h2 className="visually-hidden">Products</h2>
           {result.isError && !data ? (
             <ErrorState error={result.error} onRetry={() => void result.refetch()} />
           ) : !data ? (
@@ -244,7 +245,8 @@ export default function SearchPage() {
                 ))}
               </ul>
               <div className={styles.footer}>
-                <Pagination page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
+                <Pagination
+                onIntent={prefetch} page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
                 <p className={styles.pageInfo}>
                   <span className="num">{formatCount((page - 1) * PAGE_SIZE + 1)}</span>–
                   <span className="num">{formatCount((page - 1) * PAGE_SIZE + data.items.length)}</span> of{" "}

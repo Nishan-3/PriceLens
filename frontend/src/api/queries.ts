@@ -1,8 +1,9 @@
-import { useEffect } from "react";
+import { useCallback } from "react";
 import { QueryClient, keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiGet } from "./client";
+import { liveOrSaved, savedCatalog, savedSummary } from "./saved";
 import type { CatalogItem, CatalogSummary, ItemDetail, Pagination, Suggestions } from "./types";
-import { parseSearchParams, toApiParams, toSearchParams, type SearchState } from "../lib/searchState";
+import { PAGE_SIZE, toApiParams, withChange, type SearchState } from "../lib/searchState";
 
 const MAX_RETRIES = 2;
 const MAX_RETRY_AFTER_SECONDS = 30;
@@ -35,9 +36,11 @@ export function createQueryClient(): QueryClient {
 }
 
 export function useSummary() {
+  const client = useQueryClient();
   return useQuery({
     queryKey: ["summary"],
-    queryFn: async ({ signal }) => (await apiGet<CatalogSummary>("/api/catalog/summary", {}, signal)).data,
+    queryFn: ({ signal }) => liveOrSaved(client, ["summary"], async () => (await apiGet<CatalogSummary>("/api/catalog/summary", {}, signal)).data,
+      async () => (await import("../lib/savedCatalog")).ageSummary(await savedSummary()), signal),
     staleTime: 10 * 60_000,
   });
 }
@@ -55,36 +58,42 @@ export async function fetchSearch(s: SearchState, signal?: AbortSignal, limit?: 
   };
 }
 
+async function savedSearch(s: SearchState, limit = PAGE_SIZE): Promise<SearchResult | null> {
+  const found = (await savedCatalog()).search(s, limit);
+  return found && { items: found.items, pagination: { page: s.page ?? 1, limit, total: found.total, totalPages: Math.ceil(found.total / limit) } };
+}
+
 const searchKey = (s: SearchState, limit?: number) => ["search", toApiParams(s, limit)] as const;
 
 export function useSearch(s: SearchState, options: { enabled?: boolean; limit?: number } = {}) {
   const { enabled = true, limit } = options;
+  const client = useQueryClient();
   return useQuery({
     queryKey: searchKey(s, limit),
-    queryFn: ({ signal }) => fetchSearch(s, signal, limit),
+    queryFn: ({ signal }) => liveOrSaved(client, searchKey(s, limit), () => fetchSearch(s, signal, limit), () => savedSearch(s, limit), signal),
     placeholderData: keepPreviousData,
     enabled,
   });
 }
 
-/** Loads the next page ahead of the click, so paging through results feels instant. */
-export function usePrefetchNextPage(s: SearchState, result: SearchResult | undefined) {
+/** Loads a results page when a visitor points at its link, so the click feels instant and unused pages cost nothing. */
+export function usePrefetchPage(s: SearchState): (page: number) => void {
   const client = useQueryClient();
-  const page = s.page ?? 1;
-  const next = result && result.pagination.page === page && page < result.pagination.totalPages ? toSearchParams({ ...s, page: page + 1 }).toString() : null;
-  useEffect(() => {
-    if (next === null) return;
-    const state = parseSearchParams(new URLSearchParams(next));
+  return useCallback(page => {
+    const state = page > 1 ? { ...s, page } : withChange(s, {});
     void client.prefetchQuery({ queryKey: searchKey(state), queryFn: ({ signal }) => fetchSearch(state, signal) });
-  }, [client, next]);
+  }, [client, s]);
 }
 
 export function useSuggestions(q: string) {
   const trimmed = q.trim();
+  const client = useQueryClient();
+  const queryKey = ["suggestions", trimmed.toLowerCase()];
   return useQuery({
-    queryKey: ["suggestions", trimmed.toLowerCase()],
+    queryKey,
     // TanStack Query aborts the signal when the key changes, cancelling superseded requests.
-    queryFn: async ({ signal }) => (await apiGet<Suggestions>("/api/catalog/suggestions", { q: trimmed, limit: 6 }, signal)).data,
+    queryFn: ({ signal }) => liveOrSaved(client, queryKey, async () => (await apiGet<Suggestions>("/api/catalog/suggestions", { q: trimmed, limit: 6 }, signal)).data,
+      async () => (await savedCatalog()).suggest(trimmed, 6), signal),
     enabled: trimmed.length >= 2,
     staleTime: 5 * 60_000,
     retry: false,
@@ -92,8 +101,10 @@ export function useSuggestions(q: string) {
 }
 
 export function useItem(id: string) {
+  const client = useQueryClient();
   return useQuery({
     queryKey: ["item", id],
-    queryFn: async ({ signal }) => (await apiGet<ItemDetail>(`/api/catalog/items/${encodeURIComponent(id)}`, {}, signal)).data,
+    queryFn: ({ signal }) => liveOrSaved(client, ["item", id], async () => (await apiGet<ItemDetail>(`/api/catalog/items/${encodeURIComponent(id)}`, {}, signal)).data,
+      async () => (await savedCatalog()).item(id), signal),
   });
 }

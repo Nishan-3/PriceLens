@@ -1,3 +1,5 @@
+import { SUMMARY, makeDetail } from "../api/fixtures";
+import { SavedCatalog, ageDetail } from "./savedCatalog";
 import { describe, expect, it } from "vitest";
 import {
   allStaleGroup,
@@ -244,5 +246,43 @@ describe("image sizing", () => {
     expect(sizedImageUrl("https://shop.example.com/cdn/shop/files/a.jpg", 160)).toBe("https://shop.example.com/cdn/shop/files/a.jpg?width=160");
     expect(sizedImageUrl("https://images.example.com/a.jpg", 520)).toBe("https://images.example.com/a.jpg");
     expect(sizedImageUrl("javascript:alert(1)", 520)).toBeNull();
+  });
+});
+
+describe("saved catalog", () => {
+  const now = Date.parse("2026-12-28T12:00:00Z");
+  const offer = (cents: number, observedAt: string, isFresh: boolean) => ({
+    ...makeDetail().groups[0]!.offers[0]!, currency: "USD", itemPriceCents: cents, freshness: { observedAt, lastCheckedAt: observedAt, lastSeenAt: observedAt, ageSeconds: 0, isFresh, freshnessPolicyHours: 24 },
+  });
+  const priced = (observedAt: string) => {
+    const base = makeDetail();
+    return {
+      item: { ...base.item, id: "s7", kind: "STORE_ITEM" as const, name: "Lotus Box", price: { cents: 900, currency: "USD", observedAt, isCurrent: true, inStockStores: 1 } },
+      groups: [{ ...base.groups[0]!, offers: [offer(900, observedAt, true)], deliveredOffers: [], excludedOffers: [offer(700, "2026-12-20T00:00:00Z", false)] }], text: " lotus box",
+    };
+  };
+
+  it("stops calling a price current a day after it was checked", () => {
+    const fresh = ageDetail(priced("2026-12-28T00:00:00Z"), now);
+    expect(fresh.item.price).toMatchObject({ cents: 900, isCurrent: true });
+    expect(fresh.groups[0]!.offers).toHaveLength(1);
+    const old = ageDetail(priced("2026-12-27T11:00:00Z"), now);
+    expect(old.item.price).toMatchObject({ cents: 700, isCurrent: false, inStockStores: 0, observedAt: "2026-12-20T00:00:00Z" });
+    expect(old.groups[0]!.offers).toHaveLength(0);
+    expect(old.groups[0]!.excludedOffers[0]!.eligibility.exclusionReasons).toContain("STALE_OBSERVATION");
+    expect(old.groups[0]!.summary).toMatchObject({ availableOfferCount: 0, excludedOfferCount: 2, lowestItemPriceCents: null });
+  });
+
+  it("finds cards by word starts, puts priced products first and declines what it cannot answer", () => {
+    const cards = { games: ["MTG"], words: ["Alpha", "LEA"], id: [1000000005, 1000000009], name: ["Black Lotus", "Lotus"], number: ["232", null], game: [0, 0], set: [0, 0], code: [1, 1], rarity: [-1, -1],
+      artwork: [-1, -1], note: [-1, -1], year: [1993, null], promo: [0, 0] as (0 | 1)[], sealed: [0, 0] as (0 | 1)[] };
+    const catalog = new SavedCatalog(cards, { builtAt: "2026-12-28T00:00:00Z", products: [priced("2026-12-28T00:00:00Z")] }, { ...SUMMARY, multiStoreCards: 0 }, now);
+    expect(catalog.search({ q: "lotus" }, 10)!.items.map(i => i.id)).toEqual(["s7", "1000000009", "1000000005"]);
+    expect(catalog.search({ q: "mtg black lot alpha" }, 10)!.items.map(i => i.name)).toEqual(["Black Lotus"]);
+    expect(catalog.search({ q: "otus" }, 10)!.total).toBe(0);
+    expect(catalog.search({ inStock: true }, 10)!.total).toBe(1);
+    expect(catalog.search({ condition: "NM" }, 10)).toBeNull();
+    expect(catalog.item("1000000005")).toMatchObject({ item: { name: "Black Lotus", setCode: "LEA", price: null }, groups: [] });
+    expect(catalog.suggest("lot", 5).suggestions.map(s => s.text)).toEqual(["Lotus Box", "Lotus", "Black Lotus"]);
   });
 });

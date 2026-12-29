@@ -59,7 +59,7 @@ for (const [id, name, cents] of [[1, "test alpha", 500], [2, "test beta", 9900]]
     currency, cond, search_text, pack) VALUES (-$1::int, 7, 1, $2::int, $2::int, now(), now(), 1, 0, 1, length($3::text), 0, false, 'TCG', 'POKEMON', 'SINGLE', $3::text, 'USD', ARRAY[$2::int::bigint * 1000 + 1], ' ' || $3::text, $4)`, [id, cents, name, pack]);
 }
 await admin.query("CREATE TABLE suggestion AS SELECT name_norm, name, game, 1 AS items, 1 AS stores FROM item");
-await admin.query(`CREATE TABLE summary AS SELECT now() AS built_at, '{"products":2,"cards":0,"storeItems":2,"listings":2,"stores":1,"multiStoreCards":0,"comparableCards":0,"games":[]}'::jsonb AS data`);
+await admin.query(`CREATE TABLE summary AS SELECT now() AS built_at, '{"products":2,"cards":0,"storeItems":2,"listings":2,"stores":1,"multiStoreCards":0,"comparableCards":0,"games":[{"domain":"TCG","game":"POKEMON","products":2,"sealed":0}]}'::jsonb AS data`);
 
 const { app } = await import("../app.js");
 const { db, shutdownCatalogPool } = await import("../catalog/database.js");
@@ -96,6 +96,48 @@ try {
   assert.deepEqual((await get("/api/catalog/items/1000000001")).body.data.groups, []);
   await admin.query("DELETE FROM product WHERE id > 0");
   passed("a card without a store price is findable, says so, and ranks after priced ones");
+
+  // The hosted plan stops at a fixed number of statements a month, so what a visit costs is part of the contract.
+  const pool = pg.Pool.prototype as unknown as { query: (...a: unknown[]) => unknown };
+  const real = pool.query;
+  let statements = 0;
+  pool.query = function (this: unknown, ...a: unknown[]) { statements++; return real.apply(this, a); };
+  const cost = async (path: string) => { statements = 0; const { status, body } = await get(`/api/catalog/${path}`); assert.equal(status, 200, path); return [statements, body.pagination?.total ?? null]; };
+  try {
+    assert.deepEqual(await cost("suggestions?q=tes"), [0, null]);
+    assert.deepEqual(await cost("search?q=beta"), [1, 1]);
+    assert.deepEqual(await cost("search?game=POKEMON"), [1, 2]);
+    assert.deepEqual(await cost("search?game=POKEMON&category=SEALED"), [1, 0]);
+    assert.deepEqual(await cost("search?inStock=true&minPriceCents=1000"), [1, 1]);
+    assert.deepEqual(await cost("search?q=nothing"), [1, 0]);
+    assert.deepEqual(await cost("search?q=test&page=9"), [2, 2]);
+    assert.deepEqual(await cost("search?q=beta"), [0, 1]);
+    assert.deepEqual(await cost("items/s2"), [1, null]);
+    const order = async (q: string) => (await get(`/api/catalog/suggestions?q=${q}`)).body.data.suggestions.map((s: { text: string }) => s.text);
+    assert.deepEqual(await order("beta"), ["test beta"]);
+    assert.deepEqual(await order("est"), []);
+    passed("a search or product page costs one statement, autocomplete and repeats cost none, and totals stay right");
+
+    const clock = Date.now;
+    const later = async (minutes: number) => {
+      Date.now = () => clock() + minutes * 60_000;
+      await get("/api/catalog/summary");
+      await new Promise(done => setTimeout(done, 100));
+    };
+    await later(6);
+    await admin.query("UPDATE summary SET data = data || '{\"products\":3}'; INSERT INTO suggestion SELECT 'test gamma', 'test gamma', 'POKEMON', 1, 1");
+    assert.deepEqual(await order("gam"), []);
+    try {
+      await later(12);
+      assert.equal((await get("/api/catalog/summary")).body.data.products, 3);
+      assert.deepEqual(await order("gam"), ["test gamma"]);
+    } finally {
+      Date.now = clock;
+    }
+    passed("a republished catalog replaces everything the API remembered within minutes");
+  } finally {
+    pool.query = real;
+  }
 
   for (const path of ["/api/cards", "/api/products", "/api/cards/stats"]) assert.equal((await get(path)).status, 404);
   assert.equal((await get("/ready")).status, 200);

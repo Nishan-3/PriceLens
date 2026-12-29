@@ -1,14 +1,17 @@
 import "dotenv/config";
 import { shutdownPool } from "./config/database.js";
 import { app } from "./app.js";
-import { localCatalogEnabled } from "./catalog/config.js";
+import { localCatalogEnabled, publicCatalog } from "./catalog/config.js";
 import { shutdownCatalogPool } from "./catalog/database.js";
+import { warmCatalog } from "./catalog/repository.js";
 
 const PORT = Number(process.env.PORT || 4000);
 
 // The local catalog includes privately collected history: it is reachable from this machine only.
 const onListen = () => console.log(`PriceLens API listening on port ${PORT}`);
 const server = localCatalogEnabled() ? app.listen(PORT, "127.0.0.1", onListen) : app.listen(PORT, onListen);
+
+if (publicCatalog()) warmCatalog().catch(() => console.error("Could not warm the catalog"));
 
 let stopping = false;
 function shutdown(): void {

@@ -13,7 +13,14 @@ export default defineConfig(({ mode }) => {
   };
 
   return {
-    plugins: [react()],
+    plugins: [
+      react(),
+      {
+        name: "api-preconnect",
+        // Opens the connection to the API while the page's code is still loading.
+        transformIndexHtml: () => (/^https:/.test(env.VITE_API_BASE_URL ?? "") ? [{ tag: "link", attrs: { rel: "preconnect", href: new URL(env.VITE_API_BASE_URL!).origin, crossorigin: true }, injectTo: "head" as const }] : []),
+      },
+    ],
     server: { port, strictPort: true, proxy },
     preview: { port, strictPort: true, proxy },
     build: { sourcemap: true, target: "es2022" },

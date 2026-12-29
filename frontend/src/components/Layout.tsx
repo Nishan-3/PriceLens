@@ -1,6 +1,8 @@
 import { Suspense } from "react";
 import { Link, Outlet, useLocation, useSearchParams } from "react-router-dom";
 import { MOCK_MODE, isBeta } from "../api/client";
+import { useSavedCopy } from "../api/saved";
+import { formatRecorded } from "../lib/format";
 import { activeNav, parseSearchParams, searchHref, type NavKey } from "../lib/searchState";
 import { Logo } from "./Logo";
 import { SearchBox } from "./SearchBox";
@@ -40,6 +42,7 @@ export function Layout() {
   const location = useLocation();
   const [params] = useSearchParams();
   const onHome = location.pathname === "/";
+  const savedAt = useSavedCopy();
   const state = location.pathname === "/search" ? parseSearchParams(params) : {};
   const active = new Set(activeNav(state));
 
@@ -56,7 +59,8 @@ export function Layout() {
       {isBeta() && (
         <aside className={styles.mockBanner} aria-label="Beta notice">
           Beta: prices come from a few US stores, so most cards have no price yet and this is not a full price comparison. Prices
-          are recorded about once a day, and the first load can take a minute.
+          are recorded about once a day.
+          <span role="status">{savedAt && ` The live server is starting, so this page shows a copy saved ${formatRecorded(savedAt)}.`}</span>
         </aside>
       )}
       <header className={styles.header}>

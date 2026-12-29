@@ -51,7 +51,9 @@ function hosted(): { db: CatalogDb; pool: pg.Pool } {
   const pool = new pg.Pool({
     connectionString: indexDatabaseUrl(),
     max: Number(process.env.DATABASE_POOL_MAX) || 5,
-    idleTimeoutMillis: 10 * 60_000,
+    // Reconnecting costs several round trips, so connections stay open until the server or the host ends.
+    idleTimeoutMillis: 0,
+    keepAlive: true,
     connectionTimeoutMillis: 10_000,
     query_timeout: 15_000,
     // The host has no read-only logins and may refuse start-up options, so each session makes itself

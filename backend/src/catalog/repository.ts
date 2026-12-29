@@ -8,7 +8,7 @@ import {
   type ComparisonGroupView,
   type OfferEligibilityReason,
 } from "../services/cardComparisonService.js";
-import { snapshotMode } from "./config.js";
+import { publicCatalog, snapshotMode } from "./config.js";
 import { db } from "./database.js";
 import { BUCKETS, COND_STORES } from "./offerPack.js";
 import type { CatalogSearchQuery, CatalogSuggestQuery } from "./schema.js";
@@ -137,6 +137,13 @@ function cachedCount(sql: string, params: unknown[]): Promise<number> {
   return total;
 }
 
+/** Totals the build already counted, for lists narrowed by nothing but game, domain or type. */
+async function knownTotal(q: CatalogSearchQuery): Promise<number | null> {
+  if (!publicCatalog() || q.q || q.set || q.condition || q.minStores || q.inStock || q.minPriceCents !== undefined || q.maxPriceCents !== undefined) return null;
+  return (await catalogSummary()).games.filter(g => (!q.game || g.game === q.game) && (!q.domain || g.domain === q.domain))
+    .reduce((n, g) => n + (q.category === "SEALED" ? g.sealed : q.category === "SINGLE" ? g.products - g.sealed : g.products), 0);
+}
+
 export interface CatalogPage {
   items: CatalogItem[];
   pagination: { page: number; limit: number; total: number; totalPages: number };
@@ -187,7 +194,12 @@ export async function searchCatalog(query: CatalogSearchQuery): Promise<CatalogP
   }
 
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const total = cachedCount(`SELECT count(*) AS n FROM ${from} ${whereSql}`, [...params]);
+  const countParams = [...params];
+  const countAll = () => cachedCount(`SELECT count(*) AS n FROM ${from} ${whereSql}`, countParams);
+  const known = await knownTotal(query);
+  // Every statement counts against the hosted plan, and a filtered page has to find all its matches anyway, so it counts them too.
+  const inline = publicCatalog() && !cell && known === null;
+  const total = known !== null ? known : inline ? null : countAll();
 
   // When no card has a second store, "most stores" says nothing, so the most valuable products lead instead.
   const single = snapshotMode() && (await catalogSummary()).multiStoreCards === 0;
@@ -210,16 +222,19 @@ export async function searchCatalog(query: CatalogSearchQuery): Promise<CatalogP
   // Rank ids only, then read the 24 full rows.
   const limit = add(query.limit);
   const offset = add((query.page - 1) * query.limit);
-  const page = cell ? snapshotBucketPage(query.condition!, cell, from, whereSql, order, limit, offset, params) : db().query<ItemRow>(
-    `SELECT ${ITEM_COLUMNS}, ${priceColumns(p)}
-     FROM (SELECT ${id} AS id, row_number() OVER () AS rank FROM
-       (SELECT ${bucketed ? "b.item_id, i.id" : "i.id"} FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ${limit} OFFSET ${offset}) ${bucketed ? "b" : "i"}) k
+  const page = cell ? snapshotBucketPage(query.condition!, cell, from, whereSql, order, limit, offset, params) : db().query<ItemRow & { matches?: string }>(
+    `SELECT ${ITEM_COLUMNS}, ${priceColumns(p)}${inline ? ", k.matches" : ""}
+     FROM (SELECT ${id} AS id, row_number() OVER () AS rank${inline ? ", matches" : ""} FROM
+       (SELECT ${bucketed ? "b.item_id, i.id" : "i.id"}${inline ? ", count(*) OVER () AS matches" : ""} FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ${limit} OFFSET ${offset}) ${bucketed ? "b" : "i"}) k
      JOIN item i ON i.id = k.id ${bucketed ? "JOIN item_bucket b ON b.item_id = k.id AND b.bucket = $1" : ""}
      LEFT JOIN store s ON s.id = i.retailer_id
      ORDER BY k.rank`,
     params,
   );
-  const [count, rows] = await Promise.all([total, page]);
+  const [counted, rows] = await Promise.all([total, page]);
+  const matches = (rows.rows[0] as { matches?: string } | undefined)?.matches;
+  // Past the last page there is no row to carry the total.
+  const count = counted ?? (matches !== undefined ? Number(matches) : query.page === 1 ? 0 : await countAll());
   return {
     items: rows.rows.map(toItem),
     pagination: { page: query.page, limit: query.limit, total: count, totalPages: Math.ceil(count / query.limit) },
@@ -264,6 +279,33 @@ export interface CatalogSuggestions {
   suggestions: { text: string; game: string; itemCount: number }[];
 }
 
+type NameRow = { name_norm: string; name: string; game: string; items: number };
+let nameList: Promise<NameRow[]> | null = null;
+/** Every product name of the public catalog, in the order suggestions are ranked. A few megabytes, read once per build. */
+function names(): Promise<NameRow[]> {
+  if (!nameList) {
+    const value = db().query<NameRow>("SELECT ' ' || name_norm AS name_norm, name, game, items FROM suggestion ORDER BY stores DESC, items DESC, length(name_norm), name_norm, game").then(r => r.rows);
+    nameList = value;
+    value.catch(() => { if (nameList === value) nameList = null; });
+  }
+  return nameList;
+}
+
+/** Same matches and order as the SQL below, without a statement: exact name, then names starting with the text, then the rest. */
+async function suggestFromMemory(text: string, game: string | null, limit: number): Promise<NameRow[]> {
+  const tokens = text.split(" ").slice(0, 8).map(t => ` ${t}`);
+  const whole = ` ${text}`;
+  const exact: NameRow[] = [], prefix: NameRow[] = [], other: NameRow[] = [];
+  for (const row of await names()) {
+    if (game && row.game !== game) continue;
+    if (!tokens.every(t => row.name_norm.includes(t))) continue;
+    if (row.name_norm === whole) exact.push(row);
+    else if (row.name_norm.startsWith(whole)) prefix.push(row);
+    else if (other.length < limit) other.push(row);
+  }
+  return [...exact, ...prefix, ...other].slice(0, limit);
+}
+
 export async function suggestCatalog(query: CatalogSuggestQuery): Promise<CatalogSuggestions> {
   const alias = splitGameAlias(normalizeSearchText(query.q));
   const text = alias.rest || normalizeSearchText(query.q);
@@ -274,7 +316,7 @@ export async function suggestCatalog(query: CatalogSuggestQuery): Promise<Catalo
   const map = (rows: Row[]) => rows.map(r => ({ text: r.name, game: r.game, itemCount: r.items }));
 
   const tokens = text.split(" ").slice(0, 8).map(t => `% ${likeEscape(t)}%`);
-  const { rows } = await db().query<Row>(
+  const { rows } = publicCatalog() ? { rows: await suggestFromMemory(text, game, query.limit) } : await db().query<Row>(
     `SELECT name, game, items FROM suggestion
      WHERE ' ' || name_norm LIKE ALL ($1) AND ($2::text IS NULL OR game = $2)
      ORDER BY (name_norm = $3) DESC, starts_with(name_norm, $3) DESC, stores DESC, items DESC, length(name_norm), name_norm, game
@@ -329,11 +371,37 @@ const SHELF_GAMES = ["POKEMON", "MTG", "YUGIOH", "ONE_PIECE", "LORCANA", "RIFTBO
 let summaryCache: { at: number; value: Promise<CatalogSummary> } | null = null;
 
 export function catalogSummary(): Promise<CatalogSummary> {
-  if (summaryCache && Date.now() - summaryCache.at < (snapshotMode() ? 60 * 60_000 : COUNT_TTL_MS)) return summaryCache.value;
+  if (summaryCache && Date.now() - summaryCache.at < (snapshotMode() ? 15 * 60_000 : COUNT_TTL_MS)) return summaryCache.value;
   const value = loadSummary();
   value.catch(() => (summaryCache = null));
   summaryCache = { at: Date.now(), value };
   return value;
+}
+
+const VERSION_CHECK_MS = 5 * 60_000;
+let version: { at: number; value: string | null } = { at: 0, value: null };
+/** Forgets everything remembered about the catalog, at most five minutes after another one is published. */
+export async function noticeRepublish(forget: () => void): Promise<void> {
+  if (!publicCatalog() || Date.now() - version.at < VERSION_CHECK_MS) return;
+  version = { ...version, at: Date.now() };
+  const { rows } = await db().query<{ v: string }>(`SELECT ${CATALOG_VERSION} || md5(data::text) AS v FROM summary`).catch(error => {
+    version.at = Date.now() - VERSION_CHECK_MS + 30_000; // ask again soon
+    throw error;
+  });
+  const changed = version.value !== null && version.value !== rows[0]!.v;
+  version = { at: Date.now(), value: rows[0]!.v };
+  if (!changed) return;
+  countCache.clear();
+  summaryCache = null;
+  nameList = null;
+  forget();
+}
+
+/** Opens connections and fills memory right after a start, so the visitor who woke the server does not wait for each step. */
+export async function warmCatalog(): Promise<void> {
+  await catalogSummary();
+  const { rows } = await db().query<{ v: string }>(`SELECT ${CATALOG_VERSION} AS v`);
+  await Promise.all([names(), dictionaries(db(), rows[0]!.v)]);
 }
 
 async function loadSummary(): Promise<CatalogSummary> {

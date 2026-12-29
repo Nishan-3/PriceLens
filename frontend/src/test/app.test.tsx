@@ -31,6 +31,35 @@ describe("hosted beta build", () => {
   });
 });
 
+describe("while the API is starting", () => {
+  const old = new Date(Date.now() - 30 * 3_600_000).toISOString();
+  const saved: Record<string, unknown> = {
+    home: { ...SUMMARY, builtAt: old, inStock: [{ ...ITEMS[0], price: { cents: 1450, currency: "USD", observedAt: old, isCurrent: true, inStockStores: 1 } }] },
+    cards: { games: ["MTG"], words: ["Alpha", "LEA", "Rare"], id: [1000000005], name: ["Black Lotus"], number: ["232"], game: [0], set: [0], code: [1], rarity: [2], artwork: [-1], note: [-1], year: [1993], promo: [0], sealed: [0] },
+    prices: { builtAt: old, products: [] },
+  };
+  const useSavedFiles = () => {
+    vi.stubEnv("VITE_BETA", "true");
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const name = /^\/saved\/(\w+)\.json$/.exec(url)?.[1];
+      return name ? new Response(JSON.stringify(saved[name]), { headers: { "content-type": "application/json" } }) : new Response("", { status: 503 });
+    }));
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("answers a search from the saved copy, says so, then shows the live answer", async () => {
+    useSavedFiles();
+    let wake = () => {};
+    const started = new Promise<void>(done => { wake = done; });
+    renderApp("/search?q=black+lotus", async call => { await started; return defaultHandler(call); });
+    expect(await screen.findByRole("article", {}, { timeout: 4000 })).toHaveTextContent(/Black Lotus.*Alpha · 232.*No store price/);
+    expect(screen.getByRole("complementary", { name: "Beta notice" })).toHaveTextContent(/live server is starting, so this page shows a copy saved/);
+    wake();
+    await waitFor(() => expect(screen.getAllByRole("article")).toHaveLength(ITEMS.length));
+    await waitFor(() => expect(screen.getByRole("complementary", { name: "Beta notice" })).not.toHaveTextContent(/live server is starting/));
+  });
+});
+
 describe("global navigation", () => {
   it("links to the approved domain and category routes on every page", async () => {
     for (const url of ["/", "/search?q=lapras", "/cards/152168"]) {
@@ -194,10 +223,13 @@ describe("search results", () => {
     expect(screen.getByText(/Lowest recorded price, any condition/)).toBeInTheDocument();
   });
 
-  it("loads the next page ahead of the click", async () => {
+  it("loads a page when its link is pointed at, and no page before that", async () => {
+    const user = userEvent.setup();
     const { calls } = renderApp("/search?q=lapras", defaultHandler);
-    await waitFor(() => expect(calls.some(c => c.path === SEARCH && c.params.page === 2)).toBe(true));
-    expect(calls.some(c => c.path === SEARCH && c.params.page === 3)).toBe(false);
+    const next = await screen.findByRole("link", { name: "Next" });
+    expect(calls.some(c => c.path === SEARCH && Number(c.params.page) > 1)).toBe(false);
+    await user.hover(next);
+    await waitFor(() => expect(calls.filter(c => c.path === SEARCH && c.params.page === 2)).toHaveLength(1));
   });
 
   it("offers recorded prices when nothing is in stock today", async () => {
