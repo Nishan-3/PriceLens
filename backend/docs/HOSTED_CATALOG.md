@@ -5,14 +5,19 @@ Live since Dec 28, 2026: https://pricelens-beta.onrender.com, API https://pricel
 | Part | Host | Free limits |
 |---|---|---|
 | Website | Render static site | Shares Render's free outbound allowance |
-| API | Render free web service | 512 MB RAM; sleeps after 15 idle minutes, about 1 minute to wake |
+| API | Render free web service | 512 MB RAM; sleeps after 15 idle minutes; one measured wake-up took 13.8 s, Render says about 1 minute |
 | Database | Prisma Postgres Free | 2 GB and 200,000 statements a month per workspace, PostgreSQL 17, no card |
 
 ## What it contains
-- Every eligible product of the four stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`), with prices. **No product is sold by two of these stores, so there are no comparisons**, and the site offers no comparison controls until there are. Store photos are not published.
-- Magic and Pokémon card lists from MTGJSON and TCGdex (MIT License, `frontend/public/licenses.txt`): names, sets, numbers and rarity only. These cards carry no price, say so, and rank after every priced product.
+- Every eligible product of the six stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`), with prices. **No product is sold by two of these stores, so there are no comparisons**, and the site offers no comparison controls until there are. Store photos are not published.
+- Magic cards and sealed products and Pokémon cards from MTGJSON and TCGdex (MIT License, `frontend/public/licenses.txt`): names, sets, numbers and rarity only. These cards carry no price, say so, and rank after every priced product.
 
-About 127,000 products and 95 MB on Dec 28, 2026.
+About 131,000 products and 99 MB once the catalog of the evening of Dec 28, 2026 is uploaded.
+- `frontend/public/saved/` is a copy of the same catalog. The website searches it in the browser while the API wakes up, then switches to live answers. Prices in it stop counting as current 24 hours after they were checked, so an old copy is safe. It is made with `npm run static:export` on the private computer, which also checks that it answers like the API.
+
+## Release
+1. Push to `deploy/hosted-beta` and wait for CI. Render applies changed settings in `render.yaml` by itself, and a changed API setting restarts the API on the new code. **Other code changes wait for a manual deploy**: in Render, open each service, then Manual Deploy > Deploy latest commit.
+2. Upload data only after the API runs the new code. An API that does not know a store in the database refuses to serve it.
 
 ## Set up
 Both accounts are free. If either asks for a card, stop.
@@ -45,12 +50,9 @@ Prisma has no read-only logins, so the API's password could change data if it le
 At 200,000 statements in a month Prisma stops the database until the next month (one 24-hour grace period). The API therefore answers repeated requests from memory for 10 minutes and spreads 180,000 statements over the month, about 246 an hour plus a reserve of 3,000. When that is used up, new searches return "busy" (503) while cached pages keep working. The count restarts when the API restarts, so also watch Prisma's dashboard.
 
 ## Prices expire after 24 hours
-Only prices checked in the last 24 hours count as in stock. Older ones stay visible with their date. Publish again after each daily store check. The upload is one transaction, so visitors keep the previous catalog until it succeeds, and the running API picks up the new one by itself (cached pages within 10 minutes, homepage totals within an hour).
+Only prices checked in the last 24 hours count as in stock. Older ones stay visible with their date. Publish again after each daily store check. The upload is one transaction, so visitors keep the previous catalog until it succeeds, and the running API picks up the new one by itself (within about 15 minutes).
 
 ## Undo
 - Take the site down: suspend both services in Render.
 - Bad data: fix the local copy and upload again.
 - Leaked password: revoke that credential in Prisma and update `DATABASE_URL` in Render.
-
-## Not verified until accounts exist
-Certificate checking and `CREATE EXTENSION pg_trgm` on Prisma itself, its speed from Render, Render's proxy count and wake-up time, and whether either signup asks for a card.
