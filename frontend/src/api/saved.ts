@@ -9,7 +9,9 @@ import { API_BASE_URL, ApiError, isBeta } from "./client";
 import type { CatalogSummary } from "./types";
 
 /** A warm API answers in about 0.1 to 0.3 seconds; after this it is probably asleep. */
-export const PATIENCE_MS = 1_200;
+export const PATIENCE_MS = 900;
+/** Once one request is late, the next ones do not each wait that long again. */
+const PATIENCE_ASLEEP_MS = 100;
 const GIVE_UP_MS = 180_000;
 
 let waiting = 0;
@@ -70,13 +72,15 @@ export async function liveOrSaved<T>(client: QueryClient, key: QueryKey, live: (
     return live();
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<"late">(done => { timer = setTimeout(() => done("late"), PATIENCE_MS); });
+  const late = new Promise<"late">(done => { timer = setTimeout(() => done("late"), waiting > 0 ? PATIENCE_ASLEEP_MS : PATIENCE_MS); });
   const first = await Promise.race([answer.then(value => ({ value })), late]).finally(() => clearTimeout(timer));
   if (first !== "late") return first.value;
 
   waiting++;
   const done = () => { waiting--; notify(); };
   answer.then(done, done);
+  // Whatever page this is, a search is the likely next step.
+  void savedCatalog().catch(() => undefined);
   const copy = Promise.all([saved(), savedSummary()]).then(([value, summary]) => {
     if (value !== null) { savedAt = summary.builtAt; notify(); }
     return value;
