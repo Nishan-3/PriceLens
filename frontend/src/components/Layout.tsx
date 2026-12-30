@@ -59,7 +59,7 @@ export function Layout() {
       )}
       {isBeta() && (
         <aside className={styles.beta} aria-label="Beta notice">
-          Beta: many prices are not from today. Check the store before you buy.
+          Beta: a few stores so far. Check the store before you buy.
           <span role="status">{savedAt && ` The live server is starting, so this page shows a copy saved ${formatRecorded(savedAt)}.`}</span>
         </aside>
       )}

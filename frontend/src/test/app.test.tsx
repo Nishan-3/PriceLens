@@ -2,8 +2,9 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type ApiResult } from "../api/client";
-import { ITEMS, SUMMARY, allStaleGroup, makeDetail, makeSuggestions } from "../api/fixtures";
+import { ITEMS, SUMMARY, allStaleGroup, makeDetail, makeOffer, makeSuggestions } from "../api/fixtures";
 import { SUGGEST_DEBOUNCE_MS } from "../components/SearchBox";
+import { pricePositions } from "../pages/HomePage";
 import { renderApp, type Call, type Handler } from "./render";
 
 // jsdom 27+ drops the space between some elements in accessible names (" ?" below); journey.spec.ts checks the first two exactly.
@@ -111,7 +112,8 @@ describe("hosted beta build", () => {
 
   it("fills the homepage with products that have prices and counts games by them", async () => {
     vi.stubEnv("VITE_BETA", "true");
-    renderApp("/", hosted);
+    // Stores that share no product: nothing on the page may speak of comparing.
+    renderApp("/", call => (call.path === "/api/catalog/summary" ? { data: { ...HOSTED, multiStoreCards: 0, comparableCards: 0, shelves: [] } } : hosted(call)));
     for (const [title, name] of [["Singles", "Single Pick"], ["Sealed products", "Sealed Pick"], ["Premium collectibles", "Premium Pick"], ["$5 and under", "Budget Pick"]]) {
       expect((await screen.findByRole("heading", { name: title })).closest("section")).toHaveTextContent(name!);
     }
@@ -215,6 +217,47 @@ describe("homepage", () => {
     expect(screen.getByRole("heading", { name: "In stock today" }).closest("section")).toHaveTextContent("Snorlax");
   });
 
+  it("compares one product across stores, with a dot for each", async () => {
+    const compare = [{ item: { ...ITEMS[0]!, id: "9" }, condition: "NM", prices: [1000, 1500, 4000], cheapestStore: "Dapper Games", observedAt: new Date().toISOString() }];
+    renderApp("/", call => (call.path === "/api/catalog/summary" ? { data: { ...SUMMARY, compare } } : defaultHandler(call)));
+    const section = (await screen.findByRole("heading", { name: "Compare prices" })).closest("section")!;
+    const row = within(section).getByRole("link", { name: /Lapras/ });
+    expect(row).toHaveAttribute("href", "/cards/9");
+    expect(row).toHaveTextContent(/Near mint.*3 stores, \$10\.00 to \$40\.00.*\$10\.00.*Dapper Games/i);
+    expect(row.querySelectorAll("i")).toHaveLength(3);
+    expect(within(section).getByRole("link", { name: /See all/ })).toHaveAttribute("href", "/search?minStores=2");
+    // The comparison replaces the row of widely stocked products.
+    expect(screen.queryByRole("heading", { name: "Widely stocked" })).not.toBeInTheDocument();
+  });
+
+  it("shows how far apart the prices are in the largest gaps", async () => {
+    const spreads = [{ item: { ...ITEMS[0]!, id: "9" }, condition: "NM", prices: [1000, 1500, 2400], cheapestStore: "Dapper Games", observedAt: "2026-12-18T12:00:00Z" }];
+    renderApp("/", call => (call.path === "/api/catalog/summary" ? { data: { ...SUMMARY, spreads } } : defaultHandler(call)));
+    const section = (await screen.findByRole("heading", { name: "Biggest price gaps" })).closest("section")!;
+    expect(within(section).getByRole("link")).toHaveTextContent(/3 stores, \$10\.00 to \$24\.00, \$14\.00 apart.*Dapper Games, Dec 18/);
+    expect(section).not.toHaveTextContent(/in stock at/i);
+  });
+
+  it("orders past prices by amount and marks the lowest one recorded", async () => {
+    const group = allStaleGroup();
+    group.offers = [];
+    group.excludedOffers = [["a", 900, true], ["b", 700, false], ["c", 800, true]].map(([id, itemPriceCents, inStock]) => {
+      const o = makeOffer({ itemPriceCents: itemPriceCents as number, inStock: inStock as boolean, hoursAgo: 90 });
+      return { ...o, listingId: `x${id}`, retailer: { ...o.retailer, id: id as string, name: `Store ${id}` } };
+    });
+    renderApp("/cards/152168", call => (call.path === "/api/catalog/items/152168" ? { data: makeDetail([group]) } : defaultHandler(call)));
+    const rows = within(await screen.findByRole("rowgroup", { name: "Past prices" })).getAllByRole("row").slice(1);
+    expect(rows.map(r => within(r).getByRole("rowheader").textContent)).toEqual(["Store b", "Store c", "Store a"].map(s => expect.stringContaining(s)));
+    expect(rows[0]).toHaveTextContent(/\$7\.00.*Lowest recorded.*Was sold out/);
+    expect(rows[1]).not.toHaveTextContent(/Lowest/);
+  });
+
+  it("places prices by ratio, and equal prices together", () => {
+    expect(pricePositions([100, 1000, 10000]).map(Math.round)).toEqual([0, 50, 100]);
+    expect(pricePositions([500, 500])).toEqual([0, 0]);
+    expect(pricePositions([5900, 5999])[1]).toBeLessThan(3);
+  });
+
   it("leads with high-value products and never repeats them as in stock", async () => {
     renderApp("/", call =>
       call.path === "/api/catalog/summary" ? { data: { ...SUMMARY, inStock: [...SUMMARY.valuable, ...SUMMARY.inStock] } } : defaultHandler(call),
@@ -298,7 +341,7 @@ describe("search results", () => {
     await waitFor(() => expect(router.state.location.search).toContain("condition=NM"));
   });
 
-  it("shows a current price as in stock and dates every other price", async () => {
+  it("shows a current price as in stock and every other price dated, in the past tense", async () => {
     renderApp("/search?q=lapras", defaultHandler);
     const [current, past, none, , storeItem] = await screen.findAllByRole("article");
     expect(current).toHaveTextContent(/Fossil · 10\/62.*\$14\.50.*In stock.*4 stores/);
@@ -309,7 +352,7 @@ describe("search results", () => {
     expect(none).not.toHaveTextContent("$");
     expect(storeItem).toHaveTextContent(/Baseball.*\$89\.99.*Dapper Games/);
     expect(within(storeItem!).getByRole("link")).toHaveAttribute("href", "/cards/s501");
-    expect(screen.getByText(/Lowest price seen, any condition/)).toBeInTheDocument();
+    expect(screen.getByText(/Lowest in-stock price, any condition/)).toBeInTheDocument();
   });
 
   it("never presents a past or sold-out price as available, in results or in autocomplete", async () => {
@@ -462,17 +505,17 @@ describe("card page", () => {
     renderApp("/cards/152168", call => (call.path === ITEM ? { data: makeDetail([allStaleGroup()]) } : defaultHandler(call)));
     const t = await table("Moderately Played");
     expect(within(t).queryByRole("rowgroup", { name: "Current offers" })).not.toBeInTheDocument();
-    expect(screen.getByText(/(Was in stock|Sold out|Seen) \w{3} \d+$/)).toBeInTheDocument();
+    expect(screen.getAllByText(/(Was in stock|Sold out|Seen) \w{3} \d+$/)[0]).toBeInTheDocument();
     expect(screen.queryByText("In stock")).not.toBeInTheDocument();
   });
 
-  it("shows the recorded price range with its dates and says none of it is current", async () => {
+  it("shows the recorded price range, the difference and the dates", async () => {
     const recorded = { stores: 3, currentStores: 0, lowestCents: 450, highestCents: 900, spreadCents: 450, spreadPercent: 100, oldestAt: "2026-10-03T12:00:00Z", newestAt: "2026-12-20T12:00:00Z" };
     const group = { ...allStaleGroup(), recorded };
     group.excludedOffers = group.excludedOffers.map((o, i) => (i === 0 ? { ...o, language: null } : o));
     renderApp("/cards/152168", call => (call.path === ITEM ? { data: makeDetail([group]) } : defaultHandler(call)));
     const line = await screen.findByText(/^Recorded at 3 stores from/);
-    expect(line).toHaveTextContent(/\$4\.50 to \$9\.00, Oct 3.* to Dec 20.*None in stock in the last 24 hours/);
+    expect(line).toHaveTextContent(/\$4\.50 to \$9\.00, a difference of \$4\.50\. Seen Oct 3.* to Dec 20.*none in stock in the last 24 hours/);
     expect(screen.getByText("Language not stated")).toBeInTheDocument();
   });
 

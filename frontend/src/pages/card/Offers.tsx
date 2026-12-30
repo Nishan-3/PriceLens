@@ -66,7 +66,7 @@ export function byStore(offers: Offer[]): { offer: Offer; more: number }[] {
 function Row({ o, more, current, rec, lowest, language, shipping, only }: { shipping: boolean; only: boolean; o: Offer; more: number; current: boolean; rec: Recommendation | null; lowest: boolean; language: string | null }) {
   const p = current ? rowPrice(o, rec) : { cents: o.itemPriceCents, delivered: false };
   const ship = describeShipping(o);
-  const checked = o.freshness.lastCheckedAt;
+  const checked = o.freshness.lastCheckedAt ?? o.freshness.observedAt;
   return (
     <tr data-lowest={lowest || undefined} data-recorded={!current || undefined}>
       <th scope="row" className={styles.store}>
@@ -76,7 +76,7 @@ function Row({ o, more, current, rec, lowest, language, shipping, only }: { ship
       </th>
       <td className={styles.price}>
         <span className="num">{formatCents(p.cents, o.currency) ?? "No price"}</span>
-        {lowest && <span className={styles.lowest}>{p.delivered ? "Lowest delivered" : "Lowest price"}</span>}
+        {lowest && <span className={styles.lowest}>{p.delivered ? "Lowest delivered" : current ? "Lowest price" : "Lowest recorded"}</span>}
       </td>
       {shipping && (
         <td className={styles.shipping} title={ship.detail}>
@@ -87,13 +87,9 @@ function Row({ o, more, current, rec, lowest, language, shipping, only }: { ship
         <span className={current ? styles.inStock : undefined}>{availability(o, current)}</span>
       </td>
       <td className={styles.checked}>
-        {checked ? (
-          <time dateTime={checked} title={formatDateTime(checked) ?? undefined}>
-            {formatAge(checked)}
-          </time>
-        ) : (
-          "Never"
-        )}
+        <time dateTime={checked} title={formatDateTime(checked) ?? undefined}>
+          {formatAge(checked)}
+        </time>
       </td>
       <td className={styles.action}>
         <StoreLink offer={o} primary={current || (only && o.inStock !== false && o.availableQuantity !== 0)} />
@@ -109,7 +105,10 @@ function Row({ o, more, current, rec, lowest, language, shipping, only }: { ship
 export function OfferTable({ group, label }: { group: OfferGroup; label: string }) {
   const rec = lowestRecommendation(group);
   const current = rankOffers(currentOffers(group), rec);
-  const recorded = recordedOffers(group);
+  // By price, so the table reads as a comparison; each row still says whether that store had it.
+  const recorded = recordedOffers(group).sort((a, b) => a.itemPriceCents! - b.itemPriceCents!);
+  const past = byStore(recorded);
+  const low = !current.length && past.length > 1 && past[0]!.offer.itemPriceCents! < past.at(-1)!.offer.itemPriceCents! ? past[0]!.offer.itemPriceCents : null;
   const lowest = rec?.isCrossRetailer ? lowestListingIds(group, rec) : new Set<string>();
   const stores = new Set([...current, ...recorded].map(o => o.retailer.id)).size;
   if (!stores) return null;
@@ -150,8 +149,8 @@ export function OfferTable({ group, label }: { group: OfferGroup; label: string 
                 Past prices <span>may have changed or sold</span>
               </th>
             </tr>
-            {byStore(recorded).map(({ offer: o, more }) => (
-              <Row key={o.listingId} {...row} o={o} more={more} current={false} language={group.compatibility.language} rec={null} lowest={false} />
+            {past.map(({ offer: o, more }) => (
+              <Row key={o.listingId} {...row} o={o} more={more} current={false} language={group.compatibility.language} rec={null} lowest={low !== null && o.itemPriceCents === low} />
             ))}
           </tbody>
         )}

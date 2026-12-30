@@ -3,6 +3,7 @@
  * starting. Matching and order follow backend/src/catalog/repository.ts; `npm run static:export` compares the two.
  */
 import type { CatalogItem, CatalogSummary, ItemDetail, OfferGroup, Suggestions } from "../api/types";
+import { stockRank } from "./comparison";
 import type { Printing, SearchState } from "./searchState";
 
 const DAY_MS = 86_400_000;
@@ -87,7 +88,7 @@ export function slips(a: string, b: string): number {
   return Math.min(3, row[b.length]!);
 }
 
-const stockOf = (o: OfferGroup["offers"][number]) => (o.inStock === false || o.availableQuantity === 0 ? "OUT" : o.inStock ? "IN" : "UNKNOWN");
+const stockOf = (o: OfferGroup["offers"][number]) => (["IN", "UNKNOWN", "OUT"] as const)[stockRank(o)]!;
 
 /** The same product as it stands now: offers checked over 24 hours ago become dated history, as they do in the API. */
 export function ageDetail(detail: ItemDetail, now = Date.now()): ItemDetail {
@@ -118,9 +119,9 @@ export function ageDetail(detail: ItemDetail, now = Date.now()): ItemDetail {
   });
   const { price } = detail.item;
   if (!price?.isCurrent || isCurrentAt(price.observedAt, now)) return { item: detail.item, groups };
-  // No longer current, so the price shown is the lowest one on record.
+  // No longer current, so the price shown is the lowest one in stock when last seen, as in the catalog build.
   const recorded = groups.flatMap(g => [...g.offers, ...g.excludedOffers]).filter(o => o.currency === price.currency && o.itemPriceCents !== null)
-    .sort((a, b) => a.itemPriceCents! - b.itemPriceCents! || Date.parse(b.freshness.observedAt) - Date.parse(a.freshness.observedAt))[0];
+    .sort((a, b) => stockRank(a) - stockRank(b) || a.itemPriceCents! - b.itemPriceCents! || Date.parse(b.freshness.observedAt) - Date.parse(a.freshness.observedAt))[0];
   const cents = recorded?.itemPriceCents ?? price.cents;
   return { item: { ...detail.item, price: { ...price, cents, observedAt: recorded?.freshness.observedAt ?? price.observedAt, isCurrent: false, stock: recorded ? stockOf(recorded) : "UNKNOWN", inStockStores: 0 } }, groups };
 }

@@ -4,8 +4,14 @@ import { expect, test } from "@playwright/test";
 /**
  * Read-only checks against the real local catalog. Set E2E_SHOTS to a folder to save screenshots.
  * E2E_LIVE_BASE_URL=http://localhost:5180 npx playwright test --project=live
+ * E2E_LIVE_API_URL is needed only when the API has another address than the website.
  */
 test.skip(!process.env.E2E_LIVE_BASE_URL, "E2E_LIVE_BASE_URL not set");
+
+const total = async (page: import("@playwright/test").Page, query: string) => {
+  const found = await page.request.get(`${process.env.E2E_LIVE_API_URL ?? ""}/api/catalog/search?${query}&limit=1`);
+  return ((await found.json()) as { pagination: { total: number } }).pagination.total;
+};
 
 const PAGES = {
   home: "/",
@@ -42,9 +48,9 @@ for (const [view, viewport] of Object.entries(VIEWS)) {
 
     test("card page compares stores, current or dated", async ({ page }) => {
       // Whether any widely sold card was checked today depends on the data, so the API says which case to expect.
-      const found = await page.request.get("/api/catalog/search?game=POKEMON&minStores=4&inStock=true&limit=1");
-      const current = ((await found.json()) as { pagination: { total: number } }).pagination.total > 0;
-      await page.goto(`/search?game=POKEMON&minStores=4${current ? "&inStock=true" : ""}`);
+      const wide = (await total(page, "game=POKEMON&minStores=4")) > 0 ? "game=POKEMON&minStores=4" : "minStores=2";
+      const current = (await total(page, `${wide}&inStock=true`)) > 0;
+      await page.goto(`/search?${wide}${current ? "&inStock=true" : ""}`);
       await page.getByRole("article").first().getByRole("link").click();
       await expect(page).toHaveURL(/\/cards\/\d+/);
       const table = page.getByRole("table", { name: /Store prices/ });
@@ -66,7 +72,9 @@ for (const [view, viewport] of Object.entries(VIEWS)) {
 }
 
 test("paging reaches the end of the full catalog", async ({ page }) => {
-  await page.goto("/search?page=40000");
+  const pages = Math.floor((await total(page, "page=1")) / 24);
+  expect(pages).toBeGreaterThan(1000);
+  await page.goto(`/search?view=all&page=${pages}`);
   await expect(page.getByRole("article").first()).toBeVisible();
   await expect(page.getByRole("article")).toHaveCount(24);
 });

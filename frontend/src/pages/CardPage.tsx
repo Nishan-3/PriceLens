@@ -43,7 +43,7 @@ function Headline({ group }: { group: OfferGroup }) {
         </span>
       ) : (
         <span className={styles.priceNote}>
-          {groupStores(group) > 1 && "Lowest price seen. "}
+          {groupStores(group) > 1 && { IN: "Lowest in-stock price. ", OUT: "Sold out at every store. ", UNKNOWN: "Lowest price seen. " }[s.stock]}
           {s.stock === "OUT" ? "Sold out" : s.stock === "IN" ? "Was in stock" : "Seen"} {formatRecorded(s.observedAt)}
         </span>
       )}
@@ -51,16 +51,16 @@ function Headline({ group }: { group: OfferGroup }) {
   );
 }
 
-/** What stores have asked for exactly this printing and condition, with the dates, so old prices never pass for current ones. */
+/** What stores have asked for exactly this printing and condition, the difference, and the dates, so old prices never pass for current ones. */
 function RecordedRange({ group }: { group: OfferGroup }) {
   const r = group.recorded;
   if (!r || r.spreadCents === 0) return null;
-  const [from, to] = [formatRecorded(r.oldestAt), formatRecorded(r.newestAt)];
   const { currency } = group.compatibility;
+  const [from, to] = [formatRecorded(r.oldestAt), formatRecorded(r.newestAt)];
   return (
     <p className={styles.range}>
-      Recorded at {plural(r.stores, "store")} from <span className="num">{formatCents(r.lowestCents, currency)}</span> to <span className="num">{formatCents(r.highestCents, currency)}</span>
-      {from === to ? `, ${from}` : `, ${from} to ${to}`}. {r.currentStores === 0 ? "None" : r.currentStores} in stock in the last 24 hours.
+      Recorded at {plural(r.stores, "store")} from <span className="num">{formatCents(r.lowestCents, currency)}</span> to <span className="num">{formatCents(r.highestCents, currency)}</span>, a difference of <strong className="num">{formatCents(r.spreadCents, currency)}</strong>.
+      Seen {from === to ? from : `${from} to ${to}`}; {r.currentStores === 0 ? "none" : r.currentStores} in stock in the last 24 hours.
     </p>
   );
 }

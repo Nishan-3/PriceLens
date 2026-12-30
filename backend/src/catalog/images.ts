@@ -85,7 +85,9 @@ export function createResolver(names: readonly string[], sources: Record<string,
 
 const file = (path: string) => readFileSync(new URL(`../../config/${path}`, import.meta.url));
 const names = (process.env.CARD_IMAGE_SOURCES ?? "").split(",").map(s => s.trim()).filter(Boolean);
+/** A private catalog has its own product ids, so it brings its own index; the rules about sources stay the same. */
+const indexFile = (name: string) => (process.env.CARD_IMAGE_INDEX_DIR ? readFileSync(`${process.env.CARD_IMAGE_INDEX_DIR}/${name}.bin`) : file(`images/${name}.bin`));
 /** Null when no source is switched on; answers are then exactly what they were before pictures existed. */
 export const images: Resolver | null = names.length
-  ? createResolver(names, (JSON.parse(file("image-sources.json").toString()) as { sources: Record<string, Source> }).sources, name => file(`images/${name}.bin`))
+  ? createResolver(names, (JSON.parse(file("image-sources.json").toString()) as { sources: Record<string, Source> }).sources, indexFile)
   : null;

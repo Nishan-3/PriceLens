@@ -76,11 +76,17 @@ export interface CatalogSummary {
   stores: number;
   multiStoreCards: number;
   comparableCards: number;
+  /** Products at least two stores had in stock in the same printing and condition; absent in older builds. */
+  stockedAtTwo?: number;
   games: { domain: CollectibleDomain; game: string; products: number; sealed: number }[];
   shelves: { game: string; items: CatalogItem[] }[];
   inStock: CatalogItem[];
   /** High-priced products, at most two per game. */
   valuable: CatalogItem[];
+  /** The same product in the same condition at several stores. Absent from older servers. */
+  compare?: Comparison[];
+  /** The largest differences between stores for the same product and condition. */
+  spreads?: Comparison[];
   /** Only products with a store price. Absent from older servers and from the local catalog. */
   shop?: {
     games: { domain: CollectibleDomain; game: string; priced: number }[];
@@ -90,6 +96,17 @@ export interface CatalogSummary {
     sealed: CatalogItem[];
     budget: CatalogItem[];
   };
+}
+
+/** One product at stores that each showed it in stock when last seen. */
+export interface Comparison {
+  item: CatalogItem;
+  /** "NM", "PSA 10" or null for sealed products. */
+  condition: string | null;
+  /** Lowest price of each store in US cents, lowest first. */
+  prices: number[];
+  cheapestStore: string;
+  observedAt: string;
 }
 
 export interface ItemDetail {

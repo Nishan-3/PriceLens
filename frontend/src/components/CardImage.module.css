@@ -5,7 +5,7 @@
   width: 100%;
   aspect-ratio: 1 / 1.12;
   overflow: hidden;
-  background: var(--color-surface-muted);
+  background: linear-gradient(160deg, color-mix(in srgb, var(--game) 9%, #fff), color-mix(in srgb, var(--game) 24%, #fff));
   border-radius: var(--radius-lg);
 }
 

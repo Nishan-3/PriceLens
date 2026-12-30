@@ -136,7 +136,7 @@ export default function SearchPage() {
                     <span className="num">{formatCount(total)}</span> {resultsWord} ·{" "}
                   </>
                 )}
-                {unpriced ? "No store prices for these yet" : state.condition && state.condition !== "UNKNOWN" ? `Lowest price for ${CONDITION_LABELS[state.condition] ?? `${state.condition} graded`}` : "Lowest price seen, any condition"}
+                {unpriced ? "No store prices for these yet" : state.condition && state.condition !== "UNKNOWN" ? `Lowest in-stock price for ${CONDITION_LABELS[state.condition] ?? `${state.condition} graded`}` : "Lowest in-stock price, any condition. Sold-out prices are marked"}
                 {result.isFetching && <span> · updating…</span>}
               </>
             ) : result.isPending ? (
@@ -240,7 +240,7 @@ export default function SearchPage() {
             <EmptyState title={chips.length ? "Nothing matches these filters" : view === "priced" ? "No store prices yet" : "Nothing found"}>
               <p>
                 {state.inStock
-                  ? "Only products with a store offer checked in the last 24 hours are shown."
+                  ? "No store has this in stock today, as far as PriceLens knows."
                   : chips.length
                     ? "Try removing a filter."
                     : view === "priced"

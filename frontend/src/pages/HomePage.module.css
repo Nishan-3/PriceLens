@@ -1,7 +1,7 @@
 /* Only the artwork is cut at the band's edge; the search suggestions must be able to hang below it. */
 .hero {
   overflow-x: clip;
-  background: var(--color-accent-soft);
+  background: var(--color-ink);
 }
 
 .heroInner {
@@ -22,6 +22,7 @@
   max-width: 11ch;
   font-size: var(--text-display);
   line-height: 1.04;
+  color: #fff;
   letter-spacing: -0.045em;
 }
 
@@ -33,10 +34,10 @@
 .counts {
   min-height: 1.5em;
   margin-top: var(--space-4);
-  color: var(--color-ink-3);
+  color: #c3cce0; /* 10:1 on ink */
 }
 
-/* Three cards fanned out, larger than the band so they are cut by its edge. */
+/* Up to five cards fanned out, larger than the band so they are cut by its edge. */
 .heroArt {
   position: relative;
   isolation: isolate;
@@ -64,6 +65,140 @@
   transform: translate(12%, -34%) rotate(16deg);
 }
 
+/* The two outer cards only fit beside the wide layout. */
+.heroArt > span:nth-child(4) {
+  z-index: -2;
+  transform: translate(-128%, -2%) rotate(-19deg);
+}
+
+.heroArt > span:nth-child(5) {
+  z-index: -2;
+  transform: translate(62%, -8%) rotate(27deg);
+}
+
+/* A full-width band, so the page changes ground as it is scrolled. */
+.band {
+  margin-top: var(--space-16);
+  padding-block: var(--space-12);
+  background: #fff4e2;
+}
+
+.band[data-tone="ink"] {
+  --color-ink-2: #dde3f0;
+  --color-ink-3: #b4bdd1; /* 9:1 on ink */
+  --color-accent: #a9c1ff;
+  --color-accent-hover: #fff;
+  --color-positive: #6ee7b7;
+  background: var(--color-ink);
+  color: #fff;
+}
+
+.band[data-tone="ink"] a {
+  color: #fff;
+}
+
+.band[data-tone="ink"] + .band,
+.band + .band {
+  margin-top: 0;
+}
+
+.lead {
+  margin: calc(var(--space-3) * -1) 0 var(--space-4);
+  color: var(--color-ink-3);
+}
+
+.compare {
+  border-top: var(--border);
+}
+
+.compareRow {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(150px, 0.6fr);
+  align-items: center;
+  gap: var(--space-5);
+  padding: var(--space-3) var(--space-2);
+  border-bottom: var(--border);
+  color: var(--color-ink);
+  text-decoration: none;
+}
+
+.compareRow:hover {
+  background: var(--color-surface-muted);
+  color: var(--color-ink);
+}
+
+.compareName,
+.best,
+.spread {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.compareName strong,
+.compareName span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compareName strong {
+  font-size: var(--text-md);
+}
+
+.compareName span,
+.ends,
+.best span {
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
+}
+
+.line {
+  position: relative;
+  height: 14px;
+  margin: 0 8px 4px;
+}
+
+.line::before {
+  content: "";
+  position: absolute;
+  inset: 6px -8px;
+  border-radius: 1px;
+  background: var(--color-border);
+}
+
+.line i {
+  position: absolute;
+  top: 1px;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #7d8bab;
+}
+
+.line i[data-low] {
+  z-index: 1;
+  top: -2px;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  background: var(--color-positive);
+}
+
+.best {
+  align-items: flex-end;
+  text-align: right;
+}
+
+.best strong {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-heavy);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
 .section {
   margin-top: var(--space-16);
 }
@@ -76,77 +211,71 @@
   margin-bottom: var(--space-5);
 }
 
+/* The two largest games get half a row each, the others a quarter. */
 .tiles {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-4);
+}
+
+.tiles > li:nth-child(-n + 2) {
+  grid-column: span 2;
 }
 
 .tile {
   position: relative;
   display: flex;
-  height: 132px;
+  align-items: flex-end;
+  height: 148px;
   overflow: hidden;
   padding: var(--space-5);
   border-radius: var(--radius-lg);
-  background: var(--color-surface-muted);
-  color: var(--color-ink);
+  background: var(--game);
+  color: #fff;
   text-decoration: none;
-  transition: background var(--dur) var(--ease);
 }
 
 .tile:hover {
-  background: var(--color-accent-soft);
-  color: var(--color-ink);
+  color: #fff;
 }
 
 .tileText {
   position: relative;
   z-index: 1;
-  max-width: 62%;
 }
 
 .tileName {
   display: block;
-  font-size: 1.125rem;
+  font-size: 1.375rem;
   font-weight: var(--weight-heavy);
-  line-height: 1.4rem;
-  letter-spacing: -0.015em;
+  line-height: 1.6rem;
+  letter-spacing: -0.02em;
 }
 
 .tileCount {
-  color: var(--color-ink-3);
   font-size: var(--text-sm);
 }
 
+/* The pattern fades into the plain colour the text stands on. */
 .tileArt {
   position: absolute;
-  top: 24px;
-  right: 26px;
-  width: 104px;
-  filter: drop-shadow(0 8px 14px rgb(19 28 54 / 0.2));
-  transform: rotate(8deg);
-  transition: transform 260ms var(--ease);
+  inset: 0 0 0 38%;
+  mask-image: linear-gradient(90deg, transparent, #000 45%);
+  transition: transform 320ms var(--ease);
 }
 
-.tileArt[data-sealed] {
-  top: 10px;
-  right: 16px;
-  width: 128px;
-  transform: none;
+.tileArt svg {
+  width: 100%;
+  height: 100%;
 }
 
 .tile:hover .tileArt {
-  transform: translateY(-6px) rotate(5deg);
-}
-
-.tile:hover .tileArt[data-sealed] {
-  transform: translateY(-4px);
+  transform: scale(1.06);
 }
 
 .tileSkeleton {
   display: block;
-  height: 132px;
+  height: 148px;
   border-radius: var(--radius-lg);
 }
 
@@ -184,27 +313,6 @@
   gap: var(--space-5);
 }
 
-/* Below this width a long name would run into the picture, so the picture sits under the text. */
-@media (max-width: 1180px) {
-  .tile,
-  .tileSkeleton {
-    height: 156px;
-  }
-  .tileText {
-    max-width: none;
-  }
-  .tileArt {
-    top: 88px;
-    right: 18px;
-    width: 72px;
-  }
-  .tileArt[data-sealed] {
-    top: 68px;
-    right: 10px;
-    width: 86px;
-  }
-}
-
 @media (max-width: 900px) {
   .heroInner {
     grid-template-columns: minmax(0, 1fr);
@@ -231,8 +339,28 @@
   .heroArt > span:nth-child(3) {
     transform: translate(28%, 24px) rotate(12deg);
   }
+  .heroArt > span:nth-child(n + 4) {
+    display: none;
+  }
+  .compareRow {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+    gap: var(--space-2) var(--space-3);
+  }
+  .spread {
+    grid-column: 2 / -1;
+    grid-row: 2;
+  }
+  .compareArt {
+    grid-row: 1 / 3;
+  }
+  .compareName strong {
+    font-size: var(--text-base);
+    line-height: 1.25;
+    white-space: normal;
+  }
   /* A row that scrolls sideways; the next product shows at the edge. */
-  .section .cards {
+  .section .cards,
+  .band .cards {
     display: flex;
     gap: var(--space-4);
     margin-inline: calc(var(--page-pad) * -1);
@@ -248,16 +376,32 @@
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .tile:hover .tileArt {
+    transform: none;
+  }
+}
+
 @media (max-width: 760px) {
+  .best span {
+    max-width: 130px;
+  }
   .section {
     margin-top: var(--space-12);
+  }
+  .tiles > li:nth-child(-n + 2) {
+    grid-column: auto;
   }
   .tiles {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-3);
   }
   .tile {
+    height: 116px;
     padding: var(--space-4);
+  }
+  .tileArt {
+    inset: 0 0 34% 30%;
   }
   .tileName {
     font-size: 1rem;

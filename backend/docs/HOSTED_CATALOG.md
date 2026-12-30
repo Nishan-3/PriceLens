@@ -9,13 +9,18 @@ Live since Dec 28, 2026: https://pricelens-beta.onrender.com, API https://pricel
 | Database | Prisma Postgres Free | 2 GB and 200,000 statements a month per workspace, PostgreSQL 17, no card |
 
 ## What it contains
-- Every eligible product of the 48 stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`), with prices: 1,721,851 offers of 407,079 products, 37,973 of them comparable between stores. Store photos are not published.
-- **Six of these stores were cleared before. For the other 42, no terms that forbid it were found, and they have not given permission.** The owner accepted that on Dec 30, 2026 for this portfolio site. Stores known to forbid it stay out.
-- Most prices of the 42 stores were last checked Dec 16 to 22, 2026. They are shown as past prices, never as in stock now.
+- Every eligible product of the six stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`), with prices. **No product is sold by two of these stores, so there are no comparisons**, and the site offers no comparison controls until there are. Store photos are not published.
 - Magic cards and sealed products and Pokémon cards from MTGJSON and TCGdex (MIT License, `frontend/public/licenses.txt`): names, sets, numbers and rarity only. These cards carry no price, say so, and rank after every priced product.
 
-About 537,000 products and 520 MB of the 2 GB.
-- `frontend/public/saved/` is a small copy of the earlier six-store catalog (a copy of all prices would be too large to download). The website searches it in the browser while the API wakes up, then switches to live answers. Prices in it stop counting as current 24 hours after they were checked, so an old copy is safe. It is made with `npm run static:export` on the private computer, which also checks that it answers like the API.
+About 131,000 products and 99 MB once the catalog of the evening of Dec 28, 2026 is uploaded.
+- `frontend/public/saved/` is a copy of the same catalog. The website searches it in the browser while the API wakes up, then switches to live answers. Prices in it stop counting as current 24 hours after they were checked, so an old copy is safe. It is made with `npm run static:export` on the private computer, which also checks that it answers like the API.
+
+## Homepage comparisons
+- `summary.compare` holds up to 8 products, one per game in turn, with the lowest US dollar price of each store that had the same condition in stock when last seen. `summary.spreads` holds up to 6 with the largest difference: three or more stores, at least $5 apart, and no price far from the middle one. Both are empty while no two published stores sell the same product.
+- A larger build stores `stock_rank` and names its candidates in `summary.data.stocked`. Smaller builds need neither.
+
+## Main price
+Tiles, the price sort and the headline lead with the lowest price in stock when last seen, and with a sold-out one only when no store had it. The table of past prices is ordered by amount, marks the lowest recorded price and gives every price its date.
 
 ## How search answers
 - **Order:** whole-word matches first, then priced products, then the closest name. `charizard 4/102` finds that card before longer numbers.
@@ -62,7 +67,7 @@ At 200,000 statements in a month Prisma stops the database until the next month 
 - Browsing opens on products with a store price (`minStores=1`); "Full catalog" (`view=all`) shows everything. A typed search always looks at everything, with priced products first.
 - The homepage rows come from `shop` in `/api/catalog/summary`: two extra statements at most every 15 minutes. They leave out products the store showed as sold out.
 - `printing` filters by foil, borderless, extended art, showcase, full art, serialized or promo. Foil is read from the store's title. An older API answers 400 to this filter, so deploy the API before the website.
-- **Pictures (off by default):** `CARD_IMAGE_SOURCES=scryfall` on the API adds `image` to Magic cards: addresses at Scryfall in three sizes, plus the credit. Which sources may be used, why and under which conditions is in `backend/config/image-sources.json`; the API refuses any other. Nothing is copied: visitors' browsers load the files from `cards.scryfall.io`. `config/images/scryfall.bin` holds the matches and is rebuilt with `src/scripts/buildImageIndex.ts` after the card list changes. To remove all pictures at once, delete the setting and restart the API.
+- **Pictures (off by default):** `CARD_IMAGE_SOURCES=scryfall` on the API adds `image` to Magic cards: addresses at Scryfall in three sizes, plus the credit. Which sources may be used, why and under which conditions is in `backend/config/image-sources.json`; the API refuses any other. Nothing is copied: visitors' browsers load the files from `cards.scryfall.io`. `config/images/scryfall.bin` holds the matches and is rebuilt with `src/scripts/buildImageIndex.ts` after the card list changes. To remove all pictures at once, delete the setting and restart the API. `CARD_IMAGE_INDEX_DIR` points a private catalog with other product ids to its own index.
 - No product photos are published, because no source has clearly given permission. `ProductArt.tsx` draws a PriceLens illustration from the game, number and product type. To use permitted photos later, fill `imageUrl`, change the Content-Security-Policy in `render.yaml` and the photo check in the API.
 
 ## What a list says about stock
@@ -71,11 +76,7 @@ A tile says "In stock" only for an offer checked in the last 24 hours. Any other
 ## Prices expire after 24 hours
 Only prices checked in the last 24 hours count as in stock. Older ones stay visible with their date. Publish again after each daily store check. The upload is one transaction, so visitors keep the previous catalog until it succeeds, and the running API picks up the new one by itself (within about 15 minutes).
 
-## Remove a store
-If a store objects, take its slug out of `publicRetailers` in the data copy, pack, build and upload again, then remove it here and deploy the API. The upload alone takes it off the site; the API must not lose the slug first, or it refuses the whole catalog.
-
 ## Undo
-- Back to the six-store catalog: upload the saved copy of it first, then roll back the API. The older API refuses a database with the newer stores.
 - Take the site down: suspend both services in Render.
 - Bad data: fix the local copy and upload again.
 - Leaked password: revoke that credential in Prisma and update `DATABASE_URL` in Render.

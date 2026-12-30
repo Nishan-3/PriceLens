@@ -69,12 +69,16 @@ export function groupStores(g: OfferGroup): number {
   return new Set([...g.offers, ...g.excludedOffers].map(o => o.retailer.id)).size;
 }
 
+/** 0 in stock when last seen, 1 not known, 2 sold out. */
+export const stockRank = (o: Offer): number => (o.inStock === false || o.availableQuantity === 0 ? 2 : o.inStock ? 0 : 1);
+
 function groupRank(g: OfferGroup): number[] {
   const current = g.offers.some(isRecommendable) ? 0 : 1;
   const usd = g.compatibility.currency === "USD" ? 0 : 1;
   const graded = g.compatibility.isGraded ? 1 : 0;
   const cond = CONDITION_ORDER.indexOf(g.compatibility.condition ?? "UNKNOWN");
-  return [current, usd, graded, cond === -1 ? CONDITION_ORDER.length : cond, -groupStores(g)];
+  const stock = Math.min(...[...g.offers, ...g.excludedOffers].map(stockRank), 2);
+  return [current, usd, stock, graded, cond === -1 ? CONDITION_ORDER.length : cond, -groupStores(g)];
 }
 
 function compareRanks(a: number[], b: number[]): number {
@@ -85,14 +89,14 @@ function compareRanks(a: number[], b: number[]): number {
   return 0;
 }
 
-/** Default group: one with a current offer, then US dollars, ungraded, better condition, more stores. */
+/** Default group: one with a current offer, then US dollars, in stock when last seen, ungraded, better condition, more stores. */
 export function pickDefaultGroup(groups: OfferGroup[]): OfferGroup | null {
   if (!groups.length) return null;
   return [...groups].sort((a, b) => compareRanks(groupRank(a), groupRank(b)))[0] ?? null;
 }
 
 export function sortGroupsForPicker(groups: OfferGroup[]): OfferGroup[] {
-  return [...groups].sort((a, b) => compareRanks(groupRank(a).slice(2, 4), groupRank(b).slice(2, 4)));
+  return [...groups].sort((a, b) => compareRanks(groupRank(a).slice(3, 5), groupRank(b).slice(3, 5)));
 }
 
 export interface Recommendation {
@@ -155,11 +159,11 @@ export function lowestListingIds(group: OfferGroup, rec: Recommendation | null):
   );
 }
 
-/** Everything that is not a current offer (older checks, sold out, unconfirmed stock), cheapest first. */
+/** Everything that is not a current offer: in stock when last seen, then unconfirmed, then sold out, each cheapest first. */
 export function recordedOffers(group: OfferGroup): Offer[] {
   return [...group.offers.filter(o => !isRecommendable(o)), ...group.excludedOffers]
     .filter(o => o.itemPriceCents !== null)
-    .sort((a, b) => a.itemPriceCents! - b.itemPriceCents! || a.retailer.name.localeCompare(b.retailer.name));
+    .sort((a, b) => stockRank(a) - stockRank(b) || a.itemPriceCents! - b.itemPriceCents! || a.retailer.name.localeCompare(b.retailer.name));
 }
 
 /** Offers verified in the last 24 hours, in backend order. */
@@ -177,7 +181,7 @@ export interface GroupSummary {
   inStockStores: number;
 }
 
-/** Headline of one group: its lowest current price, else its lowest past price with the date it was seen. */
+/** Headline of one group: its lowest current price, else its lowest price in stock when last seen, else its lowest past price, dated. */
 export function summarizeGroup(group: OfferGroup): GroupSummary | null {
   const current = minBy(currentOffers(group), o => o.itemPriceCents);
   const offer = current ?? recordedOffers(group)[0];
@@ -187,7 +191,7 @@ export function summarizeGroup(group: OfferGroup): GroupSummary | null {
     currency: offer.currency,
     observedAt: offer.freshness.observedAt,
     isCurrent: current !== null,
-    stock: offer.inStock === false || offer.availableQuantity === 0 ? "OUT" : offer.inStock ? "IN" : "UNKNOWN",
+    stock: (["IN", "UNKNOWN", "OUT"] as const)[stockRank(offer)]!,
     inStockStores: new Set(currentOffers(group).map(o => o.retailer.id)).size,
   };
 }

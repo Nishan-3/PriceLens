@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type CSSProperties } from "react";
 import type { CatalogItem } from "../../api/types";
-import { ProductArt } from "../../components/ProductArt";
+import { ProductArt, gameColor } from "../../components/ProductArt";
 import { pictureOf } from "../../lib/image";
 import styles from "./CardPage.module.css";
 
@@ -13,7 +13,7 @@ export function ImageViewer({ item, src, alt }: { item: CatalogItem; src: string
   if (!picture || failed) {
     return (
       <figure className={styles.gallery}>
-        <div className={styles.stage} data-sealed={item.category === "SEALED" || undefined}>
+        <div className={styles.stage} data-sealed={item.category === "SEALED" || undefined} style={{ "--game": gameColor(item.game) } as CSSProperties}>
           <span role="img" aria-label={`Illustration of ${alt}, not a photo`}>
             <ProductArt item={item} />
           </span>

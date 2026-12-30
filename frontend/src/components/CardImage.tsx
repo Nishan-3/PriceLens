@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import type { CatalogItem } from "../api/types";
 import { pictureOf } from "../lib/image";
-import { ProductArt } from "./ProductArt";
+import { ProductArt, gameColor } from "./ProductArt";
 import styles from "./CardImage.module.css";
 
 const WIDTHS = { thumb: 160, tile: 520 } as const;
@@ -23,7 +23,7 @@ export function CardImage({ item, size = "tile", eager = false }: Props) {
   const url = picture?.src;
   const [failed, setFailed] = useState<string | null>(null);
   return (
-    <span className={`${styles.frame} ${styles[size]}`} data-sealed={item.category === "SEALED" || undefined}>
+    <span className={`${styles.frame} ${styles[size]}`} data-sealed={item.category === "SEALED" || undefined} style={{ "--game": gameColor(item.game) } as CSSProperties}>
       {!picture || failed === url ? (
         <span className={styles.art}>
           <ProductArt item={item} />

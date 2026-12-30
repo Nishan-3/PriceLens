@@ -188,8 +188,33 @@ describe("comparison rules", () => {
   it("headlines a current price over a cheaper old one, and dates a price that is only on record", () => {
     expect(summarizeGroup(nmItemGroup())).toMatchObject({ cents: 4800, isCurrent: true, inStockStores: 3 });
     expect(summarizeGroup(allStaleGroup())).toMatchObject({ cents: 900, isCurrent: false, inStockStores: 0 });
+  });
+
+  it("dates a price with the year once it is not this year", () => {
     expect(formatRecorded("2026-12-18T18:00:00Z", Date.parse("2026-12-22T00:00:00Z"))).toBe("Dec 18");
     expect(formatRecorded("2025-12-18T18:00:00Z", Date.parse("2026-12-22T00:00:00Z"))).toBe("Dec 18, 2025");
+  });
+
+  it("leads with the lowest price in stock when last seen, and with a sold-out one only when nothing else is left", () => {
+    const g = allStaleGroup();
+    const past = (itemPriceCents: number, inStock: boolean | null) => makeOffer({ itemPriceCents, inStock, hoursAgo: 90 });
+    g.offers = [];
+    g.excludedOffers = [past(100, false), past(300, null), past(900, true), past(700, true)];
+    expect(summarizeGroup(g)).toMatchObject({ cents: 700, stock: "IN", isCurrent: false });
+    expect(recordedOffers(g).map(o => o.itemPriceCents)).toEqual([700, 900, 300, 100]);
+    g.excludedOffers = [past(100, false), past(300, null)];
+    expect(summarizeGroup(g)).toMatchObject({ cents: 300, stock: "UNKNOWN" });
+    g.excludedOffers = [past(200, false), past(100, false)];
+    expect(summarizeGroup(g)).toMatchObject({ cents: 100, stock: "OUT" });
+  });
+
+  it("opens a condition some store had in stock before a better one that is sold out", () => {
+    const group = (key: string, condition: string, inStock: boolean) => {
+      const g = allStaleGroup();
+      return { ...g, groupKey: key, compatibility: { ...g.compatibility, condition }, offers: [], excludedOffers: [makeOffer({ itemPriceCents: 500, inStock, hoursAgo: 90 })] };
+    };
+    expect(pickDefaultGroup([group("nm", "NM", false), group("lp", "LP", true)])!.groupKey).toBe("lp");
+    expect(pickDefaultGroup([group("nm", "NM", true), group("lp", "LP", true)])!.groupKey).toBe("nm");
   });
 
   it("only claims a cross-retailer comparison with two or more distinct eligible retailers", () => {

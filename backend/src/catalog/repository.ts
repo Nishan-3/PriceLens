@@ -458,6 +458,8 @@ export interface CatalogSummary {
   valuable: CatalogItem[];
   /** The same product in the same condition at several stores. Compact catalogs only. */
   compare?: Comparison[];
+  /** The largest differences in price among them. Compact catalogs only. */
+  spreads?: Comparison[];
   /** What can be shopped: only products with a store price. Compact catalogs only. */
   shop?: CatalogShop;
 }
@@ -580,6 +582,23 @@ async function loadComparisons(stocked?: number[]): Promise<Comparison[]> {
   return found;
 }
 
+/**
+ * The largest differences between stores, from five dollars up and at most two per game. A price far from the middle one is more often a
+ * placeholder or a misfiled listing than a bargain, so a product with one is left out.
+ */
+export function pickSpreads(found: Comparison[], size = 6): Comparison[] {
+  const gap = (c: Comparison) => c.prices.at(-1)! - c.prices[0]!;
+  const perGame = new Map<string, number>();
+  return found.filter(c => {
+    const middle = c.prices[Math.floor(c.prices.length / 2)]!;
+    return c.prices.length >= 3 && gap(c) >= 500 && c.prices[0]! >= middle * 0.4 && c.prices.at(-1)! <= middle * 2.5;
+  }).sort((a, b) => gap(b) - gap(a)).filter(c => {
+    const n = (perGame.get(c.item.game) ?? 0) + 1;
+    perGame.set(c.item.game, n);
+    return n <= 2;
+  }).slice(0, size);
+}
+
 const SHELF_GAMES = ["POKEMON", "MTG", "YUGIOH", "ONE_PIECE", "LORCANA", "RIFTBOUND", "FLESH_AND_BLOOD", "STAR_WARS_UNLIMITED"];
 /** Priced products the store showed as sold out, as of the last summary. */
 let soldOut: number[] = [];
@@ -652,7 +671,8 @@ async function loadSummary(): Promise<CatalogSummary> {
   const compare = inTurn(found.map(c => c.item), COMPARE_ROW).map(i => byId.get(i.id)!);
   const large = (data.priced ?? data.products) > SHOP_ALL;
   const shop = large && found.length >= LARGE_SHOP_MIN ? await loadLargeShop(found, compare) : large ? { ...await loadShop(), games: await pricedGames(), conditions: [...BUCKETS] } : await loadShop();
-  return { ...base, compare, shop };
+  const shown = new Set(compare.map(c => c.item.id));
+  return { ...base, compare, spreads: pickSpreads(found.filter(c => !shown.has(c.item.id))), shop };
 }
 
 /** Above this many priced products, a sample per game is read instead of all of them. */

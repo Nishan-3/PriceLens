@@ -50,7 +50,7 @@
   place-items: center;
   aspect-ratio: 1 / 1.08;
   border-radius: var(--radius-xl);
-  background: var(--color-surface-muted);
+  background: linear-gradient(160deg, color-mix(in srgb, var(--game) 9%, #fff), color-mix(in srgb, var(--game) 24%, #fff));
 }
 
 .stage > span {

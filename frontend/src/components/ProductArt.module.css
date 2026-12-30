@@ -12,7 +12,6 @@
 
 .big,
 .small {
-  fill: #fff;
   font-family: var(--font-sans);
   font-weight: var(--weight-heavy);
   letter-spacing: -0.02em;

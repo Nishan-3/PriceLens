@@ -18,7 +18,7 @@ if (!url) throw new Error("TEST_DATABASE_URL is required");
 process.env.DATABASE_URL = url;
 process.env.PRICELENS_PUBLIC_CATALOG = "1";
 process.env.API_RATE_LIMIT_PER_MINUTE = "0";
-const { pickValuable, inTurn, compareGroups, pickShop, stockAt, catalogSummary, searchCatalog } = await import("../catalog/repository.js");
+const { pickValuable, inTurn, compareGroups, pickSpreads, pickShop, stockAt, catalogSummary, searchCatalog } = await import("../catalog/repository.js");
 const passed = (s: string) => console.log(`ok  ${s}`);
 
 {
@@ -60,6 +60,10 @@ const passed = (s: string) => console.log(`ok  ${s}`);
   assert.equal(compareGroups([group("LP", [offer("A", 10), offer("A", 20)])], false), null);
   assert.equal(compareGroups([group("PSA", [offer("A", 1), offer("B", 2)], { isGraded: true, gradingCompany: "PSA", grade: "10" })], false)?.condition, "PSA 10");
   assert.deepEqual(compareGroups([group(null, [offer("A", 5), offer("B", 4)])], true)?.prices, [4, 5]);
+  const gap = (id: string, game: string, prices: number[]) => ({ item: { id, game } as never, condition: "NM", prices, cheapestStore: "A", observedAt: "2026-12-20T00:00:00.000Z" });
+  const gaps = pickSpreads([gap("two", "A", [100, 900]), gap("wild", "A", [100, 110, 99900]), gap("cheap", "A", [1, 100, 110]), gap("same", "A", [5, 5, 5]),
+    gap("a", "A", [1000, 1500, 2000]), gap("b", "A", [1000, 1500, 3000]), gap("c", "A", [1000, 1500, 2500]), gap("d", "B", [1000, 1100, 1600]), gap("small", "B", [100, 110, 120])]);
+  assert.deepEqual(gaps.map(c => c.item.id), ["b", "c", "d"], "three stores, five dollars apart, no price far from the middle one, two per game, largest first");
   passed("a comparison counts each store once, in stock, in US dollars and in one stated condition");
 }
 
