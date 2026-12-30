@@ -21,6 +21,8 @@ export interface CatalogPrice {
   observedAt: string;
   /** True only for an in-stock offer checked in the last 24 hours. Anything else is history. */
   isCurrent: boolean;
+  /** What the store showed next to this price at `observedAt`. "IN" is only true of that moment unless `isCurrent`. */
+  stock: "IN" | "OUT" | "UNKNOWN";
   /** Stores with a current offer; 0 when the price is historical. */
   inStockStores: number;
 }
@@ -74,6 +76,7 @@ interface ItemRow {
   now_at: Date | null;
   now_stores: number;
   is_current: boolean | null;
+  stock?: CatalogPrice["stock"];
 }
 
 const FRESH = (alias: string) => `${alias}.now_at > now() - interval '24 hours'`;
@@ -88,7 +91,25 @@ function toPrice(r: ItemRow): CatalogPrice | null {
   const cents = current ? r.now_cents : r.low_cents;
   const at = current ? r.now_at : r.low_at;
   if (cents === null || at === null || r.currency === null) return null;
-  return { cents: Number(cents), currency: r.currency, observedAt: at.toISOString(), isCurrent: current, inStockStores: current ? r.now_stores : 0 };
+  return { cents: Number(cents), currency: r.currency, observedAt: at.toISOString(), isCurrent: current, stock: current ? "IN" : (r.stock ?? "UNKNOWN"), inStockStores: current ? r.now_stores : 0 };
+}
+
+const PACK_COLUMNS = () => (snapshotMode() ? `, i.pack, ${CATALOG_VERSION} AS version` : "");
+/** Items for a list. In the hosted catalog the stock shown next to a past price is read from the product's own offers. */
+async function toItems(rows: (ItemRow & { pack?: Buffer | null; version?: string })[]): Promise<CatalogItem[]> {
+  const past = rows.find(r => r.pack && r.is_current !== true);
+  // Without the dictionaries (for example while a new catalog is being published) the stock is unknown, not guessed.
+  const d = past ? await dictionaries(db(), past.version!).catch(() => null) : null;
+  return rows.map(r => toItem(d && r.pack && r.is_current !== true ? { ...r, stock: stockAt(r, unpackCandidates(identity(r), r.promo, r.pack, d)) } : r));
+}
+
+type SeenOffer = { priceCents: number | null; currency: string; observedAt: string; inStock: boolean | null; availableQuantity: number | null };
+/** Stock of the offer behind the lowest recorded price. If two stores asked the same, the one seen last counts, and then the one that had it. */
+export function stockAt(row: { low_cents: string | null; currency: string | null }, offers: SeenOffer[]): CatalogPrice["stock"] {
+  const at = offers.filter(o => String(o.priceCents) === row.low_cents && o.currency === row.currency);
+  const last = at.reduce((m, o) => (o.observedAt > m ? o.observedAt : m), "");
+  const seen = at.filter(o => o.observedAt === last).map(o => (o.inStock === false || o.availableQuantity === 0 ? "OUT" : o.inStock ? "IN" : "UNKNOWN"));
+  return seen.includes("IN") ? "IN" : seen.includes("OUT") && !seen.includes("UNKNOWN") ? "OUT" : "UNKNOWN";
 }
 
 function toItem(r: ItemRow): CatalogItem {
@@ -281,7 +302,7 @@ async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPag
   const limit = add(query.limit);
   const offset = add((query.page - 1) * query.limit);
   const page = cell ? snapshotBucketPage(query.condition!, cell, from, whereSql, order, limit, offset, params) : db().query<ItemRow & { matches?: string }>(
-    `SELECT ${ITEM_COLUMNS}, ${priceColumns(p)}${inline ? ", k.matches" : ""}
+    `SELECT ${ITEM_COLUMNS}, ${priceColumns(p)}${PACK_COLUMNS()}${inline ? ", k.matches" : ""}
      FROM (SELECT ${id} AS id, row_number() OVER () AS rank${inline ? ", matches" : ""} FROM
        (SELECT ${bucketed ? "b.item_id, i.id" : "i.id"}${inline ? ", count(*) OVER () AS matches" : ""} FROM ${from} ${whereSql} ORDER BY ${order} LIMIT ${limit} OFFSET ${offset}) ${bucketed ? "b" : "i"}) k
      JOIN item i ON i.id = k.id ${bucketed ? "JOIN item_bucket b ON b.item_id = k.id AND b.bucket = $1" : ""}
@@ -294,7 +315,7 @@ async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPag
   // Past the last page there is no row to carry the total.
   const count = counted ?? (matches !== undefined ? Number(matches) : query.page === 1 ? 0 : await countAll());
   return {
-    items: rows.rows.map(toItem),
+    items: await toItems(rows.rows),
     pagination: { page: query.page, limit: query.limit, total: count, totalPages: Math.ceil(count / query.limit) },
   };
 }
@@ -321,6 +342,7 @@ async function snapshotBucketPage(
         ...row, stores: row.stores, low_cents: String(offers[0]!.priceCents), low_at: new Date(offers[0]!.observedAt),
         now_cents: now[0] ? String(now[0].priceCents) : null, now_at: now[0] ? new Date(now[0].observedAt) : null,
         now_stores: new Set(now.map(o => o.retailerId)).size, is_current: now.length > 0,
+        stock: stockAt({ low_cents: String(offers[0]!.priceCents), currency: row.currency }, offers),
       };
     }),
   };
@@ -534,7 +556,7 @@ async function loadSummary(): Promise<CatalogSummary> {
   const comparable = data.comparableCards > 0;
   const pictured = photos ? "i.image IS NOT NULL" : "TRUE";
   const shelf = async (sql: string, params: unknown[] = []) =>
-    (await db().query<ItemRow>(`SELECT ${ITEM_COLUMNS}, ${priceColumns("i")} FROM item i LEFT JOIN store s ON s.id = i.retailer_id ${sql}`, params)).rows.map(toItem);
+    toItems((await db().query<ItemRow>(`SELECT ${ITEM_COLUMNS}, ${priceColumns("i")}${PACK_COLUMNS()} FROM item i LEFT JOIN store s ON s.id = i.retailer_id ${sql}`, params)).rows);
   const [shelves, inStock, valuable] = await Promise.all([
     // Equally stocked cards are ordered by price only to break the tie.
     data.multiStoreCards === 0 ? [] : Promise.all(
@@ -560,8 +582,6 @@ async function loadShop(): Promise<CatalogShop> {
     `SELECT ${ITEM_COLUMNS}, ${priceColumns("i")}, i.pack, ${CATALOG_VERSION} AS version, (SELECT array_agg(c.n::int) FROM unnest(i.cond) WITH ORDINALITY c(v, n) WHERE c.v IS NOT NULL) AS buckets
      FROM item i LEFT JOIN store s ON s.id = i.retailer_id WHERE i.stores > 0
      ORDER BY COALESCE(${FRESH("i")}, FALSE) DESC, i.show_cents DESC NULLS LAST, i.id DESC LIMIT 5000`);
-  const d = rows.length ? await dictionaries(db(), rows[0]!.version) : null;
-  const available = (r: PackedRow) => unpackCandidates(identity(r), r.promo, r.pack, d!).some(o => o.inStock !== false && o.availableQuantity !== 0);
   const games = new Map<string, CatalogShop["games"][number]>();
   const buckets = new Set<number>();
   for (const r of rows) {
@@ -574,7 +594,7 @@ async function loadShop(): Promise<CatalogShop> {
   return {
     games: [...games.values()].sort((a, b) => b.priced - a.priced),
     conditions: BUCKETS.filter((_, n) => buckets.has(n)),
-    ...pickShop(rows.filter(r => r.currency === "USD" && available(r)).map(toItem).filter(i => i.price !== null && i.price.cents > 0)),
+    ...pickShop((await toItems(rows)).filter(i => i.price?.currency === "USD" && i.price.cents > 0 && i.price.stock !== "OUT")),
   };
 }
 
@@ -608,7 +628,7 @@ async function snapshotDetail(id: string): Promise<CatalogDetail | null> {
   );
   const row = rows[0];
   if (!row) return null;
-  const item = toItem(row);
+  const item = (await toItems([row]))[0]!;
   if (!row.pack) return { item, groups: [] };
   const candidates = unpackCandidates(identity(row), row.promo, row.pack, await dictionaries(db(), row.version));
   return { item, groups: withSpread(item.kind === "STORE_ITEM" ? groupStoreOffers(candidates) : identityGroups(identity(row), candidates)) };

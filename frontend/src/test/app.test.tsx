@@ -283,6 +283,21 @@ describe("search results", () => {
     expect(screen.getByText(/Lowest price seen, any condition/)).toBeInTheDocument();
   });
 
+  it("never presents a past or sold-out price as available, in results or in autocomplete", async () => {
+    const at = (id: string, stock?: "IN" | "OUT" | "UNKNOWN") => ({ ...ITEMS[1]!, id, name: `Lapras ${id}`, price: { ...ITEMS[1]!.price!, stock } });
+    const items = [at("11", "IN"), at("12", "OUT"), at("13", "UNKNOWN"), at("14")];
+    const user = userEvent.setup();
+    renderApp("/search?q=lapras", call => (call.path === SEARCH ? { data: items, pagination: { page: 1, limit: 24, total: 4, totalPages: 1 } } : defaultHandler(call)));
+    const cards = await screen.findAllByRole("article");
+    ["Was in stock", "Sold out", "Seen", "Seen"].forEach((words, i) => {
+      expect(cards[i]).toHaveTextContent(new RegExp(`\\$0\\.25${words} \\w{3} \\d+`));
+      expect(cards[i]!.textContent).not.toMatch(/In stock/);
+    });
+    await user.click(screen.getByRole("combobox", { name: "Search trading cards" }));
+    expect(await screen.findByRole("option", { name: /Lapras 12.*Sold out/ })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /In stock/ })).not.toBeInTheDocument();
+  });
+
   it("loads a page when its link is pointed at, and no page before that", async () => {
     const user = userEvent.setup();
     const { calls } = renderApp("/search?q=lapras", defaultHandler);
@@ -418,7 +433,7 @@ describe("card page", () => {
     renderApp("/cards/152168", call => (call.path === ITEM ? { data: makeDetail([allStaleGroup()]) } : defaultHandler(call)));
     const t = await table("Moderately Played");
     expect(within(t).queryByRole("rowgroup", { name: "Current offers" })).not.toBeInTheDocument();
-    expect(screen.getByText(/^(Lowest price|Last) seen \w{3} \d+/)).toBeInTheDocument();
+    expect(screen.getByText(/(Was in stock|Sold out|Seen) \w{3} \d+$/)).toBeInTheDocument();
     expect(screen.queryByText("In stock")).not.toBeInTheDocument();
   });
 

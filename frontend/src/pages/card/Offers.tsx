@@ -96,7 +96,7 @@ function Row({ o, more, current, rec, lowest, language, shipping, only }: { ship
         )}
       </td>
       <td className={styles.action}>
-        <StoreLink offer={o} primary={current || only} />
+        <StoreLink offer={o} primary={current || (only && o.inStock !== false && o.availableQuantity !== 0)} />
       </td>
     </tr>
   );

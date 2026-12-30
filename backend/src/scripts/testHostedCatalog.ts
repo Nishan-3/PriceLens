@@ -18,7 +18,7 @@ if (!url) throw new Error("TEST_DATABASE_URL is required");
 process.env.DATABASE_URL = url;
 process.env.PRICELENS_PUBLIC_CATALOG = "1";
 process.env.API_RATE_LIMIT_PER_MINUTE = "0";
-const { pickValuable, inTurn, pickShop } = await import("../catalog/repository.js");
+const { pickValuable, inTurn, pickShop, stockAt } = await import("../catalog/repository.js");
 const passed = (s: string) => console.log(`ok  ${s}`);
 
 {
@@ -95,6 +95,29 @@ try {
   assert.equal(detail.groups[0].offers[0].itemPriceCents, 500);
   assert.equal(detail.groups[0].offers[0].productUrl, "https://store.example/products/p1");
   passed("search, filters, suggestions and product pages work, with the most valuable product first");
+
+  // A price that is not from the last 24 hours says what the store showed then, and never counts as in stock.
+  const stockOf = async (path: string) => { const { body } = await get(path); return (Array.isArray(body.data) ? body.data : [body.data.item]).map((i: CatalogItem) => [i.id, i.price!.isCurrent, i.price!.stock, i.price!.inStockStores]); };
+  assert.deepEqual(await stockOf("/api/catalog/search?limit=59"), [["s2", true, "IN", 1], ["s1", true, "IN", 1]]);
+  const packOf = (stock: boolean | null, quantity: number | null, age: number) => encodePack("test alpha", [{ hostId: 1, slug: "p1", title: "test alpha", checkedAt: now - age, seenAt: now - age, variantId: 1, attrId: 1, priceCents: 500, inStock: stock, quantity,
+    certNumber: null, url: "https://store.example/products/p1", offerKey: "k1" }], hosts, dictionary);
+  const original = (await admin.query("SELECT pack, low_at, now_at FROM product WHERE id = -1")).rows[0];
+  let n = 0;
+  for (const [stock, quantity, age, expected] of [[true, 1, 90_000, "IN"], [false, null, 90_000, "OUT"], [true, 0, 90_000, "OUT"], [null, null, 90_000, "UNKNOWN"], [false, null, 60, "OUT"]] as const) {
+    await admin.query("UPDATE product SET pack = $1, low_at = to_timestamp($2), now_at = NULL, now_cents = NULL, now_stores = 0 WHERE id = -1", [packOf(stock, quantity, age), now - age]);
+    const want = [["s1", false, expected, 0]];
+    assert.deepEqual(await stockOf(`/api/catalog/search?q=alpha&limit=${++n}`), want);
+    assert.deepEqual(await stockOf(`/api/catalog/search?q=alpha&condition=NM&limit=${n}`), want);
+    assert.equal((await get(`/api/catalog/search?q=alpha&inStock=true&limit=${n}`)).body.pagination.total, 0);
+  }
+  await admin.query("UPDATE product SET pack = $1, low_at = $2, now_at = $3, now_cents = 500, now_stores = 1 WHERE id = -1", [original.pack, original.low_at, original.now_at]);
+  const seen = (cents: number, at: string, inStock: boolean | null, availableQuantity: number | null = null) => ({ priceCents: cents, currency: "USD", observedAt: at, inStock, availableQuantity });
+  const low = { low_cents: "500", currency: "USD" };
+  assert.equal(stockAt(low, [seen(500, "2026-12-02", false), seen(900, "2026-12-03", true)]), "OUT", "a dearer offer in stock does not make the lowest one available");
+  assert.equal(stockAt(low, [seen(500, "2026-12-02", false), seen(500, "2026-12-01", true)]), "OUT");
+  assert.equal(stockAt(low, [seen(500, "2026-12-02", false), seen(500, "2026-12-02", true)]), "IN");
+  assert.equal(stockAt(low, []), "UNKNOWN");
+  passed("a past price says whether it was in stock or sold out, and is never counted as available");
 
   await admin.query(`INSERT INTO product (id, offers, stores, comparable_stores, now_stores, name_len, set_len, promo, domain, game, category, name, search_text)
     VALUES (1000000001, 0, 0, 0, 0, 4, 0, false, 'TCG', 'POKEMON', 'SINGLE', 'test', ' test')`);

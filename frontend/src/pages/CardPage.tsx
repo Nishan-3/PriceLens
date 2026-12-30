@@ -42,8 +42,10 @@ function Headline({ group }: { group: OfferGroup }) {
           <span className={styles.inStock}>In stock</span> at {plural(s.inStockStores, "store")}
         </span>
       ) : (
-        <span className={styles.priceNote}>{groupStores(group) > 1 ? "Lowest price seen" : "Last seen"} {formatRecorded(s.observedAt)}
-              {s.soldOut && ", sold out"}</span>
+        <span className={styles.priceNote}>
+          {groupStores(group) > 1 && "Lowest price seen. "}
+          {s.stock === "OUT" ? "Sold out" : s.stock === "IN" ? "Was in stock" : "Seen"} {formatRecorded(s.observedAt)}
+        </span>
       )}
     </p>
   );

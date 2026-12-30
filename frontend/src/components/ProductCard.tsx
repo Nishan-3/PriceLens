@@ -10,13 +10,15 @@ export function itemHref(item: CatalogItem): string {
   return `/cards/${encodeURIComponent(item.id)}`;
 }
 
-/** "In stock" only for a verified current price; anything older is dated, never presented as an offer. */
+/** "In stock" only for a verified current price; anything older is dated and in the past tense, never presented as an offer. */
 export function PriceStatus({ item }: { item: CatalogItem }) {
   if (!item.price) return null;
   return item.price.isCurrent ? (
     <span className={styles.inStock}>In stock</span>
   ) : (
-    <span title="The lowest price last recorded for this product. It may have changed or sold.">Seen {formatRecorded(item.price.observedAt)}</span>
+    <span title="The lowest price on record for this product. It may have changed or sold since.">
+      {item.price.stock === "OUT" ? <span className={styles.soldOut}>Sold out</span> : item.price.stock === "IN" ? "Was in stock" : "Seen"} {formatRecorded(item.price.observedAt)}
+    </span>
   );
 }
 
@@ -35,7 +37,7 @@ export function ProductCard({ item, eagerImage = false }: { item: CatalogItem; e
           {title.tags.length > 0 && <span className={styles.meta}>{title.tags.join(" · ")}</span>}
           {price ? (
             <>
-              <span className={`num ${styles.amount}`}>{price}</span>
+              <span className={`num ${styles.amount}`} data-past={!item.price!.isCurrent || undefined} data-soldout={item.price!.stock === "OUT" || undefined}>{price}</span>
               <span className={styles.status}>
                 <PriceStatus item={item} /> <span aria-hidden="true">·</span> <span>{store}</span>
               </span>

@@ -62,6 +62,9 @@ At 200,000 statements in a month Prisma stops the database until the next month 
 - `printing` filters by foil, borderless, extended art, showcase, full art, serialized or promo. Foil is read from the store's title. An older API answers 400 to this filter, so deploy the API before the website.
 - No product photos are published, because no source has clearly given permission. `ProductArt.tsx` draws a PriceLens illustration from the game, number and product type. To use permitted photos later, fill `imageUrl`, change the Content-Security-Policy in `render.yaml` and the photo check in the API.
 
+## What a list says about stock
+A tile says "In stock" only for an offer checked in the last 24 hours. Any other price is dated and in the past tense: "Was in stock", "Sold out" or, when the store did not say, "Seen". The API reads this from the offers it already stores (`price.stock`), at no extra statement.
+
 ## Prices expire after 24 hours
 Only prices checked in the last 24 hours count as in stock. Older ones stay visible with their date. Publish again after each daily store check. The upload is one transaction, so visitors keep the previous catalog until it succeeds, and the running API picks up the new one by itself (within about 15 minutes).
 

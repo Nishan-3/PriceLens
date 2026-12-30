@@ -71,6 +71,15 @@
   letter-spacing: -0.015em;
 }
 
+.amount[data-soldout] {
+  color: var(--color-ink-3);
+}
+
+.soldOut {
+  color: var(--color-ink-2);
+  font-weight: var(--weight-semibold);
+}
+
 .status {
   color: var(--color-ink-3);
   font-size: var(--text-sm);

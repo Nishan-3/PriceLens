@@ -172,8 +172,8 @@ export interface GroupSummary {
   currency: string;
   observedAt: string;
   isCurrent: boolean;
-  /** The store showed it as sold out at that price. */
-  soldOut: boolean;
+  /** What the store showed next to that price. */
+  stock: "IN" | "OUT" | "UNKNOWN";
   inStockStores: number;
 }
 
@@ -187,7 +187,7 @@ export function summarizeGroup(group: OfferGroup): GroupSummary | null {
     currency: offer.currency,
     observedAt: offer.freshness.observedAt,
     isCurrent: current !== null,
-    soldOut: offer.inStock === false || offer.availableQuantity === 0,
+    stock: offer.inStock === false || offer.availableQuantity === 0 ? "OUT" : offer.inStock ? "IN" : "UNKNOWN",
     inStockStores: new Set(currentOffers(group).map(o => o.retailer.id)).size,
   };
 }

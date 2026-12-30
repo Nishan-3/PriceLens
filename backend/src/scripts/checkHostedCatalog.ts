@@ -19,8 +19,8 @@ function check(name: string, ok: boolean, detail: string | number = ""): void {
 // The first request may wake a sleeping service, which takes about a minute.
 const get = (url: string, headers: Record<string, string> = {}, method = "GET") =>
   fetch(url, { method, headers, redirect: "manual", signal: AbortSignal.timeout(120_000) });
-interface Item { id: string; name: string; game: string; storeCount: number; imageUrl: string | null; price: { cents: number; currency: string; isCurrent: boolean } | null }
-interface Offer { retailer: { slug: string }; productUrl: string; imageUrl: string | null; freshness: { isFresh: boolean; lastCheckedAt: string | null } }
+interface Item { id: string; name: string; game: string; storeCount: number; imageUrl: string | null; price: { cents: number; currency: string; isCurrent: boolean; stock?: string } | null }
+interface Offer { itemPriceCents: number | null; inStock: boolean | null; availableQuantity: number | null; retailer: { slug: string }; productUrl: string; imageUrl: string | null; freshness: { isFresh: boolean; lastCheckedAt: string | null } }
 interface Summary { products: number; listings: number; stores: number; multiStoreCards: number; comparableCards: number; games: { domain: string; game: string; products: number }[]; valuable: Item[] }
 const read = async <T>(path: string) => (await (await get(`${api}/api/catalog${path}`)).json()) as { data: T; pagination: { total: number; totalPages: number } };
 
@@ -57,9 +57,14 @@ for (const g of summary.games.slice(0, 5)) {
 }
 
 const seen = new Set<string>();
-let staleRanked = 0, undated = 0, photos = items.filter(i => i.imageUrl).length, unsafe = 0;
+let misstated = 0, staleRanked = 0, undated = 0, photos = items.filter(i => i.imageUrl).length, unsafe = 0;
 for (const item of items.slice(0, 15)) {
   const { data } = await read<{ groups: { offers: Offer[]; excludedOffers: Offer[] }[] }>(`/items/${item.id}`);
+  // The list must not promise more than the offers behind it.
+  const p = item.price;
+  const same = data.groups.flatMap(g => [...g.offers, ...g.excludedOffers]).filter(o => o.itemPriceCents === p?.cents);
+  const out = (o: Offer) => o.inStock === false || o.availableQuantity === 0;
+  if (p?.isCurrent ? !same.some(o => o.freshness.isFresh && o.inStock && !out(o)) : p && (!p.stock || (p.stock === "IN" && same.every(o => out(o) || !o.inStock)) || (p.stock === "OUT" && !same.some(out)))) misstated++;
   for (const g of data.groups) for (const o of [...g.offers, ...g.excludedOffers]) {
     seen.add(o.retailer.slug);
     if (o.imageUrl) photos++;
@@ -71,6 +76,7 @@ for (const item of items.slice(0, 15)) {
 check("Only cleared stores appear", seen.size > 0 && [...seen].every(s => publicRetailers.includes(s)), [...seen].join(", "));
 check("No store photos are published", photos === 0);
 check("Every store link is HTTPS", unsafe === 0);
+check("Lists never present a past or sold-out price as available", misstated === 0, misstated);
 check("No stale price is ranked", staleRanked === 0);
 check("Every offer has the time its price was recorded", undated === 0);
 const word = items[0]!.name.split(/[^\p{L}\p{N}]+/u).find(w => w.length >= 4) ?? "box";

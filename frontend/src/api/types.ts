@@ -20,6 +20,8 @@ export interface CatalogPrice {
   observedAt: string;
   /** True only for an in-stock offer checked in the last 24 hours; everything else is history. */
   isCurrent: boolean;
+  /** What the store showed next to this price when it was seen. Absent from older servers. */
+  stock?: "IN" | "OUT" | "UNKNOWN";
   inStockStores: number;
 }
 

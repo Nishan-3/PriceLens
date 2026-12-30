@@ -86,6 +86,8 @@ export function slips(a: string, b: string): number {
   return Math.min(3, row[b.length]!);
 }
 
+const stockOf = (o: OfferGroup["offers"][number]) => (o.inStock === false || o.availableQuantity === 0 ? "OUT" : o.inStock ? "IN" : "UNKNOWN");
+
 /** The same product as it stands now: offers checked over 24 hours ago become dated history, as they do in the API. */
 export function ageDetail(detail: ItemDetail, now = Date.now()): ItemDetail {
   const groups = detail.groups.map((g): OfferGroup => {
@@ -119,7 +121,7 @@ export function ageDetail(detail: ItemDetail, now = Date.now()): ItemDetail {
   const recorded = groups.flatMap(g => [...g.offers, ...g.excludedOffers]).filter(o => o.currency === price.currency && o.itemPriceCents !== null)
     .sort((a, b) => a.itemPriceCents! - b.itemPriceCents! || Date.parse(b.freshness.observedAt) - Date.parse(a.freshness.observedAt))[0];
   const cents = recorded?.itemPriceCents ?? price.cents;
-  return { item: { ...detail.item, price: { ...price, cents, observedAt: recorded?.freshness.observedAt ?? price.observedAt, isCurrent: false, inStockStores: 0 } }, groups };
+  return { item: { ...detail.item, price: { ...price, cents, observedAt: recorded?.freshness.observedAt ?? price.observedAt, isCurrent: false, stock: recorded ? stockOf(recorded) : "UNKNOWN", inStockStores: 0 } }, groups };
 }
 
 const ARTWORK: Partial<Record<Printing, string>> = { BORDERLESS: "Borderless", EXTENDED: "Extended art", SHOWCASE: "Showcase", FULL_ART: "Full art", SERIALIZED: "Serialized" };
@@ -267,6 +269,6 @@ export class SavedCatalog {
 /** The saved homepage, with prices older than a day no longer called current. */
 export function ageSummary(s: CatalogSummary, now = Date.now()): CatalogSummary {
   const old = (i: CatalogItem) => Boolean(i.price?.isCurrent) && !isCurrentAt(i.price!.observedAt, now);
-  const age = (i: CatalogItem) => (old(i) ? { ...i, price: { ...i.price!, isCurrent: false, inStockStores: 0 } } : i);
+  const age = (i: CatalogItem) => (old(i) ? { ...i, price: { ...i.price!, isCurrent: false, stock: "IN" as const, inStockStores: 0 } } : i);
   return { ...s, ...(s.shop && { shop: { ...s.shop, premium: s.shop.premium.map(age), singles: s.shop.singles.map(age), sealed: s.shop.sealed.map(age), budget: s.shop.budget.map(age) } }), inStock: s.inStock.filter(i => !old(i)), valuable: s.valuable.map(age), shelves: s.shelves.map(x => ({ ...x, items: x.items.map(age) })) };
 }
