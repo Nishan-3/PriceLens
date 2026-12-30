@@ -58,17 +58,22 @@ export function artworkKey(...texts: (string | null)[]): string {
 type NamedArtwork = { title: string; artworkVariant: string | null };
 /**
  * One store listing a card both with and without an artwork name sells two printings under one number, so the number
- * does not settle the artwork and offers with and without that name must not be compared.
+ * does not settle the artwork and offers with and without that name must not be compared. The same holds when a few
+ * stores name an artwork without printing the number, against three times as many that name none.
  */
-export function mixesArtworks(game: string, offers: readonly (NamedArtwork & { retailerId: string })[]): boolean {
+export function mixesArtworks(game: string, number: string | null, offers: readonly (NamedArtwork & { retailerId: string })[]): boolean {
   if (artworkGames.has(game)) return false; // these games always compare by artwork
-  const seen = new Map<string, boolean>();
-  return offers.some(o => {
+  const naming = new Set<string>();
+  const silent = new Set<string>();
+  let unproven = false;
+  const digits = number?.split("/")[0]!.replace(/^0+/, "").replace(/[^A-Za-z0-9]/g, "");
+  const printed = digits ? new RegExp(`(?:^|[^A-Za-z0-9])0*${digits}(?:[^A-Za-z0-9]|$)`, "i") : null;
+  for (const o of offers) {
     const named = artworkKey(o.title, o.artworkVariant) !== "";
-    const before = seen.get(o.retailerId);
-    seen.set(o.retailerId, named);
-    return before !== undefined && before !== named;
-  });
+    (named ? naming : silent).add(o.retailerId);
+    if (named && !printed?.test(o.title)) unproven = true;
+  }
+  return [...naming].some(r => silent.has(r)) || (unproven && silent.size >= 3 * naming.size);
 }
 /** The artwork this offer itself names, for display. */
 export const statedArtwork = (o: NamedArtwork): string | null =>

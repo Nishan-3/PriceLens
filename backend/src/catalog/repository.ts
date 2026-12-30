@@ -9,7 +9,7 @@ import {
 } from "../services/cardComparisonService.js";
 import { publicCatalog, snapshotMode } from "./config.js";
 import { db } from "./database.js";
-import { BUCKETS, COND_STORES } from "./offerPack.js";
+import { BUCKETS, COND_STORES, stockRank } from "./offerPack.js";
 import type { CatalogSearchQuery, CatalogSuggestQuery } from "./schema.js";
 import { CARD_OFFERS_SQL, comparableOffers, withSpread, type CatalogGroupView, type OfferRow } from "./offers.js";
 import { CATALOG_VERSION, dictionaries, identityGroups, unpackCandidates } from "./snapshot.js";
@@ -107,12 +107,10 @@ async function toItems(rows: (ItemRow & { pack?: Buffer | null; version?: string
 }
 
 type SeenOffer = { priceCents: number | null; currency: string; observedAt: string; inStock: boolean | null; availableQuantity: number | null };
-/** Stock of the offer behind the lowest recorded price. If two stores asked the same, the one seen last counts, and then the one that had it. */
+/** Stock of the offer behind the main price. The build prefers a price in stock, so if any store had it at this price, that is the one shown. */
 export function stockAt(row: { low_cents: string | null; currency: string | null }, offers: SeenOffer[]): CatalogPrice["stock"] {
-  const at = offers.filter(o => String(o.priceCents) === row.low_cents && o.currency === row.currency);
-  const last = at.reduce((m, o) => (o.observedAt > m ? o.observedAt : m), "");
-  const seen = at.filter(o => o.observedAt === last).map(o => (o.inStock === false || o.availableQuantity === 0 ? "OUT" : o.inStock ? "IN" : "UNKNOWN"));
-  return seen.includes("IN") ? "IN" : seen.includes("OUT") && !seen.includes("UNKNOWN") ? "OUT" : "UNKNOWN";
+  const at = offers.filter(o => String(o.priceCents) === row.low_cents && o.currency === row.currency).map(o => stockRank(o.inStock, o.availableQuantity));
+  return (["IN", "UNKNOWN", "OUT"] as const)[at.length ? Math.min(...at) : 1]!;
 }
 
 function toItem(r: ItemRow): CatalogItem {
@@ -287,8 +285,11 @@ async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPag
   // US dollar prices first: amounts in different currencies are never ranked against each other.
   const usdFirst = `(${p}.currency IS DISTINCT FROM 'USD')`;
   const id = bucketed ? "b.item_id" : "i.id";
-  const late = snapshotMode() && soldOut.length && (sort === "popular" || sort === "relevance") ? `(i.id = ANY(${add(soldOut)}::int[])), ` : "";
-  const popular = single ? `${usdFirst}, ${p}.show_cents DESC NULLS LAST, i.id DESC` : "i.stores DESC, i.offers DESC, i.id DESC";
+  const ranked = sort === "popular" || sort === "relevance";
+  const late = !snapshotMode() || !ranked ? "" : stockRanked ? "i.stock_rank, " : soldOut.length ? `(i.id = ANY(${add(soldOut)}::int[])), ` : "";
+  const valuable = `${usdFirst}, ${p}.show_cents DESC NULLS LAST, i.id DESC`;
+  // The public catalog has few products with two stores, so the rest keep the most valuable first, as in the saved copy.
+  const popular = single ? valuable : publicCatalog() ? `i.stores DESC, ${valuable}` : "i.stores DESC, i.offers DESC, i.id DESC";
   let order: string;
   if (sort === "price_asc") order = `${usdFirst}, ${p}.show_cents, ${id} DESC`;
   else if (sort === "price_desc") order = `${usdFirst}, ${p}.show_cents DESC NULLS LAST, ${id} DESC`;
@@ -302,7 +303,7 @@ async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPag
     order = `(${whole}) DESC, (${p}.show_cents IS NULL), ${late}CASE WHEN i.name_norm IN (${t}, ${typed}) THEN 0 WHEN starts_with(${t} || ' ', i.name_norm || ' ') THEN 1 WHEN starts_with(i.name_norm, ${t} || ' ') THEN 2
         WHEN strpos(' ' || i.name_norm, ' ' || ${t}) > 0 THEN 3 ELSE 4 END,
       (i.id > 0) DESC, ${popular}`;
-  } else order = late ? `(i.stores = 0), ${late}${popular}` : popular;
+  } else order = late ? `${stockRanked ? "" : "(i.stores = 0), "}${late}${popular}` : popular;
 
   // Rank ids only, then read the 24 full rows.
   const limit = add(query.limit);
@@ -342,8 +343,8 @@ async function snapshotBucketPage(
     rows: rows.map(({ pack, version: _, ...row }) => {
       const offers = unpackCandidates(identity(row), row.promo, pack, d)
         .filter(o => o.currency === row.currency && (o.isGraded ? (o.gradingCompany ?? "OTHER") : (o.cardCondition ?? "UNKNOWN")) === bucket)
-        .sort((a, b) => a.priceCents! - b.priceCents! || b.observedAt.localeCompare(a.observedAt));
-      const now = offers.filter(o => o.isFresh24h && o.inStock === true && (o.availableQuantity ?? 1) > 0);
+        .sort((a, b) => stockRank(a.inStock, a.availableQuantity) - stockRank(b.inStock, b.availableQuantity) || a.priceCents! - b.priceCents! || b.observedAt.localeCompare(a.observedAt));
+      const now = offers.filter(o => o.isFresh24h && stockRank(o.inStock, o.availableQuantity) === 0);
       return {
         ...row, stores: row.stores, low_cents: String(offers[0]!.priceCents), low_at: new Date(offers[0]!.observedAt),
         now_cents: now[0] ? String(now[0].priceCents) : null, now_at: now[0] ? new Date(now[0].observedAt) : null,
@@ -446,6 +447,8 @@ export interface CatalogSummary {
   stores: number;
   multiStoreCards: number;
   comparableCards: number;
+  /** Products at least two stores had in stock in the same printing and condition; absent in older builds. */
+  stockedAtTwo?: number;
   games: { domain: string; game: string; products: number; sealed: number }[];
   /** Most widely stocked singles with artwork, per featured game. */
   shelves: { game: string; items: CatalogItem[] }[];
@@ -453,8 +456,22 @@ export interface CatalogSummary {
   inStock: CatalogItem[];
   /** High-priced products; where several stores sell the same card, only prices more than one store supports. */
   valuable: CatalogItem[];
-  /** What can be shopped: only products with a store price. Hosted catalog only. */
+  /** The same product in the same condition at several stores. Compact catalogs only. */
+  compare?: Comparison[];
+  /** What can be shopped: only products with a store price. Compact catalogs only. */
   shop?: CatalogShop;
+}
+
+/** One product at several stores that each showed it in stock, compared only within one condition or grade. */
+export interface Comparison {
+  item: CatalogItem;
+  /** "NM", "PSA 10" or null for sealed products. */
+  condition: string | null;
+  /** Lowest price of each store in US cents, lowest first. */
+  prices: number[];
+  cheapestStore: string;
+  /** When the lowest price was seen. */
+  observedAt: string;
 }
 
 export interface CatalogShop {
@@ -519,9 +536,55 @@ export function pickValuable(items: CatalogItem[], currentFirst: boolean, size =
   }).slice(0, size);
 }
 
-const SHELF_GAMES = ["POKEMON", "MTG", "YUGIOH", "ONE_PIECE", "LORCANA", "RIFTBOUND"];
+type ComparedOffer = { retailer: { id: string; name: string }; itemPriceCents: number | null; currency: string; inStock: boolean | null; availableQuantity: number | null; freshness: { observedAt: string } };
+type ComparedGroup = { compatibility: { isGraded: boolean; gradingCompany: string | null; grade: string | null; condition: string | null }; offers: ComparedOffer[]; excludedOffers: ComparedOffer[] };
+/** The condition or grade most stores had in stock when last seen. Offers with no stated condition are not compared. */
+export function compareGroups(groups: readonly ComparedGroup[], sealed: boolean): Omit<Comparison, "item"> | null {
+  let best: Omit<Comparison, "item"> | null = null;
+  for (const { compatibility: c, offers, excludedOffers } of groups) {
+    if (!sealed && (c.isGraded ? !c.gradingCompany || !c.grade : !c.condition || c.condition === "UNKNOWN")) continue;
+    const lowest = new Map<string, ComparedOffer & { itemPriceCents: number }>();
+    for (const o of [...offers, ...excludedOffers]) {
+      if (o.currency !== "USD" || !o.itemPriceCents || o.inStock !== true || o.availableQuantity === 0) continue;
+      const known = lowest.get(o.retailer.id);
+      if (!known || o.itemPriceCents < known.itemPriceCents) lowest.set(o.retailer.id, { ...o, itemPriceCents: o.itemPriceCents });
+    }
+    if (lowest.size < 2 || (best && best.prices.length >= lowest.size)) continue;
+    const sorted = [...lowest.values()].sort((a, b) => a.itemPriceCents - b.itemPriceCents);
+    best = {
+      condition: sealed ? null : c.isGraded ? `${c.gradingCompany} ${c.grade}` : c.condition, prices: sorted.map(o => o.itemPriceCents),
+      cheapestStore: sorted[0]!.retailer.name, observedAt: sorted[0]!.freshness.observedAt,
+    };
+  }
+  return best;
+}
+
+const COMPARE_ROW = 8;
+/**
+ * `stocked` holds the products the build saw in stock at the most stores, from five dollars up; bulk cards save a visitor nothing.
+ * Builds without that list are small enough to look at every comparable product.
+ */
+async function loadComparisons(stocked?: number[]): Promise<Comparison[]> {
+  const { rows } = await db().query<PackedRow>(
+    `SELECT ${ITEM_COLUMNS}, ${priceColumns("i")}, i.pack, ${CATALOG_VERSION} AS version FROM item i LEFT JOIN store s ON s.id = i.retailer_id
+     WHERE ${stocked ? "i.id = ANY($1::int[])" : "i.comparable_stores >= 2 AND i.currency = 'USD' AND i.show_cents >= 500 AND i.id > 0 LIMIT 500"}`, stocked ? [stocked] : []);
+  if (!rows.length) return [];
+  const d = await dictionaries(db(), rows[0]!.version);
+  const items = await toItems(rows);
+  const found = rows.flatMap((r, n) => {
+    const seen = compareGroups(identityGroups(identity(r), unpackCandidates(identity(r), r.promo, r.pack, d)), r.category === "SEALED");
+    return seen ? [{ item: items[n]!, ...seen }] : [];
+  });
+  // Stores that still had it when last seen decide the order, not every store that ever listed it.
+  found.sort((a, b) => b.prices.length - a.prices.length || b.prices[0]! - a.prices[0]!);
+  return found;
+}
+
+const SHELF_GAMES = ["POKEMON", "MTG", "YUGIOH", "ONE_PIECE", "LORCANA", "RIFTBOUND", "FLESH_AND_BLOOD", "STAR_WARS_UNLIMITED"];
 /** Priced products the store showed as sold out, as of the last summary. */
 let soldOut: number[] = [];
+/** A catalog with many prices is too large for such a list, so its build stores the same order in `stock_rank`. */
+let stockRanked = false;
 let summaryCache: { at: number; value: Promise<CatalogSummary> } | null = null;
 
 export function catalogSummary(): Promise<CatalogSummary> {
@@ -559,10 +622,11 @@ export async function warmCatalog(): Promise<void> {
 }
 
 async function loadSummary(): Promise<CatalogSummary> {
-  type Stored = Omit<CatalogSummary, "builtAt" | "shelves" | "inStock" | "valuable">;
+  type Stored = Omit<CatalogSummary, "builtAt" | "shelves" | "inStock" | "valuable"> & { stocked?: number[]; stockRanked?: boolean };
   const summary = await db().query<{ built_at: Date; data: Stored; photos: boolean }>(
     "SELECT built_at, data, EXISTS (SELECT 1 FROM item WHERE image IS NOT NULL) AS photos FROM summary");
-  const { data, built_at: builtAt, photos } = summary.rows[0]!;
+  const { data: { stocked, stockRanked: ranked, ...data }, built_at: builtAt, photos } = summary.rows[0]!;
+  stockRanked = Boolean(ranked) && (!publicCatalog() || (data.priced ?? 0) > SHOP_ALL);
   const comparable = data.comparableCards > 0;
   const pictured = photos ? "i.image IS NOT NULL" : "TRUE";
   const shelf = async (sql: string, params: unknown[] = []) =>
@@ -572,7 +636,7 @@ async function loadSummary(): Promise<CatalogSummary> {
     data.multiStoreCards === 0 ? [] : Promise.all(
       SHELF_GAMES.map(async game => ({
         game,
-        items: await shelf(`WHERE i.game = $1 AND i.category = 'SINGLE' AND i.id > 0 AND i.image IS NOT NULL AND i.currency = 'USD'
+        items: await shelf(`WHERE i.game = $1 AND i.category = 'SINGLE' AND i.id > 0 AND ${pictured} AND i.currency = 'USD'${stockRanked ? " AND i.stock_rank = 0" : ""}
              ORDER BY i.stores DESC, i.show_cents DESC, i.id LIMIT 6`, [game]),
       })),
     ),
@@ -582,7 +646,34 @@ async function loadSummary(): Promise<CatalogSummary> {
        ORDER BY (i.currency IS DISTINCT FROM 'USD'), i.show_cents DESC NULLS LAST, i.id DESC LIMIT 60`),
   ]);
   const base = { ...data, builtAt: builtAt.toISOString(), shelves, inStock, valuable: pickValuable(valuable, !comparable) };
-  return publicCatalog() ? { ...base, shop: await loadShop() } : base;
+  if (!snapshotMode()) return base;
+  const found = comparable ? await loadComparisons(stocked) : [];
+  const byId = new Map(found.map(c => [c.item.id, c]));
+  const compare = inTurn(found.map(c => c.item), COMPARE_ROW).map(i => byId.get(i.id)!);
+  const large = (data.priced ?? data.products) > SHOP_ALL;
+  const shop = large && found.length >= LARGE_SHOP_MIN ? await loadLargeShop(found, compare) : large ? { ...await loadShop(), games: await pricedGames(), conditions: [...BUCKETS] } : await loadShop();
+  return { ...base, compare, shop };
+}
+
+/** Above this many priced products, a sample per game is read instead of all of them. */
+const SHOP_ALL = 5000;
+/** Fewer products than this at several stores cannot fill the homepage; then its rows come from all stores. */
+const LARGE_SHOP_MIN = 100;
+const pricedGames = async () =>
+  (await db().query<{ domain: string; game: string; priced: number }>("SELECT domain, game, count(*)::int AS priced FROM item WHERE stores > 0 GROUP BY 1, 2 ORDER BY 3 DESC")).rows;
+/**
+ * The homepage rows of a large catalog, chosen from products several stores had in stock.
+ */
+async function loadLargeShop(found: Comparison[], compare: Comparison[]): Promise<CatalogShop> {
+  const used = new Set(compare.map(c => c.item.id));
+  const items = found.map(c => c.item).filter(i => i.price && i.price.stock !== "OUT");
+  const row = (size: number, keep: (i: CatalogItem) => boolean, from = items) => {
+    const picked = inTurn(from.filter(i => !used.has(i.id) && keep(i)), size);
+    for (const i of picked) used.add(i.id);
+    return picked;
+  };
+  const premium = row(5, () => true, [...items].sort((a, b) => b.price!.cents - a.price!.cents));
+  return { games: await pricedGames(), conditions: [...BUCKETS], premium, singles: row(SHOP_ROW, i => i.category === "SINGLE"), sealed: row(SHOP_ROW, i => i.category === "SEALED"), budget: row(SHOP_ROW, i => i.category === "SINGLE" && i.price!.cents <= BUDGET_CENTS) };
 }
 
 type PackedRow = ItemRow & { pack: Buffer; version: string };
@@ -602,7 +693,7 @@ async function loadShop(): Promise<CatalogShop> {
     r.buckets?.forEach(n => buckets.add(n - 1));
   }
   const items = await toItems(rows);
-  soldOut = rows.filter((_, n) => items[n]!.price?.stock === "OUT").map(r => Number(r.id));
+  if (publicCatalog()) soldOut = rows.filter((_, n) => items[n]!.price?.stock === "OUT").map(r => Number(r.id));
   return {
     games: [...games.values()].sort((a, b) => b.priced - a.priced),
     conditions: BUCKETS.filter((_, n) => buckets.has(n)),

@@ -100,7 +100,7 @@ export function comparableOffers(card: CardIdentity, promo: boolean, rows: reado
   const sealed = card.category === "SEALED";
   // Where the number settles the printing, "Borderless" in one title and nothing in the other mean the same card.
   const artworkOpen = ARTWORK_GAMES.includes(card.game);
-  const mixed = !sealed && mixesArtworks(card.game, rows);
+  const mixed = !sealed && mixesArtworks(card.game, card.number, rows);
   const rarityMatters = !RARITY_NOT_IDENTITY.includes(card.game);
   for (const { productId, ownName, ownSetCode, ownSetName, ownNumber, lastSeenAt, lastCheckedAt, ...row } of rows) {
     const observed = lastCheckedAt ?? lastSeenAt;

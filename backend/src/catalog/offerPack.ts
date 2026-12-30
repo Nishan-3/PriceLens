@@ -95,6 +95,9 @@ export function decodePack(name: string, data: Buffer, hosts: ReadonlyMap<number
   });
 }
 
+/** 0 in stock when last seen, 1 not known, 2 sold out. A lower number is the better price to lead with, whatever the amounts. */
+export const stockRank = (inStock: boolean | null, quantity: number | null): 0 | 1 | 2 => (inStock === false || quantity === 0 ? 2 : inStock ? 0 : 1);
+
 /** Condition and grader filters, by position in item.cond. */
 export const BUCKETS = ["NM", "LP", "MP", "HP", "DMG", "SEALED", "PSA", "UNKNOWN", "CGC", "BGS", "SGC", "TAG", "ACE", "OTHER"] as const;
 /** cond[n] holds the bucket's price and store count in one number: price * COND_STORES + stores. */

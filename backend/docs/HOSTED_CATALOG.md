@@ -9,11 +9,13 @@ Live since Dec 28, 2026: https://pricelens-beta.onrender.com, API https://pricel
 | Database | Prisma Postgres Free | 2 GB and 200,000 statements a month per workspace, PostgreSQL 17, no card |
 
 ## What it contains
-- Every eligible product of the six stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`), with prices. **No product is sold by two of these stores, so there are no comparisons**, and the site offers no comparison controls until there are. Store photos are not published.
+- Every eligible product of the 48 stores in `publicRetailers` (`backend/config/compact-catalog-policy.json`), with prices: 1,721,851 offers of 407,079 products, 37,973 of them comparable between stores. Store photos are not published.
+- **Six of these stores were cleared before. For the other 42, no terms that forbid it were found, and they have not given permission.** The owner accepted that on Dec 30, 2026 for this portfolio site. Stores known to forbid it stay out.
+- Most prices of the 42 stores were last checked Dec 16 to 22, 2026. They are shown as past prices, never as in stock now.
 - Magic cards and sealed products and Pokémon cards from MTGJSON and TCGdex (MIT License, `frontend/public/licenses.txt`): names, sets, numbers and rarity only. These cards carry no price, say so, and rank after every priced product.
 
-About 131,000 products and 99 MB once the catalog of the evening of Dec 28, 2026 is uploaded.
-- `frontend/public/saved/` is a copy of the same catalog. The website searches it in the browser while the API wakes up, then switches to live answers. Prices in it stop counting as current 24 hours after they were checked, so an old copy is safe. It is made with `npm run static:export` on the private computer, which also checks that it answers like the API.
+About 537,000 products and 520 MB of the 2 GB.
+- `frontend/public/saved/` is a small copy of the earlier six-store catalog (a copy of all prices would be too large to download). The website searches it in the browser while the API wakes up, then switches to live answers. Prices in it stop counting as current 24 hours after they were checked, so an old copy is safe. It is made with `npm run static:export` on the private computer, which also checks that it answers like the API.
 
 ## How search answers
 - **Order:** whole-word matches first, then priced products, then the closest name. `charizard 4/102` finds that card before longer numbers.
@@ -69,7 +71,11 @@ A tile says "In stock" only for an offer checked in the last 24 hours. Any other
 ## Prices expire after 24 hours
 Only prices checked in the last 24 hours count as in stock. Older ones stay visible with their date. Publish again after each daily store check. The upload is one transaction, so visitors keep the previous catalog until it succeeds, and the running API picks up the new one by itself (within about 15 minutes).
 
+## Remove a store
+If a store objects, take its slug out of `publicRetailers` in the data copy, pack, build and upload again, then remove it here and deploy the API. The upload alone takes it off the site; the API must not lose the slug first, or it refuses the whole catalog.
+
 ## Undo
+- Back to the six-store catalog: upload the saved copy of it first, then roll back the API. The older API refuses a database with the newer stores.
 - Take the site down: suspend both services in Render.
 - Bad data: fix the local copy and upload again.
 - Leaked password: revoke that credential in Prisma and update `DATABASE_URL` in Render.

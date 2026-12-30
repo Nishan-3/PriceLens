@@ -24,6 +24,14 @@ export interface CardIdentity {
   cardsPerPack?: number | null;
 }
 
+/**
+ * Ids of checked sealed products, to which only listings whose title proved the product are linked. The range lies
+ * between the master's own ids (hundreds of thousands) and the open card lists (from 1,000,000,000, see openData.ts).
+ */
+export const SEALED_ID_BASE = 900_000_000;
+export const SEALED_ID_SPACE = 90_000_000;
+const isCheckedSealed = (id: number): boolean => id >= SEALED_ID_BASE && id < SEALED_ID_BASE + SEALED_ID_SPACE;
+
 /** Reasons that say "not buyable right now", as opposed to "this is a different card". */
 export const NOT_IDENTITY = new Set<OfferEligibilityReason>([
   "STALE_OBSERVATION", "MISSING_PRICE", "OUT_OF_STOCK", "UNKNOWN_AVAILABILITY", "UNKNOWN_SHIPPING", "UNSAFE_TOTAL", "UNKNOWN_CONDITION", "MISSING_GRADE", "MISSING_FINISH",
@@ -39,11 +47,19 @@ export function cardSummary(card: CardIdentity): CardSummaryRecord {
   };
 }
 
-/** Comparison groups, without offers whose own title, set or number names a different card. */
+/**
+ * Comparison groups, without offers whose own title, set or number names a different card.
+ * Offers of a checked sealed product are compared by the product they were proved to be, not by each store's wording,
+ * and as English, which is what these products are. The page still shows what the store wrote (as in offers.ts).
+ */
 export function identityGroups(card: CardIdentity, candidates: readonly CardOfferCandidateRow[]): ComparisonGroupView[] {
   const query = { market: "ALL" as const, includeIneligible: true, includeUnavailable: true };
-  return buildCardOffersComparison(cardSummary(card), candidates, query as Parameters<typeof buildCardOffersComparison>[2]).groups
-    .map(g => ({ ...g, excludedOffers: g.excludedOffers.filter(o => o.eligibility.exclusionReasons.every(r => NOT_IDENTITY.has(r))) }))
+  const checked = card.category === "SEALED" && isCheckedSealed(Number(card.id));
+  const stated = new Map(checked ? candidates.map(c => [c.listingId, { title: c.title, language: c.language }]) : []);
+  const compared = checked ? candidates.map(c => ({ ...c, title: card.name, language: c.language ?? "English" })) : candidates;
+  const shown = <T extends { listingId: string }>(o: T): T => ({ ...o, ...stated.get(o.listingId) });
+  return buildCardOffersComparison(cardSummary(card), compared, query as Parameters<typeof buildCardOffersComparison>[2]).groups
+    .map(g => ({ ...g, offers: g.offers.map(shown), deliveredOffers: g.deliveredOffers.map(shown), excludedOffers: g.excludedOffers.filter(o => o.eligibility.exclusionReasons.every(r => NOT_IDENTITY.has(r))).map(shown) }))
     .filter(g => g.offers.length + g.excludedOffers.length > 0);
 }
 

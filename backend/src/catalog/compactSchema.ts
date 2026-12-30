@@ -2,7 +2,7 @@
 export const COMPACT_TABLES_SQL = `
 CREATE TABLE product (
   low_at timestamptz, now_at timestamptz, id int NOT NULL, retailer_id int, offers int NOT NULL, low_cents int, now_cents int,
-  stores smallint NOT NULL, comparable_stores smallint NOT NULL, now_stores smallint NOT NULL, year smallint, name_len smallint NOT NULL, set_len smallint NOT NULL, promo boolean NOT NULL,
+  stores smallint NOT NULL, comparable_stores smallint NOT NULL, now_stores smallint NOT NULL, stock_rank smallint NOT NULL DEFAULT 0, year smallint, name_len smallint NOT NULL, set_len smallint NOT NULL, promo boolean NOT NULL,
   domain text NOT NULL, game text NOT NULL, category text NOT NULL, name text NOT NULL, set_name text, set_code text, number text, rarity text, edition text, artwork text, note text,
   currency text, photo text, cond bigint[], search_text text NOT NULL, pack bytea STORAGE EXTERNAL);
 -- Values that follow from others are computed by this view, so they take no space (works on PostgreSQL 17).

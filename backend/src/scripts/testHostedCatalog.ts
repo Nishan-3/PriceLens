@@ -18,7 +18,7 @@ if (!url) throw new Error("TEST_DATABASE_URL is required");
 process.env.DATABASE_URL = url;
 process.env.PRICELENS_PUBLIC_CATALOG = "1";
 process.env.API_RATE_LIMIT_PER_MINUTE = "0";
-const { pickValuable, inTurn, pickShop, stockAt, catalogSummary, searchCatalog } = await import("../catalog/repository.js");
+const { pickValuable, inTurn, compareGroups, pickShop, stockAt, catalogSummary, searchCatalog } = await import("../catalog/repository.js");
 const passed = (s: string) => console.log(`ok  ${s}`);
 
 {
@@ -43,6 +43,24 @@ const passed = (s: string) => console.log(`ok  ${s}`);
   assert.deepEqual(shop.premium.map(i => i.id), ["top", "top2", "t3", "t4", "t5"]);
   assert.deepEqual([shop.singles, shop.sealed, shop.budget].map(r => r.map(i => i.id)), [["m"], ["box"], ["b"]]);
   passed("high-value picks skip repeated placeholder prices and keep two per game");
+}
+
+{
+  const offer = (store: string, itemPriceCents: number | null, over = {}) =>
+    ({ retailer: { id: store, name: store }, itemPriceCents, currency: "USD", inStock: true, availableQuantity: null, freshness: { observedAt: "2026-12-20T00:00:00.000Z" }, ...over });
+  const group = (condition: string | null, offers: ReturnType<typeof offer>[], graded = {}) =>
+    ({ compatibility: { isGraded: false, gradingCompany: null, grade: null, condition, ...graded }, offers, excludedOffers: [] });
+  const best = compareGroups([
+    group("NM", [offer("A", 900), offer("A", 700), offer("B", 800), offer("C", 100, { inStock: false }), offer("D", 100, { inStock: null }), offer("E", 100, { availableQuantity: 0 }), offer("F", 100, { currency: "CAD" }), offer("G", null)]),
+    group("LP", [offer("A", 10)]),
+    group("UNKNOWN", [offer("A", 1), offer("B", 2), offer("C", 3)]),
+    group(null, [offer("A", 1), offer("B", 2)], { isGraded: true, gradingCompany: "PSA" }),
+  ], false);
+  assert.deepEqual(best, { condition: "NM", prices: [700, 800], cheapestStore: "A", observedAt: "2026-12-20T00:00:00.000Z" });
+  assert.equal(compareGroups([group("LP", [offer("A", 10), offer("A", 20)])], false), null);
+  assert.equal(compareGroups([group("PSA", [offer("A", 1), offer("B", 2)], { isGraded: true, gradingCompany: "PSA", grade: "10" })], false)?.condition, "PSA 10");
+  assert.deepEqual(compareGroups([group(null, [offer("A", 5), offer("B", 4)])], true)?.prices, [4, 5]);
+  passed("a comparison counts each store once, in stock, in US dollars and in one stated condition");
 }
 
 const admin = new pg.Client({ connectionString: url });
@@ -115,7 +133,7 @@ try {
   const seen = (cents: number, at: string, inStock: boolean | null, availableQuantity: number | null = null) => ({ priceCents: cents, currency: "USD", observedAt: at, inStock, availableQuantity });
   const low = { low_cents: "500", currency: "USD" };
   assert.equal(stockAt(low, [seen(500, "2026-12-02", false), seen(900, "2026-12-03", true)]), "OUT", "a dearer offer in stock does not make the lowest one available");
-  assert.equal(stockAt(low, [seen(500, "2026-12-02", false), seen(500, "2026-12-01", true)]), "OUT");
+  assert.equal(stockAt(low, [seen(500, "2026-12-02", false), seen(500, "2026-12-01", true)]), "IN", "the store that had it is the one shown");
   assert.equal(stockAt(low, [seen(500, "2026-12-02", false), seen(500, "2026-12-02", true)]), "IN");
   assert.equal(stockAt(low, []), "UNKNOWN");
   passed("a past price says whether it was in stock or sold out, and is never counted as available");
@@ -140,6 +158,14 @@ try {
     assert.deepEqual(await ids({ sort: "price_desc" }), ["s2", "s1", "1000000001"]);
     await admin.query("UPDATE product SET pack = $1, low_at = $2, now_at = $3, now_cents = 9900, now_stores = 1 WHERE id = -2", [pack2.pack, pack2.low_at, pack2.now_at]);
     Date.now = () => realNow() + 32 * 60_000;
+    await catalogSummary();
+    // Once some product has two stores, the rest still start with the most valuable.
+    await admin.query("UPDATE summary SET data = data || '{\"multiStoreCards\":1}'");
+    Date.now = () => realNow() + 48 * 60_000;
+    await catalogSummary();
+    assert.deepEqual(await ids({ limit: "56" }), ["s2", "s1", "1000000001"]);
+    await admin.query("UPDATE summary SET data = data || '{\"multiStoreCards\":0}'");
+    Date.now = () => realNow() + 64 * 60_000;
     await catalogSummary();
   } finally {
     Date.now = realNow;
