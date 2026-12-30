@@ -44,6 +44,8 @@ export interface CatalogItem {
   year: number | null;
   isPromo: boolean;
   imageUrl: string | null;
+  /** A picture from a permitted source, in several sizes (smallest first), with the credit it needs. */
+  image?: ItemImage | null;
   storeCount: number;
   storeName: string | null;
   price: CatalogPrice | null;
@@ -55,7 +57,15 @@ export interface Suggestions {
   suggestions: { text: string; game: string; itemCount: number }[];
 }
 
+export interface ItemImage {
+  source: string;
+  sizes: { url: string; width: number; height: number }[];
+  credit: string;
+}
+
 export interface CatalogSummary {
+  /** Texts the picture sources require; absent while there are no such pictures. */
+  imageNotices?: string[];
   builtAt: string;
   products: number;
   /** Products with at least one store offer; absent in older builds. */

@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "test:shipping": "node --import tsx src/scripts/testShippingPolicy.ts",
     "test:hosted": "node --import tsx src/scripts/testHostedCatalog.ts",
+    "test:images": "node --import tsx src/scripts/testImages.ts",
     "hosted:check": "node --import tsx src/scripts/checkHostedCatalog.ts"
   },
   "keywords": [],

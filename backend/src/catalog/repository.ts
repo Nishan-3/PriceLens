@@ -1,3 +1,4 @@
+import { images, type ItemImage } from "./images.js";
 import { pool as masterPool } from "../config/database.js";
 import type { CardOfferCandidateRow } from "../repositories/cardRepository.js";
 import {
@@ -45,6 +46,8 @@ export interface CatalogItem {
   year: number | null;
   isPromo: boolean;
   imageUrl: string | null;
+  /** A picture from a permitted source; absent while no source is switched on. */
+  image?: ItemImage | null;
   /** Independent stores listing this item. */
   storeCount: number;
   storeName: string | null;
@@ -131,6 +134,7 @@ function toItem(r: ItemRow): CatalogItem {
     year: r.year,
     isPromo: r.promo,
     imageUrl: r.image,
+    ...(images && { image: images.image(r.id) }),
     storeCount: r.stores,
     storeName: r.store_name,
     price: toPrice(r),
@@ -430,6 +434,8 @@ export async function suggestCatalog(query: CatalogSuggestQuery): Promise<Catalo
 }
 
 export interface CatalogSummary {
+  /** Texts the picture sources require on every page. */
+  imageNotices?: string[];
   builtAt: string;
   products: number;
   /** Products with at least one store offer; absent in older builds. */
@@ -520,7 +526,7 @@ let summaryCache: { at: number; value: Promise<CatalogSummary> } | null = null;
 
 export function catalogSummary(): Promise<CatalogSummary> {
   if (summaryCache && Date.now() - summaryCache.at < (snapshotMode() ? 15 * 60_000 : COUNT_TTL_MS)) return summaryCache.value;
-  const value = loadSummary();
+  const value: Promise<CatalogSummary> = images ? loadSummary().then(s => ({ ...s, imageNotices: images!.notices })) : loadSummary();
   value.catch(() => (summaryCache = null));
   summaryCache = { at: Date.now(), value };
   return value;

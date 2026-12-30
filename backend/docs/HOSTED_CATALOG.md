@@ -60,6 +60,7 @@ At 200,000 statements in a month Prisma stops the database until the next month 
 - Browsing opens on products with a store price (`minStores=1`); "Full catalog" (`view=all`) shows everything. A typed search always looks at everything, with priced products first.
 - The homepage rows come from `shop` in `/api/catalog/summary`: two extra statements at most every 15 minutes. They leave out products the store showed as sold out.
 - `printing` filters by foil, borderless, extended art, showcase, full art, serialized or promo. Foil is read from the store's title. An older API answers 400 to this filter, so deploy the API before the website.
+- **Pictures (off by default):** `CARD_IMAGE_SOURCES=scryfall` on the API adds `image` to Magic cards: addresses at Scryfall in three sizes, plus the credit. Which sources may be used, why and under which conditions is in `backend/config/image-sources.json`; the API refuses any other. Nothing is copied: visitors' browsers load the files from `cards.scryfall.io`. `config/images/scryfall.bin` holds the matches and is rebuilt with `src/scripts/buildImageIndex.ts` after the card list changes. To remove all pictures at once, delete the setting and restart the API.
 - No product photos are published, because no source has clearly given permission. `ProductArt.tsx` draws a PriceLens illustration from the game, number and product type. To use permitted photos later, fill `imageUrl`, change the Content-Security-Policy in `render.yaml` and the photo check in the API.
 
 ## What a list says about stock

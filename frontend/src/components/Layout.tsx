@@ -1,5 +1,6 @@
 import { Link, Outlet, useLocation, useSearchParams } from "react-router-dom";
 import { MOCK_MODE, isBeta } from "../api/client";
+import { useSummary } from "../api/queries";
 import { useSavedCopy } from "../api/saved";
 import { formatRecorded } from "../lib/format";
 import { activeNav, parseSearchParams, searchHref, type NavKey } from "../lib/searchState";
@@ -18,6 +19,7 @@ export const NAV_ITEMS: { key: NavKey; label: string; href: string }[] = [
 const CATALOG_ITEM = { key: "ALL", label: "Full catalog", href: "/search?view=all" } as const;
 
 function Footer() {
+  const notices = useSummary().data?.imageNotices;
   return (
     <footer className={styles.footer}>
       <div className={`page-wide ${styles.footerInner}`}>
@@ -25,10 +27,11 @@ function Footer() {
           <p>Prices were seen at independent stores on the date shown and can change. The store's checkout has the final price, shipping and stock.</p>
           {isBeta() && (
             <p>
-              Pictures are PriceLens illustrations, not photos of the products. Card lists from MTGJSON (Magic) and TCGdex (Pokémon), used under the MIT License (
+              {notices ? "Many pictures are PriceLens illustrations, not photos of the products." : "Pictures are PriceLens illustrations, not photos of the products."} Card lists from MTGJSON (Magic) and TCGdex (Pokémon), used under the MIT License (
               <a href="/licenses.txt">licenses</a>). PriceLens is independent and not endorsed by any store, publisher or manufacturer.
             </p>
           )}
+          {notices?.map(n => <p key={n}>{n} Card images from Scryfall, which does not endorse PriceLens.</p>)}
         </div>
         <p className={styles.copy}>© {new Date().getFullYear()} PriceLens</p>
       </div>

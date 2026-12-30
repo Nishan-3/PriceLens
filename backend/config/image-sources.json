@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "note": "Where product pictures may come from. The API refuses to start with a source whose status is not \"permitted\". A licence for card DATA never covers pictures.",
+  "checked": "2026-12-29",
+  "sources": {
+    "scryfall": {
+      "status": "permitted",
+      "game": "MTG",
+      "covers": "Magic cards whose art belongs to Wizards of the Coast. Not covered: sealed products, Universes Beyond, Godzilla and Secret Lair cards, placeholders.",
+      "basis": "Wizards Fan Content Policy (free, unofficial, revocable) and Scryfall's image rules",
+      "evidence": ["https://company.wizards.com/en/legal/fancontentpolicy", "https://scryfall.com/docs/api", "https://scryfall.com/docs/api/rate-limits"],
+      "conditions": ["free site, no paywall or forced sign-up", "show the notice", "whole card only: no crop, cover, colour change or watermark", "no Wizards or Scryfall logos", "remove at once if Wizards asks"],
+      "notice": "PriceLens is unofficial Fan Content permitted under the Fan Content Policy. Not approved/endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.",
+      "credit": "Card image from Scryfall. ©Wizards of the Coast LLC."
+    },
+    "tcgdex": { "status": "not permitted", "game": "POKEMON", "basis": "MIT licence covers the database only; The Pokémon Company has given no permission for the pictures", "evidence": ["https://github.com/tcgdex/cards-database/blob/master/LICENSE", "https://www.pokemon.com/us/legal/copyright"] },
+    "pokemontcg": { "status": "not permitted", "game": "POKEMON", "basis": "No picture licence; closed to new accounts and ends March 1, 2027", "evidence": ["https://dev.pokemontcg.io/terms"] },
+    "wpn": { "status": "not permitted", "game": "MTG", "basis": "Product shots are licensed to member stores only", "evidence": ["https://wpn.wizards.com/en/marketing-materials-policy"] },
+    "ygoprodeck": { "status": "not permitted", "game": "YUGIOH", "basis": "No picture licence from Konami; linking to its image files is forbidden", "evidence": ["https://ygoprodeck.com/api-guide/"] }
+  }
+}

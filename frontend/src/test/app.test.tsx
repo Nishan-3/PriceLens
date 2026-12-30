@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type ApiResult } from "../api/client";
@@ -68,6 +68,24 @@ describe("hosted beta build", () => {
     });
     expect(await screen.findByText("No store prices for these yet")).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("switch", { name: "In stock today" })).not.toBeInTheDocument());
+  });
+
+  it("shows a permitted picture whole, with its credit and notice, and an illustration when it fails", async () => {
+    vi.stubEnv("VITE_BETA", "true");
+    const at = (w: number, h: number) => ({ url: `https://cards.scryfall.io/${w}/x.webp`, width: w, height: h });
+    const image = { source: "scryfall", sizes: [at(146, 204), at(488, 680), at(672, 936)], credit: "Card image from Scryfall." };
+    const { container } = renderApp("/search?q=lotus", call => {
+      if (call.path === SEARCH) return { data: [{ ...ITEMS[2]!, image }], pagination: { page: 1, limit: 24, total: 1, totalPages: 1 } };
+      return call.path === "/api/catalog/summary" ? { data: { ...HOSTED, imageNotices: ["Unofficial Fan Content."] } } : hosted(call);
+    });
+    const tile = await screen.findByRole("article");
+    const img = tile.querySelector("img")!;
+    expect(img).toHaveAttribute("srcset", expect.stringContaining("https://cards.scryfall.io/146/x.webp 146w"));
+    expect(img).toHaveAttribute("loading", "eager");
+    expect(await screen.findByText(/Unofficial Fan Content\./)).toBeInTheDocument();
+    fireEvent.error(img);
+    expect(container.querySelector("article img")).toBeNull();
+    expect(container.querySelector("article svg")).not.toBeNull();
   });
 
   it("offers the full catalog when no store has a price", async () => {
