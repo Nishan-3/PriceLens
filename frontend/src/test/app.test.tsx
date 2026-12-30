@@ -60,6 +60,16 @@ describe("hosted beta build", () => {
     expect(calls.find(c => c.path === SEARCH)!.params).toEqual({ q: "black lotus", page: 1, limit: 24 });
   });
 
+  it("says when none of the results has a price, and leaves out a stock filter that finds nothing", async () => {
+    vi.stubEnv("VITE_BETA", "true");
+    renderApp("/search?q=lotus", call => {
+      if (call.path === SEARCH) return { data: [ITEMS[2]], pagination: { page: 1, limit: 24, total: 1, totalPages: 1 } };
+      return call.path === "/api/catalog/summary" ? { data: { ...HOSTED, inStock: [] } } : hosted(call);
+    });
+    expect(await screen.findByText("No store prices for these yet")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("switch", { name: "In stock today" })).not.toBeInTheDocument());
+  });
+
   it("offers the full catalog when no store has a price", async () => {
     vi.stubEnv("VITE_BETA", "true");
     renderApp("/search?set=alpha", call => (call.path === SEARCH ? { data: [], pagination: { page: 1, limit: 24, total: 0, totalPages: 0 } } : hosted(call)));
@@ -88,7 +98,7 @@ describe("hosted beta build", () => {
       expect((await screen.findByRole("heading", { name: title })).closest("section")).toHaveTextContent(name!);
     }
     const games = screen.getByRole("heading", { name: "Shop by game" }).closest("section")!;
-    expect(within(games).getByRole("link", { name: /^Pokémon ?37/ })).toBeInTheDocument();
+    expect(within(games).getByRole("link", { name: /^Pokémon ?37 with prices/ })).toBeInTheDocument();
     expect(within(games).queryByRole("link", { name: /Magic/ })).not.toBeInTheDocument();
     expect(document.body).not.toHaveTextContent(/compare|popular/i);
   });
@@ -215,9 +225,10 @@ describe("homepage", () => {
       expect(document.body).not.toHaveTextContent(/compare/i);
     });
 
-    it("sorts by price first and hides multi-store controls", async () => {
+    it("offers a recommended order and hides multi-store controls", async () => {
       renderApp("/search", single);
-      await waitFor(() => expect(screen.getByRole("combobox", { name: "Sort" })).toHaveValue("price_desc"));
+      await waitFor(() => expect(screen.getByRole("combobox", { name: "Sort" })).toHaveValue("popular"));
+      expect(await screen.findByRole("option", { name: "Recommended" })).toBeInTheDocument();
       expect(screen.queryByRole("option", { name: "Most stores" })).not.toBeInTheDocument();
       expect(screen.queryByRole("switch", { name: "2 or more stores" })).not.toBeInTheDocument();
     });

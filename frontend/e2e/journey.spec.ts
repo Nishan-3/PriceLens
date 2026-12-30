@@ -61,6 +61,25 @@ test("homepage tiles and shelves open real searches and cards", async ({ page })
   await expect(page).toHaveURL(/\/cards\/152168/);
 });
 
+test("every homepage suggestion can be seen, and the keyboard keeps the chosen one in view", async ({ page }) => {
+  await page.goto("/");
+  const box = page.getByRole("combobox", { name: "Search trading cards" });
+  await box.fill("char");
+  const options = page.getByRole("option");
+  await expect(options.first()).toBeVisible();
+  // Nothing but the list itself may scroll or cut it off.
+  const uncovered = () => page.evaluate(() => {
+    const active = document.querySelector('[role="option"][aria-selected="true"]')!;
+    const r = active.getBoundingClientRect();
+    return active.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  });
+  for (let i = 0; i < (await options.count()); i++) {
+    await box.press("ArrowDown");
+    expect(await uncovered(), `suggestion ${i + 1}`).toBe(true);
+  }
+  expect(await page.locator("section").first().evaluate(e => e.scrollTop)).toBe(0);
+});
+
 test("autocomplete shows matching cards that open the card", async ({ page }) => {
   await page.goto("/search?q=x");
   await page.getByRole("combobox", { name: "Search trading cards" }).fill("lapras");

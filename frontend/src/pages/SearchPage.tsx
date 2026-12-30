@@ -71,7 +71,7 @@ export default function SearchPage() {
   const view = viewOf(state);
   // Only a catalog with cards nobody sells has two ways to browse.
   const twoViews = state.view !== undefined || (summary?.priced !== undefined && summary.priced < summary.products);
-  const sort = effectiveSort(state, multiStore);
+  const sort = effectiveSort(state);
   const chips = filterChips(state);
   const prefetch = usePrefetchPage(state);
 
@@ -91,10 +91,12 @@ export default function SearchPage() {
 
   const update = (patch: Partial<SearchState>) => navigate(searchHref(withChange(state, patch)));
   const reset = () => navigate(searchHref({ ...(state.q && { q: state.q }), ...(state.view && { view: state.view }) }));
-  const sortOptions = SORTS.filter(s => (s !== "relevance" || state.q) && (s !== "popular" || multiStore || sort === s));
+  const sortOptions = SORTS.filter(s => (s !== "relevance" || state.q) && (s !== "popular" || multiStore || !state.q || sort === s));
   const data = result.data;
   const total = data?.pagination.total ?? 0;
   const totalPages = data?.pagination.totalPages ?? 0;
+  // Priced products come first in every order but the one by name, so an unpriced first page means there are none.
+  const unpriced = total > 0 && page === 1 && sort !== "name_asc" && data!.items.every(i => !i.price);
   const resultsWord = total === 1 ? "result" : "results";
 
   const sortControl = (id: string) => (
@@ -103,7 +105,7 @@ export default function SearchPage() {
       <select id={id} value={sort} onChange={e => update({ sort: e.target.value as Sort })}>
         {sortOptions.map(s => (
           <option key={s} value={s}>
-            {SORT_LABELS[s]}
+            {s === "popular" && !multiStore ? "Recommended" : SORT_LABELS[s]}
           </option>
         ))}
       </select>
@@ -134,7 +136,7 @@ export default function SearchPage() {
                     <span className="num">{formatCount(total)}</span> {resultsWord} ·{" "}
                   </>
                 )}
-                {state.condition && state.condition !== "UNKNOWN" ? `Lowest price for ${CONDITION_LABELS[state.condition] ?? `${state.condition} graded`}` : "Lowest price seen, any condition"}
+                {unpriced ? "No store prices for these yet" : state.condition && state.condition !== "UNKNOWN" ? `Lowest price for ${CONDITION_LABELS[state.condition] ?? `${state.condition} graded`}` : "Lowest price seen, any condition"}
                 {result.isFetching && <span> · updating…</span>}
               </>
             ) : result.isPending ? (

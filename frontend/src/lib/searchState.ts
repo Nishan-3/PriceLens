@@ -142,9 +142,9 @@ export function withChange(s: SearchState, patch: Partial<SearchState>): SearchS
   return next;
 }
 
-/** The order the API uses when none is chosen. Without any multi-store card, the most valuable products lead. */
-export function effectiveSort(s: SearchState, multiStore = true): Sort {
-  return s.sort ?? (s.q ? "relevance" : multiStore ? "popular" : "price_desc");
+/** The order the API uses when none is chosen. */
+export function effectiveSort(s: SearchState): Sort {
+  return s.sort ?? (s.q ? "relevance" : "popular");
 }
 
 export type NavKey = "SINGLE" | "SEALED" | "SPORTS" | "ALL";

@@ -225,7 +225,8 @@ export function FilterPanel({ state, sets, onChange, onHide }: Props & { sets: s
       )}
 
       <div className={styles.availability}>
-        <Switch label="In stock today" checked={state.inStock === true} onToggle={on => onChange({ inStock: on ? true : undefined })} />
+        {/* Stores are checked about once a day, so at times nothing counts as in stock. A switch that finds nothing is left out. */}
+        {(state.inStock || summary.data?.inStock.length !== 0) && <Switch label="In stock today" checked={state.inStock === true} onToggle={on => onChange({ inStock: on ? true : undefined })} />}
         {(summary.data?.multiStoreCards !== 0 || state.minStores !== undefined) && (
           <Switch label="2 or more stores" checked={state.minStores !== undefined} onToggle={on => onChange({ minStores: on ? 2 : undefined })} />
         )}

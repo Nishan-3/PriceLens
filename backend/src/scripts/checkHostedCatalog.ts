@@ -49,7 +49,10 @@ const { data: summary } = await read<Summary>("/summary");
 const { data: items, pagination } = (await first.json()) as { data: Item[]; pagination: { total: number } };
 check("Search returns the whole catalog", pagination.total === summary.products && items.length > 0, `${pagination.total} products`);
 check("Homepage has high-value picks", summary.valuable.length > 0, summary.valuable.length);
-const cents = items.filter(i => i.price?.currency === "USD").map(i => i.price!.cents);
+const lead = items.filter(i => i.price?.currency === "USD");
+const firstOut = lead.findIndex(i => i.price!.stock === "OUT");
+check("Sold-out products follow available ones", firstOut < 0 || lead.slice(firstOut).every(i => i.price!.stock === "OUT"));
+const cents = lead.slice(0, firstOut < 0 ? undefined : firstOut).map(i => i.price!.cents);
 if (summary.multiStoreCards === 0) check("The most valuable products lead", cents.every((c, i) => i === 0 || c <= cents[i - 1]!));
 for (const g of summary.games.slice(0, 5)) {
   const found = await read<Item[]>(`/search?game=${g.game}&domain=${g.domain}&limit=5`);

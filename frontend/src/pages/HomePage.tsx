@@ -50,7 +50,7 @@ function Games({ summary }: { summary: CatalogSummary }) {
               <Link to={searchHref({ game: g.game })} className={styles.tile}>
                 <span className={styles.tileText}>
                   <span className={styles.tileName}>{gameLabel(g.game)}</span>{" "}
-                  <span className={`num ${styles.tileCount}`}>{formatCount(g.count)}</span>
+                  <span className={`num ${styles.tileCount}`}>{formatCount(g.count)}{summary.shop && " with prices"}</span>
                 </span>
                 {item && (
                   <span className={styles.tileArt} data-sealed={item.category === "SEALED" || undefined}>

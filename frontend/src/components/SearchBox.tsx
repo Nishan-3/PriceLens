@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useSearch, useSuggestions } from "../api/queries";
 import type { CatalogItem } from "../api/types";
@@ -130,6 +130,11 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
       setOpen(false);
     }
   }
+
+  // The list scrolls when it is taller than the space below the field; keep the row chosen by keyboard in view.
+  useEffect(() => {
+    if (active >= 0) document.getElementById(`${listId}-opt-${active}`)?.scrollIntoView?.({ block: "nearest" });
+  }, [active, listId]);
 
   const activeId = active >= 0 && showList && options[active] ? `${listId}-opt-${active}` : undefined;
   const renderOption = (o: Option) => {

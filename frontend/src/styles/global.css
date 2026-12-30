@@ -112,6 +112,9 @@ button {
 }
 
 .link-more {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch);
   font-size: var(--text-base);
   font-weight: var(--weight-bold);
   color: var(--color-accent);

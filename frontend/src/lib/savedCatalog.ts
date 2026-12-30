@@ -43,6 +43,7 @@ interface Row {
   cents: number | null;
   usd: boolean;
   current: boolean;
+  soldOut: boolean;
   stores: number;
   artwork: string;
   promo: boolean;
@@ -144,7 +145,7 @@ export class SavedCatalog {
       this.rows.push({
         order: Number(item.id.replace("s", "-")), text: p.text, name: normalizeText(item.name), item: () => item, game: item.game, domain: item.domain, category: item.category,
         set: item.kind === "CARD" ? normalizeText([item.setName, item.setCode].filter(Boolean).join(" ")) : "", cents: item.price?.cents ?? null, usd: item.price?.currency === "USD",
-        current: item.price?.isCurrent ?? false, stores: item.storeCount, artwork: item.artwork ?? "", promo: item.isPromo,
+        current: item.price?.isCurrent ?? false, soldOut: item.price?.stock === "OUT", stores: item.storeCount, artwork: item.artwork ?? "", promo: item.isPromo,
       });
     }
     const words = cards.words.map(normalizeText);
@@ -155,7 +156,7 @@ export class SavedCatalog {
       const number = cards.number[i];
       this.rows.push({
         order: cards.id[i]!, text: ` ${[name, set, number ? normalizeText(number) : "", cards.year[i] ?? "", words[cards.artwork[i]!] ?? ""].filter(Boolean).join(" ")}`,
-        name, item: () => this.card(i), game: cards.games[cards.game[i]!]!, domain: "TCG", category: cards.sealed[i] ? "SEALED" : "SINGLE", set, cents: null, usd: false, current: false, stores: 0, artwork: cards.words[cards.artwork[i]!] ?? "", promo: cards.promo[i] === 1,
+        name, item: () => this.card(i), game: cards.games[cards.game[i]!]!, domain: "TCG", category: cards.sealed[i] ? "SEALED" : "SINGLE", set, cents: null, usd: false, current: false, soldOut: false, stores: 0, artwork: cards.words[cards.artwork[i]!] ?? "", promo: cards.promo[i] === 1,
       });
     }
   }
@@ -232,14 +233,17 @@ export class SavedCatalog {
     const typed = normalizeText(s.q ?? "");
     const rank = new Map(text ? found.map(r => [r, tokens.filter(t => `${r.text} `.includes(`${t} `)).length]) : []);
     const place = (r: Row) => (r.name === text || r.name === typed ? 0 : `${text} `.startsWith(`${r.name} `) ? 1 : r.name.startsWith(`${text} `) ? 2 : ` ${r.name}`.includes(` ${text}`) ? 3 : 4);
-    const sort = s.sort ?? (text ? "relevance" : this.single ? "price_desc" : "popular");
+    const sort = s.sort ?? (text ? "relevance" : "popular");
+    // Products last seen sold out follow the ones that were available, as in the API.
+    const late = (a: Row, b: Row) => Number(a.soldOut) - Number(b.soldOut);
+    const browse = (a: Row, b: Row) => Number(a.stores === 0) - Number(b.stores === 0) || late(a, b) || popular(a, b);
     const by: Record<string, (a: Row, b: Row) => number> = {
       price_asc: (a, b) => usdFirst(a, b) || nullsLast(a, b) || (a.cents ?? 0) - (b.cents ?? 0) || b.order - a.order,
       price_desc: dearest,
       name_asc: (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : b.order - a.order),
-      relevance: text ? (a, b) => rank.get(b)! - rank.get(a)! || nullsLast(a, b) || place(a) - place(b) || Number(b.order > 0) - Number(a.order > 0) || popular(a, b) : popular,
+      relevance: text ? (a, b) => rank.get(b)! - rank.get(a)! || nullsLast(a, b) || late(a, b) || place(a) - place(b) || Number(b.order > 0) - Number(a.order > 0) || popular(a, b) : browse,
     };
-    found.sort(by[sort] ?? popular);
+    found.sort(by[sort] ?? browse);
     const from = ((s.page ?? 1) - 1) * limit;
     return { items: found.slice(from, from + limit).map(r => r.item()), total: found.length };
   }

@@ -18,7 +18,7 @@ if (!url) throw new Error("TEST_DATABASE_URL is required");
 process.env.DATABASE_URL = url;
 process.env.PRICELENS_PUBLIC_CATALOG = "1";
 process.env.API_RATE_LIMIT_PER_MINUTE = "0";
-const { pickValuable, inTurn, pickShop, stockAt } = await import("../catalog/repository.js");
+const { pickValuable, inTurn, pickShop, stockAt, catalogSummary, searchCatalog } = await import("../catalog/repository.js");
 const passed = (s: string) => console.log(`ok  ${s}`);
 
 {
@@ -66,6 +66,7 @@ for (const [id, name, cents] of [[1, "test alpha", 500], [2, "test beta", 9900]]
 await admin.query("CREATE TABLE suggestion AS SELECT name_norm, name, game, 1 AS items, 1 AS stores FROM item");
 await admin.query(`CREATE TABLE summary AS SELECT now() AS built_at, '{"products":2,"cards":0,"storeItems":2,"listings":2,"stores":1,"multiStoreCards":0,"comparableCards":0,"games":[{"domain":"TCG","game":"POKEMON","products":2,"sealed":0}]}'::jsonb AS data`);
 
+const { catalogSearchSchema } = await import("../catalog/schema.js");
 const { app } = await import("../app.js");
 const { db, shutdownCatalogPool } = await import("../catalog/database.js");
 const server = app.listen(0, "127.0.0.1");
@@ -124,6 +125,27 @@ try {
   const mixed = (await get("/api/catalog/search?q=test")).body.data;
   assert.deepEqual(mixed.map((i: CatalogItem) => [i.id, i.price?.cents ?? null]), [["s2", 9900], ["s1", 500], ["1000000001", null]]);
   assert.deepEqual((await get("/api/catalog/items/1000000001")).body.data.groups, []);
+  // The dearer product was last seen sold out: it follows the available one, stays ahead of cards without a price, and an order by price ignores it.
+  const pack2 = (await admin.query("SELECT pack, low_at, now_at FROM product WHERE id = -2")).rows[0];
+  const gone = encodePack("test beta", [{ hostId: 1, slug: "p2", title: "test beta", checkedAt: now - 90_000, seenAt: now - 90_000, variantId: 2, attrId: 1, priceCents: 9900, inStock: false, quantity: null, certNumber: null, url: "https://store.example/products/p2", offerKey: "k2" }], hosts, dictionary);
+  await admin.query("UPDATE product SET pack = $1, low_at = to_timestamp($2), now_at = NULL, now_cents = NULL, now_stores = 0 WHERE id = -2", [gone, now - 90_000]);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 16 * 60_000;
+  try {
+    const ids = async (q: Record<string, string>) => (await searchCatalog(catalogSearchSchema.parse(q))).items.map(i => i.id);
+    await catalogSummary();
+    assert.deepEqual(await ids({ limit: "57" }), ["s1", "s2", "1000000001"]);
+    assert.deepEqual(await ids({ q: "test" }), ["s1", "s2", "1000000001"]);
+    assert.deepEqual(await ids({ condition: "NM" }), ["s1", "s2"]);
+    assert.deepEqual(await ids({ sort: "price_desc" }), ["s2", "s1", "1000000001"]);
+    await admin.query("UPDATE product SET pack = $1, low_at = $2, now_at = $3, now_cents = 9900, now_stores = 1 WHERE id = -2", [pack2.pack, pack2.low_at, pack2.now_at]);
+    Date.now = () => realNow() + 32 * 60_000;
+    await catalogSummary();
+  } finally {
+    Date.now = realNow;
+  }
+  passed("sold-out products follow available ones unless an order was asked for");
+
   // Two ways to browse: products with a price, or the complete catalog.
   assert.deepEqual((await get("/api/catalog/search?minStores=1")).body.data.map((i: CatalogItem) => i.id), ["s2", "s1"]);
   assert.equal((await get("/api/catalog/search?q=test&minStores=1")).body.pagination.total, 2);

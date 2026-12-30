@@ -277,11 +277,13 @@ async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPag
   const total = known !== null ? known : inline ? null : countAll();
 
   // When no card has a second store, "most stores" says nothing, so the most valuable products lead instead.
+  // Unless a price or name order was asked for, products last seen sold out follow the ones that were available.
   const single = snapshotMode() && (await catalogSummary()).multiStoreCards === 0;
-  const sort = query.sort ?? (text ? "relevance" : single ? "price_desc" : "popular");
+  const sort = query.sort ?? (text ? "relevance" : "popular");
   // US dollar prices first: amounts in different currencies are never ranked against each other.
   const usdFirst = `(${p}.currency IS DISTINCT FROM 'USD')`;
   const id = bucketed ? "b.item_id" : "i.id";
+  const late = snapshotMode() && soldOut.length && (sort === "popular" || sort === "relevance") ? `(i.id = ANY(${add(soldOut)}::int[])), ` : "";
   const popular = single ? `${usdFirst}, ${p}.show_cents DESC NULLS LAST, i.id DESC` : "i.stores DESC, i.offers DESC, i.id DESC";
   let order: string;
   if (sort === "price_asc") order = `${usdFirst}, ${p}.show_cents, ${id} DESC`;
@@ -293,10 +295,10 @@ async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPag
     // Whole words before beginnings of words ("mew" before "mewtwo", 4/102 before 4/1020), then priced cards, then the
     // closest name. A name followed by a number or set ("charizard ex 6/165") counts as that name.
     const whole = tokens.map(w => `(strpos(i.search_text || ' ', ${add(` ${w} `)}) > 0)::int`).join(" + ");
-    order = `(${whole}) DESC, (${p}.show_cents IS NULL), CASE WHEN i.name_norm IN (${t}, ${typed}) THEN 0 WHEN starts_with(${t} || ' ', i.name_norm || ' ') THEN 1 WHEN starts_with(i.name_norm, ${t} || ' ') THEN 2
+    order = `(${whole}) DESC, (${p}.show_cents IS NULL), ${late}CASE WHEN i.name_norm IN (${t}, ${typed}) THEN 0 WHEN starts_with(${t} || ' ', i.name_norm || ' ') THEN 1 WHEN starts_with(i.name_norm, ${t} || ' ') THEN 2
         WHEN strpos(' ' || i.name_norm, ' ' || ${t}) > 0 THEN 3 ELSE 4 END,
       (i.id > 0) DESC, ${popular}`;
-  } else order = popular;
+  } else order = late ? `(i.stores = 0), ${late}${popular}` : popular;
 
   // Rank ids only, then read the 24 full rows.
   const limit = add(query.limit);
@@ -512,6 +514,8 @@ export function pickValuable(items: CatalogItem[], currentFirst: boolean, size =
 }
 
 const SHELF_GAMES = ["POKEMON", "MTG", "YUGIOH", "ONE_PIECE", "LORCANA", "RIFTBOUND"];
+/** Priced products the store showed as sold out, as of the last summary. */
+let soldOut: number[] = [];
 let summaryCache: { at: number; value: Promise<CatalogSummary> } | null = null;
 
 export function catalogSummary(): Promise<CatalogSummary> {
@@ -591,10 +595,12 @@ async function loadShop(): Promise<CatalogShop> {
     games.set(key, g);
     r.buckets?.forEach(n => buckets.add(n - 1));
   }
+  const items = await toItems(rows);
+  soldOut = rows.filter((_, n) => items[n]!.price?.stock === "OUT").map(r => Number(r.id));
   return {
     games: [...games.values()].sort((a, b) => b.priced - a.priced),
     conditions: BUCKETS.filter((_, n) => buckets.has(n)),
-    ...pickShop((await toItems(rows)).filter(i => i.price?.currency === "USD" && i.price.cents > 0 && i.price.stock !== "OUT")),
+    ...pickShop(items.filter(i => i.price?.currency === "USD" && i.price.cents > 0 && i.price.stock !== "OUT")),
   };
 }
 

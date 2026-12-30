@@ -1,5 +1,6 @@
+/* Only the artwork is cut at the band's edge; the search suggestions must be able to hang below it. */
 .hero {
-  overflow: hidden;
+  overflow-x: clip;
   background: var(--color-accent-soft);
 }
 
@@ -39,6 +40,7 @@
 .heroArt {
   position: relative;
   isolation: isolate;
+  clip-path: inset(-100px -100vw 0 -100vw);
   align-self: stretch;
   min-height: 320px;
 }
@@ -182,6 +184,27 @@
   gap: var(--space-5);
 }
 
+/* Below this width a long name would run into the picture, so the picture sits under the text. */
+@media (max-width: 1180px) {
+  .tile,
+  .tileSkeleton {
+    height: 156px;
+  }
+  .tileText {
+    max-width: none;
+  }
+  .tileArt {
+    top: 88px;
+    right: 18px;
+    width: 72px;
+  }
+  .tileArt[data-sealed] {
+    top: 68px;
+    right: 10px;
+    width: 86px;
+  }
+}
+
 @media (max-width: 900px) {
   .heroInner {
     grid-template-columns: minmax(0, 1fr);
@@ -233,10 +256,6 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-3);
   }
-  .tile,
-  .tileSkeleton {
-    height: 118px;
-  }
   .tile {
     padding: var(--space-4);
   }
@@ -244,17 +263,7 @@
     font-size: 1rem;
     line-height: 1.25rem;
   }
-  .tileText {
-    max-width: 72%;
-  }
-  .tileArt {
-    top: 46px;
-    right: 12px;
-    width: 72px;
-  }
-  .tileArt[data-sealed] {
-    top: 32px;
-    right: 6px;
-    width: 86px;
+  .moreLink {
+    min-height: var(--touch);
   }
 }
