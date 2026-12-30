@@ -13,6 +13,8 @@ export const catalogSearchSchema = z
     set: text.optional(),
     /** A raw condition, or a grading company for graded copies. */
     condition: z.enum(["NM", "LP", "MP", "HP", "DMG", "SEALED", "UNKNOWN", "PSA", "BGS", "CGC", "SGC", "TAG", "ACE", "OTHER"]).optional(),
+    /** How this copy was printed. FOIL reads the store's own title; card lists do not say it per card. */
+    printing: z.enum(["FOIL", "BORDERLESS", "EXTENDED", "SHOWCASE", "FULL_ART", "SERIALIZED", "PROMO"]).optional(),
     minStores: int(1, 1000).optional(),
     inStock: flag.optional(),
     minPriceCents: int(0, Number.MAX_SAFE_INTEGER).optional(),

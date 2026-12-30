@@ -49,11 +49,21 @@ export const CONDITION_LABELS: Record<string, string> = {
   HP: "Heavily Played",
   DMG: "Damaged",
   SEALED: "Sealed",
-  UNKNOWN: "Condition not listed",
+  UNKNOWN: "Not stated",
+};
+
+export const PRINTING_LABELS: Record<string, string> = {
+  FOIL: "Foil",
+  BORDERLESS: "Borderless",
+  EXTENDED: "Extended art",
+  SHOWCASE: "Showcase",
+  FULL_ART: "Full art",
+  SERIALIZED: "Serialized",
+  PROMO: "Promo",
 };
 
 export function conditionLabel(code: string | null | undefined): string {
-  if (!code) return "Condition not stated";
+  if (!code || code === "UNKNOWN") return "Condition not stated";
   return CONDITION_LABELS[code] ?? code;
 }
 

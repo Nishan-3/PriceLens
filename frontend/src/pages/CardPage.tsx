@@ -1,17 +1,17 @@
 import { useEffect, useMemo } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { isBeta } from "../api/client";
-import { useItem } from "../api/queries";
+import { useItem, useSummary } from "../api/queries";
 import type { CatalogItem, OfferGroup } from "../api/types";
-import { cleanSetName } from "../components/ProductCard";
-import { EmptyState, ErrorState, PageLoading } from "../components/States";
-import { conditionKeyLabel, pickDefaultGroup, summarizeGroup, variantOptions } from "../lib/comparison";
+import { ErrorState, PageLoading } from "../components/States";
+import { conditionKeyLabel, groupStores, pickDefaultGroup, summarizeGroup, variantOptions } from "../lib/comparison";
 import { formatRecorded, gameLabel, plural } from "../lib/format";
 import { formatCents } from "../lib/money";
 import { searchHref } from "../lib/searchState";
+import { cleanSetName, displayTitle } from "../lib/title";
 import { GroupPicker } from "./card/GroupPicker";
 import { ImageViewer } from "./card/ImageViewer";
 import { OfferTable } from "./card/Offers";
+import { Shelf } from "./HomePage";
 import NotFoundPage from "./NotFoundPage";
 import styles from "./card/CardPage.module.css";
 
@@ -42,7 +42,8 @@ function Headline({ group }: { group: OfferGroup }) {
           <span className={styles.inStock}>In stock</span> at {plural(s.inStockStores, "store")}
         </span>
       ) : (
-        <span className={styles.priceNote}>Lowest recorded price, {formatRecorded(s.observedAt)}</span>
+        <span className={styles.priceNote}>{groupStores(group) > 1 ? "Lowest price seen" : "Last seen"} {formatRecorded(s.observedAt)}
+              {s.soldOut && ", sold out"}</span>
       )}
     </p>
   );
@@ -65,6 +66,7 @@ function RecordedRange({ group }: { group: OfferGroup }) {
 function CardView({ id }: { id: string }) {
   const [params, setParams] = useSearchParams();
   const detail = useItem(id);
+  const summaryQuery = useSummary();
   const groups = useMemo(() => detail.data?.groups ?? [], [detail.data]);
   const variants = useMemo(() => variantOptions(groups), [groups]);
   const requested = params.get("group");
@@ -72,13 +74,14 @@ function CardView({ id }: { id: string }) {
   const item = detail.data?.item;
 
   useEffect(() => {
-    if (item) document.title = `${item.name} · PriceLens`;
+    if (item) document.title = `${displayTitle(item).name} · PriceLens`;
   }, [item]);
 
   if (detail.isPending) return <PageLoading label="Loading card" />;
   if (!item) {
     return (
       <div className={`page ${styles.page}`}>
+        <h1 className="visually-hidden">Product</h1>
         <ErrorState error={detail.error} onRetry={() => void detail.refetch()} />
       </div>
     );
@@ -90,10 +93,16 @@ function CardView({ id }: { id: string }) {
   };
   const variant = selected?.compatibility.variantId;
   const offerImage = [...(selected?.offers ?? []), ...(selected?.excludedOffers ?? [])].find(o => o.imageUrl)?.imageUrl;
-  const line = facts(item);
+  const title = displayTitle(item);
+  const line = item.kind === "CARD" ? facts(item) : title.line;
+  const summary = summaryQuery.data;
+  const related = summary?.shop
+    ? [...summary.shop.singles, ...summary.shop.sealed, ...summary.shop.budget, ...summary.valuable].filter((i, at, all) => i.id !== item.id && i.game === item.game && all.findIndex(x => x.id === i.id) === at)
+    : [];
 
   return (
-    <div className={`page ${styles.page}`}>
+    <div className={styles.page}>
+      <div className="page">
       <nav aria-label="Breadcrumb" className={styles.crumbs}>
         <ol role="list">
           <li>
@@ -104,7 +113,7 @@ function CardView({ id }: { id: string }) {
               <Link to={searchHref({ game: item.game, set: cleanSetName(item) ?? item.setName })}>{cleanSetName(item)}</Link>
             </li>
           )}
-          <li aria-current="page">{item.name}</li>
+          <li aria-current="page">{title.name}</li>
         </ol>
       </nav>
 
@@ -112,31 +121,52 @@ function CardView({ id }: { id: string }) {
         {/* The selected printing's own artwork first, then the catalog image. */}
         <ImageViewer
           key={variant}
+          item={item}
           src={(variants.length > 1 ? offerImage : null) ?? item.imageUrl ?? offerImage}
           alt={[item.name, cleanSetName(item), item.number].filter(Boolean).join(", ")}
         />
 
         <div className={styles.main}>
-          <h1 className={styles.name}>{item.name}</h1>
+          <h1 className={styles.name}>{title.name}</h1>
           {line && <p className={styles.facts}>{line}</p>}
+          {title.tags.length > 0 && (
+            <ul role="list" className={styles.tags}>
+              {title.tags.map(t => (
+                <li key={t}>{t}</li>
+              ))}
+            </ul>
+          )}
           {selected ? (
             <>
               <Headline group={selected} />
               <RecordedRange group={selected} />
               <GroupPicker variants={variants} selected={selected} onSelect={selectGroup} />
               <OfferTable group={selected} label={conditionKeyLabel(selected.compatibility)} />
-            </>
-          ) : (
-            <EmptyState title="No store lists this card right now">
-              {!item.price && isBeta() && <p>PriceLens covers only a few stores so far, so this card has no price yet.</p>}
-              {item.price && (
-                <p>
-                  Last recorded price: {formatCents(item.price.cents, item.price.currency)} on {formatRecorded(item.price.observedAt)}.
+              {title.name !== item.name && (
+                <p className={styles.original}>
+                  Listed by the store as “{item.name}”
                 </p>
               )}
-            </EmptyState>
+            </>
+          ) : (
+            <div className={styles.none}>
+              <h2>No store price yet</h2>
+              <p>
+                {item.price
+                  ? `Last seen for ${formatCents(item.price.cents, item.price.currency)} on ${formatRecorded(item.price.observedAt)}. PriceLens has no store listing for it now.`
+                  : "PriceLens has not found it at the stores it covers so far."}
+              </p>
+              <div className={styles.noneLinks}>
+                <Link to={searchHref({ q: title.name, game: item.game })}>Other versions of {title.name}</Link>
+                <Link to={searchHref({ game: item.game, view: "priced" })}>{gameLabel(item.game)} with prices</Link>
+              </div>
+            </div>
           )}
         </div>
+      </div>
+      </div>
+      <div className={styles.related}>
+        <Shelf id="related-title" title={`More ${gameLabel(item.game)} with prices`} href={searchHref({ game: item.game, view: "priced" })} items={related.length >= 3 ? related : []} />
       </div>
     </div>
   );

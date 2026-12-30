@@ -172,6 +172,8 @@ export interface GroupSummary {
   currency: string;
   observedAt: string;
   isCurrent: boolean;
+  /** The store showed it as sold out at that price. */
+  soldOut: boolean;
   inStockStores: number;
 }
 
@@ -185,6 +187,7 @@ export function summarizeGroup(group: OfferGroup): GroupSummary | null {
     currency: offer.currency,
     observedAt: offer.freshness.observedAt,
     isCurrent: current !== null,
+    soldOut: offer.inStock === false || offer.availableQuantity === 0,
     inStockStores: new Set(currentOffers(group).map(o => o.retailer.id)).size,
   };
 }

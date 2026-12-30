@@ -121,6 +121,17 @@ export function indexId(id: string): string {
   return id.startsWith("s") ? `-${id.slice(1)}` : id;
 }
 
+/** Fixed SQL per printing; nothing typed by a visitor reaches it. */
+const PRINTING_SQL: Record<NonNullable<CatalogSearchQuery["printing"]>, string> = {
+  FOIL: "(i.search_text || ' ') LIKE '% foil %' AND (i.search_text || ' ') NOT LIKE '% non foil %'",
+  BORDERLESS: "i.artwork LIKE '%Borderless%'",
+  EXTENDED: "i.artwork LIKE '%Extended art%'",
+  SHOWCASE: "i.artwork LIKE '%Showcase%'",
+  FULL_ART: "i.artwork LIKE '%Full art%'",
+  SERIALIZED: "i.artwork LIKE '%Serialized%'",
+  PROMO: "i.promo",
+};
+
 const COUNT_TTL_MS = 5 * 60_000;
 const countCache = new Map<string, { at: number; total: Promise<number> }>();
 
@@ -138,7 +149,7 @@ function cachedCount(sql: string, params: unknown[]): Promise<number> {
 
 /** Totals the build already counted, for lists narrowed by nothing but game, domain or type. */
 async function knownTotal(q: CatalogSearchQuery): Promise<number | null> {
-  if (!publicCatalog() || q.q || q.set || q.condition || q.minStores || q.inStock || q.minPriceCents !== undefined || q.maxPriceCents !== undefined) return null;
+  if (!publicCatalog() || q.q || q.set || q.condition || q.printing || q.minStores || q.inStock || q.minPriceCents !== undefined || q.maxPriceCents !== undefined) return null;
   return (await catalogSummary()).games.filter(g => (!q.game || g.game === q.game) && (!q.domain || g.domain === q.domain))
     .reduce((n, g) => n + (q.category === "SEALED" ? g.sealed : q.category === "SINGLE" ? g.products - g.sealed : g.products), 0);
 }
@@ -227,6 +238,7 @@ async function searchExactly(query: CatalogSearchQuery): Promise<Omit<CatalogPag
     // A set name is part of the search text, so the second test changes nothing but can use its index.
     where.push(`i.id > 0 AND i.set_norm LIKE ${set} AND i.search_text LIKE ${set}`);
   }
+  if (query.printing) where.push(PRINTING_SQL[query.printing]);
   if (query.minStores) where.push(`${p}.stores >= ${add(query.minStores)}`);
   if (query.inStock) where.push(FRESH(p));
   if (query.minPriceCents !== undefined || query.maxPriceCents !== undefined) {
@@ -411,6 +423,56 @@ export interface CatalogSummary {
   inStock: CatalogItem[];
   /** High-priced products; where several stores sell the same card, only prices more than one store supports. */
   valuable: CatalogItem[];
+  /** What can be shopped: only products with a store price. Hosted catalog only. */
+  shop?: CatalogShop;
+}
+
+export interface CatalogShop {
+  games: { domain: string; game: string; priced: number }[];
+  /** Conditions and graders that at least one priced product has. */
+  conditions: string[];
+  /** Homepage rows without anything the store showed as sold out. No product is in two rows; three of them take one product per game in turn. */
+  premium: CatalogItem[];
+  singles: CatalogItem[];
+  sealed: CatalogItem[];
+  budget: CatalogItem[];
+}
+
+/** One product from each game in turn, so a store with many cards of one game does not fill a row. */
+export function inTurn(items: CatalogItem[], size: number): CatalogItem[] {
+  const byGame = new Map<string, CatalogItem[]>();
+  for (const i of items) byGame.set(i.game, [...(byGame.get(i.game) ?? []), i]);
+  const games = [...byGame.values()];
+  const out: CatalogItem[] = [];
+  for (let round = 0; out.length < size && games.some(g => round < g.length); round++) {
+    for (const g of games) if (g[round] && out.length < size) out.push(g[round]!);
+  }
+  return out;
+}
+
+const SHOP_ROW = 10;
+/** A collector number or a grade. Stores also file sets and boxes as cards; those stay searchable but off the homepage. */
+const CARD_NUMBER = /#\s?\d|\b\d+\/\d+|\b[A-Z]+\d*-[A-Z]*\d+|\b(?:PSA|CGC|BGS|SGC) \d/i;
+const BUDGET_CENTS = 500;
+/** `priced` is every product with a US dollar price, in-stock ones first, then most expensive first. */
+export function pickShop(priced: CatalogItem[]): Pick<CatalogShop, "premium" | "singles" | "sealed" | "budget"> {
+  const premium = pickValuable(priced, true).slice(0, 5);
+  const used = new Set(premium.map(i => i.id));
+  const times = new Map<number, number>();
+  for (const i of priced) times.set(i.price!.cents, (times.get(i.price!.cents) ?? 0) + 1);
+  // The same three-figure price on several singles is usually a set or a placeholder filed as a card.
+  const doubtful = (i: CatalogItem) => i.price!.cents >= 10_000 && times.get(i.price!.cents)! > 1;
+  const row = (keep: (i: CatalogItem) => boolean) => {
+    const picked = inTurn(priced.filter(i => i.game !== "UNKNOWN" && !used.has(i.id) && keep(i)), SHOP_ROW);
+    for (const i of picked) used.add(i.id);
+    return picked;
+  };
+  return {
+    premium,
+    singles: row(i => i.category === "SINGLE" && i.price!.cents > BUDGET_CENTS && !doubtful(i) && (i.kind === "CARD" || CARD_NUMBER.test(i.name))),
+    sealed: row(i => i.category === "SEALED"),
+    budget: row(i => i.category === "SINGLE" && i.price!.cents <= BUDGET_CENTS),
+  };
 }
 
 /** At most two per game. The same four-figure price on different cards is usually a placeholder, so those are skipped. */
@@ -487,7 +549,33 @@ async function loadSummary(): Promise<CatalogSummary> {
     shelf(`WHERE i.currency = 'USD' AND i.show_cents > 0 AND ${pictured} ${comparable ? "AND i.comparable_stores >= 2" : ""}
        ORDER BY (i.currency IS DISTINCT FROM 'USD'), i.show_cents DESC NULLS LAST, i.id DESC LIMIT 60`),
   ]);
-  return { ...data, builtAt: builtAt.toISOString(), shelves, inStock, valuable: pickValuable(valuable, !comparable) };
+  const base = { ...data, builtAt: builtAt.toISOString(), shelves, inStock, valuable: pickValuable(valuable, !comparable) };
+  return publicCatalog() ? { ...base, shop: await loadShop() } : base;
+}
+
+type PackedRow = ItemRow & { pack: Buffer; version: string };
+/** The hosted catalog has about a thousand priced products, so one statement reads them all every 15 minutes. */
+async function loadShop(): Promise<CatalogShop> {
+  const { rows } = await db().query<PackedRow & { buckets: number[] | null }>(
+    `SELECT ${ITEM_COLUMNS}, ${priceColumns("i")}, i.pack, ${CATALOG_VERSION} AS version, (SELECT array_agg(c.n::int) FROM unnest(i.cond) WITH ORDINALITY c(v, n) WHERE c.v IS NOT NULL) AS buckets
+     FROM item i LEFT JOIN store s ON s.id = i.retailer_id WHERE i.stores > 0
+     ORDER BY COALESCE(${FRESH("i")}, FALSE) DESC, i.show_cents DESC NULLS LAST, i.id DESC LIMIT 5000`);
+  const d = rows.length ? await dictionaries(db(), rows[0]!.version) : null;
+  const available = (r: PackedRow) => unpackCandidates(identity(r), r.promo, r.pack, d!).some(o => o.inStock !== false && o.availableQuantity !== 0);
+  const games = new Map<string, CatalogShop["games"][number]>();
+  const buckets = new Set<number>();
+  for (const r of rows) {
+    const key = `${r.domain} ${r.game}`;
+    const g = games.get(key) ?? { domain: r.domain, game: r.game, priced: 0 };
+    g.priced++;
+    games.set(key, g);
+    r.buckets?.forEach(n => buckets.add(n - 1));
+  }
+  return {
+    games: [...games.values()].sort((a, b) => b.priced - a.priced),
+    conditions: BUCKETS.filter((_, n) => buckets.has(n)),
+    ...pickShop(rows.filter(r => r.currency === "USD" && available(r)).map(toItem).filter(i => i.price !== null && i.price.cents > 0)),
+  };
 }
 
 export interface CatalogDetail {

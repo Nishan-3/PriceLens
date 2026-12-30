@@ -7,7 +7,7 @@
   flex-direction: column;
   gap: var(--space-3);
   height: 100%;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   color: var(--color-ink);
   text-decoration: none;
 }
@@ -16,25 +16,20 @@
   color: var(--color-ink);
 }
 
-/* Artwork is shown whole on a quiet ground; contain never crops it. */
-.image {
-  padding: 7%;
-  background: var(--color-surface-muted);
-  border-radius: var(--radius-lg);
-  transition: background var(--dur) var(--ease);
+.link:hover .name {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
 }
 
-.image img {
-  filter: drop-shadow(0 4px 10px rgb(19 28 54 / 0.16));
-  transition: transform var(--dur) var(--ease);
+.link:hover svg,
+.link:hover img {
+  transform: translateY(-3px);
 }
 
-.link:hover .image {
-  background: var(--color-accent-soft);
-}
-
-.link:hover .image img {
-  transform: scale(1.025);
+.link svg,
+.link img {
+  transition: transform 220ms var(--ease);
 }
 
 .body {
@@ -42,30 +37,29 @@
   flex-direction: column;
   flex: 1;
   min-width: 0;
-  padding-inline: 2px;
 }
 
-.name {
+.name,
+.meta {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  font-size: 0.9375rem;
-  line-height: 1.25rem;
-  font-weight: var(--weight-semibold);
-  letter-spacing: 0;
   overflow-wrap: anywhere;
 }
 
+.name {
+  font-size: 0.9375rem;
+  line-height: 1.3rem;
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0;
+}
+
 .meta {
-  display: -webkit-box;
   margin-top: 2px;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
   color: var(--color-ink-3);
   font-size: var(--text-sm);
-  line-height: 1.125rem;
+  line-height: 1.15rem;
 }
 
 .amount {
@@ -74,15 +68,18 @@
   font-size: 1.1875rem;
   line-height: 1.5rem;
   font-weight: var(--weight-heavy);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
 
 .status {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 6px;
   color: var(--color-ink-3);
   font-size: var(--text-sm);
+  line-height: 1.2rem;
+}
+
+.none {
+  margin-top: auto;
+  padding-top: var(--space-2);
 }
 
 .inStock {
@@ -96,7 +93,7 @@
   }
   .name {
     font-size: 0.875rem;
-    line-height: 1.125rem;
+    line-height: 1.175rem;
   }
   .meta,
   .status {
@@ -105,15 +102,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .link:hover .image img {
+  .link:hover svg,
+  .link:hover img {
     transform: none;
   }
-}
-
-.textOnly {
-  height: 100%;
-  padding: var(--space-4);
-  background: var(--color-surface);
-  border: var(--border);
-  border-radius: var(--radius-lg);
 }

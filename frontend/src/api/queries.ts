@@ -61,7 +61,7 @@ export async function fetchSearch(s: SearchState, signal?: AbortSignal, limit?: 
 }
 
 async function savedSearch(s: SearchState, limit = PAGE_SIZE): Promise<SearchResult | null> {
-  const found = (await savedCatalog()).search(s, limit);
+  const found = (await savedCatalog()).search({ ...s, minStores: toApiParams(s).minStores as number | undefined }, limit);
   return found && { items: found.items, pagination: { page: s.page ?? 1, limit, total: found.total, totalPages: Math.ceil(found.total / limit) }, ...(found.corrected && { corrected: found.corrected }) };
 }
 

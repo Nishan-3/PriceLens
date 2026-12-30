@@ -1,8 +1,8 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useSummary } from "../../api/queries";
-import { CONDITION_LABELS, gameLabel } from "../../lib/format";
+import { CONDITION_LABELS, PRINTING_LABELS, formatCount, gameLabel } from "../../lib/format";
 import { centsToDollarsInput, dollarsInputToCents } from "../../lib/money";
-import { CONDITIONS, GRADERS, type SearchState } from "../../lib/searchState";
+import { CONDITIONS, GRADERS, PRINTINGS, viewOf, type SearchState } from "../../lib/searchState";
 import styles from "./FilterPanel.module.css";
 
 interface Props {
@@ -67,9 +67,10 @@ function RadioList<T extends string>({
 }
 
 const PRICE_RANGES: { key: string; label: string; min?: number; max?: number }[] = [
-  { key: "u25", label: "Under $25", max: 2499 },
-  { key: "25-100", label: "$25 to $100", min: 2500, max: 9999 },
-  { key: "100-500", label: "$100 to $500", min: 10000, max: 49999 },
+  { key: "u5", label: "$5 and under", max: 500 },
+  { key: "5-25", label: "$5 to $25", min: 500, max: 2500 },
+  { key: "25-100", label: "$25 to $100", min: 2500, max: 10000 },
+  { key: "100-500", label: "$100 to $500", min: 10000, max: 50000 },
   { key: "500", label: "$500 and up", min: 50000 },
 ];
 
@@ -149,17 +150,21 @@ function PriceFilter({ state, onChange }: Props) {
 }
 
 function TextFilter({
+  suggestions,
   label,
   placeholder,
   value,
   onCommit,
 }: {
+  /** Set names on the page now, offered while typing. */
+  suggestions: string[];
   label: string;
   placeholder: string;
   value: string | undefined;
   onCommit: (v: string | undefined) => void;
 }) {
   const [draft, setDraft] = useState(value ?? "");
+  const listId = useId();
   return (
     <form
       className={styles.textForm}
@@ -170,7 +175,12 @@ function TextFilter({
     >
       <label className={styles.textField}>
         <span>{label}</span>
-        <input type="text" value={draft} maxLength={200} placeholder={placeholder} onChange={e => setDraft(e.target.value)} />
+        <input type="text" list={listId} value={draft} maxLength={200} placeholder={placeholder} onChange={e => setDraft(e.target.value)} />
+        <datalist id={listId}>
+          {suggestions.map(s => (
+            <option key={s} value={s} />
+          ))}
+        </datalist>
       </label>
       <button type="submit" className={styles.applySmall}>
         Apply<span className="visually-hidden"> {label.toLowerCase()}</span>
@@ -188,14 +198,19 @@ function Switch({ label, checked, onToggle }: { label: string; checked: boolean;
   );
 }
 
-export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () => void }) {
+export function FilterPanel({ state, sets, onChange, onHide }: Props & { sets: string[]; onHide?: () => void }) {
   const summary = useSummary();
-  const games = (summary.data?.games ?? []).filter(g => !state.domain || g.domain === state.domain);
+  const shop = viewOf(state) === "priced" ? summary.data?.shop : undefined;
+  const priced = shop && new Map(shop.games.map(g => [`${g.domain} ${g.game}`, g.priced]));
+  const games = (summary.data?.games ?? []).map(g => ({ ...g, products: priced ? (priced.get(`${g.domain} ${g.game}`) ?? 0) : g.products })).filter(g => g.products > 0).filter(g => !state.domain || g.domain === state.domain);
   // Keep a game from the URL selectable even if the summary is unavailable.
   if (state.game && !games.some(g => g.game === state.game)) {
     games.unshift({ domain: state.domain ?? "TCG", game: state.game, products: 0, sealed: 0 });
   }
   // A game can appear under two domains; one option per game is enough.
+  // Leave out choices that can only lead to an empty page.
+  const conditions = [...CONDITIONS, ...GRADERS].filter(c => !summary.data?.shop || summary.data.shop.conditions.includes(c) || c === state.condition);
+  const printings = PRINTINGS.filter(p => !shop || p === "FOIL" || p === state.printing);
   const options = games.filter((g, i) => games.findIndex(x => x.game === g.game) === i);
 
   return (
@@ -224,6 +239,7 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
             {options.map(g => (
               <option key={g.game} value={g.game}>
                 {gameLabel(g.game)}
+                {g.products > 0 && ` (${formatCount(g.products)})`}
               </option>
             ))}
           </select>
@@ -253,13 +269,23 @@ export function FilterPanel({ state, onChange, onHide }: Props & { onHide?: () =
           legend="Condition"
           value={state.condition}
           look="pills"
-          options={[...CONDITIONS, ...GRADERS].map(c => ({ value: c, label: CONDITION_LABELS[c] ?? c }))}
+          options={conditions.map(c => ({ value: c, label: CONDITION_LABELS[c] ?? c }))}
           onSelect={v => onChange({ condition: v })}
         />
       </Section>
 
+      <Section title="Printing" defaultOpen={Boolean(state.printing)}>
+        <RadioList
+          legend="Printing"
+          value={state.printing}
+          look="pills"
+          options={printings.map(p => ({ value: p, label: PRINTING_LABELS[p] ?? p }))}
+          onSelect={v => onChange({ printing: v })}
+        />
+      </Section>
+
       <Section title="Set" defaultOpen={Boolean(state.set)}>
-        <TextFilter key={state.set ?? ""} label="Set name or code" placeholder="e.g. Fossil" value={state.set} onCommit={set => onChange({ set })} />
+        <TextFilter key={state.set ?? ""} suggestions={sets} label="Set name or code" placeholder="e.g. Fossil" value={state.set} onCommit={set => onChange({ set })} />
       </Section>
     </div>
   );

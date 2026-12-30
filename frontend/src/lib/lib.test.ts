@@ -25,8 +25,27 @@ import { activeNav, parseSearchParams, searchHref, toApiParams, toSearchParams, 
 import { describeShipping } from "./shipping";
 import { formatRecorded, safeHttpUrl } from "./format";
 import { sizedImageUrl } from "./image";
-import { cleanSetName, setLine } from "../components/ProductCard";
+import { cleanSetName, displayTitle } from "./title";
+import { numberParts, sealedKind } from "../components/ProductArt";
 import { ITEMS, makeItem } from "../api/fixtures";
+
+describe("store titles", () => {
+  const shop = (name: string, over = {}) => displayTitle(makeItem({ kind: "STORE_ITEM", name, setName: null, setCode: null, number: null, ...over }));
+  it("splits what the store wrote, and invents nothing", () => {
+    expect(shop("Rintaro Suna (UC) – HV-P02-028 – The Greatest Contender")).toEqual({ name: "Rintaro Suna", line: "The Greatest Contender · HV-P02-028", tags: ["UC"], number: "HV-P02-028", setCode: null });
+    expect(shop("AZKi (OSR) – hBP07-006 – Diva Fever")).toMatchObject({ name: "AZKi", number: "hBP07-006" });
+    expect(shop("PRE-ORDER 2026 Panini Prizm Football Hobby Box", { category: "SEALED", game: "FOOTBALL" })).toMatchObject({ name: "2026 Panini Prizm Football Hobby Box", line: "Football", tags: ["Pre-order"], number: null });
+    expect(shop("Union Arena: Chainsaw Man [UE22BT] Booster Box", { category: "SEALED", game: "UNION_ARENA" })).toMatchObject({ name: "Chainsaw Man Booster Box", setCode: "UE22BT" });
+    expect(shop("1980 Topps Larry Bird/ Magic Johnson RC PSA 7 NM", { game: "UNKNOWN" })).toEqual({ name: "1980 Topps Larry Bird/ Magic Johnson RC PSA 7 NM", line: "", tags: [], number: null, setCode: null });
+    expect(shop("Magic Johnson 1980").name).toBe("Magic Johnson 1980");
+  });
+  it("draws the number and the kind of sealed product the title states", () => {
+    expect(numberParts("HV-P02-028", null)).toEqual({ big: "028", small: "HV-P02" });
+    expect(numberParts("4/102", "BS")).toEqual({ big: "4/102", small: "BS" });
+    expect(numberParts(null, null)).toEqual({ big: "", small: "" });
+    expect(["Elite Trainer Box", "Booster Pack", "Starter Deck", "Sleeved Booster", "Mystery"].map(sealedKind)).toEqual(["box", "pack", "deck", "pack", "box"]);
+  });
+});
 
 describe("integer-cent money", () => {
   it("formats integer cents in the returned currency", () => {
@@ -95,8 +114,8 @@ describe("URL ⇄ search state", () => {
   it("treats domains and Sealed as independent navigation dimensions", () => {
     expect(searchHref({ domain: "SPORTS" })).toBe("/search?domain=SPORTS");
     expect(searchHref({ category: "SEALED" })).toBe("/search?category=SEALED");
-    expect(activeNav({ domain: "TCG", category: "SEALED" })).toEqual(["TCG", "SEALED"]);
-    expect(activeNav({ category: "SINGLE" })).toEqual([]);
+    expect(activeNav({ domain: "TCG", category: "SEALED" })).toEqual(["SEALED"]);
+    expect(activeNav({ category: "SINGLE" })).toEqual(["SINGLE"]);
   });
 });
 
@@ -231,12 +250,12 @@ describe("API client policies", () => {
 describe("item line", () => {
   it("drops a collector number the catalog appended to the set name", () => {
     expect(cleanSetName(makeItem({ setName: "SM9 - 14/181", number: "14/181" }))).toBe("SM9");
-    expect(setLine(makeItem())).toBe("Fossil · 10/62");
-    expect(setLine(makeItem({ note: "Reverse Holofoil" }))).toBe("Fossil · 10/62 · Reverse Holofoil");
+    expect(displayTitle(makeItem()).line).toBe("Fossil · 10/62");
+    expect(displayTitle(makeItem({ note: "Reverse Holofoil" })).line).toBe("Fossil · 10/62 · Reverse Holofoil");
   });
 
   it("names the store for an item only that store lists", () => {
-    expect(setLine(ITEMS.find(i => i.kind === "STORE_ITEM")!)).toBe("Dapper Games");
+    expect(displayTitle(ITEMS.find(i => i.kind === "STORE_ITEM")!).line).toBe("Baseball");
   });
 });
 

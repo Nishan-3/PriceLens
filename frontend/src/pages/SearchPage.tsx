@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { usePrefetchPage, useSearch, useSummary } from "../api/queries";
 import { ProductCard } from "../components/ProductCard";
 import { Pagination } from "../components/Pagination";
 import { EmptyState, ErrorState, Skeleton } from "../components/States";
-import { CONDITION_LABELS, DOMAIN_LABELS, formatCount, gameLabel } from "../lib/format";
+import { CONDITION_LABELS, DOMAIN_LABELS, PRINTING_LABELS, formatCount, gameLabel } from "../lib/format";
 import { formatCents } from "../lib/money";
 import {
   PAGE_SIZE,
@@ -13,11 +13,13 @@ import {
   effectiveSort,
   parseSearchParams,
   searchHref,
+  viewOf,
   withChange,
   type SearchState,
   type Sort,
 } from "../lib/searchState";
 import { FilterPanel } from "./search/FilterPanel";
+import { cleanSetName } from "../lib/title";
 import styles from "./SearchPage.module.css";
 
 interface Chip {
@@ -36,7 +38,8 @@ export function filterChips(s: SearchState): Chip[] {
   if (game) chips.push({ key: "game", label: gameLabel(game), remove: { game: undefined } });
   if (s.inStock) chips.push({ key: "inStock", label: "In stock", remove: { inStock: undefined } });
   if (minStores) chips.push({ key: "minStores", label: `${minStores}+ stores`, remove: { minStores: undefined } });
-  if (condition) chips.push({ key: "condition", label: CONDITION_LABELS[condition] ?? `${condition} graded`, remove: { condition: undefined } });
+  if (condition) chips.push({ key: "condition", label: condition === "UNKNOWN" ? "Condition not stated" : (CONDITION_LABELS[condition] ?? `${condition} graded`), remove: { condition: undefined } });
+  if (s.printing) chips.push({ key: "printing", label: PRINTING_LABELS[s.printing] ?? s.printing, remove: { printing: undefined } });
   if (min !== undefined) chips.push({ key: "min", label: `From ${usd(min)}`, remove: { minPriceCents: undefined } });
   if (max !== undefined) chips.push({ key: "max", label: `Up to ${usd(max)}`, remove: { maxPriceCents: undefined } });
   if (set) chips.push({ key: "set", label: `Set: ${set}`, remove: { set: undefined } });
@@ -50,7 +53,8 @@ function heading(s: SearchState): string {
   if (s.domain && s.category === "SEALED") return `${DOMAIN_LABELS[s.domain]} sealed products`;
   if (s.domain) return `${DOMAIN_LABELS[s.domain]} cards`;
   if (s.category === "SEALED") return "Sealed products";
-  return "All cards";
+  if (s.category === "SINGLE") return "Singles";
+  return viewOf(s) === "priced" ? "Cards and sealed products" : "Full catalog";
 }
 
 export default function SearchPage() {
@@ -62,7 +66,11 @@ export default function SearchPage() {
   const drawerRef = useRef<HTMLDialogElement>(null);
   const resultsRef = useRef<HTMLHeadingElement>(null);
   const [filtersHidden, setFiltersHidden] = useState(false);
-  const multiStore = useSummary().data?.multiStoreCards !== 0;
+  const summary = useSummary().data;
+  const multiStore = summary?.multiStoreCards !== 0;
+  const view = viewOf(state);
+  // Only a catalog with cards nobody sells has two ways to browse.
+  const twoViews = state.view !== undefined || (summary?.priced !== undefined && summary.priced < summary.products);
   const sort = effectiveSort(state, multiStore);
   const chips = filterChips(state);
   const prefetch = usePrefetchPage(state);
@@ -82,7 +90,7 @@ export default function SearchPage() {
   }, [page]);
 
   const update = (patch: Partial<SearchState>) => navigate(searchHref(withChange(state, patch)));
-  const reset = () => navigate(searchHref(state.q ? { q: state.q } : {}));
+  const reset = () => navigate(searchHref({ ...(state.q && { q: state.q }), ...(state.view && { view: state.view }) }));
   const sortOptions = SORTS.filter(s => (s !== "relevance" || state.q) && (s !== "popular" || multiStore || sort === s));
   const data = result.data;
   const total = data?.pagination.total ?? 0;
@@ -101,6 +109,8 @@ export default function SearchPage() {
       </select>
     </div>
   );
+
+  const sets = [...new Set((data?.items ?? []).map(cleanSetName).filter((n): n is string => n !== null))].sort();
 
   return (
     <div className={`page-wide ${styles.wrap}`}>
@@ -124,7 +134,7 @@ export default function SearchPage() {
                     <span className="num">{formatCount(total)}</span> {resultsWord} ·{" "}
                   </>
                 )}
-                {state.condition ? `Lowest recorded price, ${CONDITION_LABELS[state.condition] ?? `${state.condition} graded`}` : "Lowest recorded price, any condition"}
+                {state.condition && state.condition !== "UNKNOWN" ? `Lowest price for ${CONDITION_LABELS[state.condition] ?? `${state.condition} graded`}` : "Lowest price seen, any condition"}
                 {result.isFetching && <span> · updating…</span>}
               </>
             ) : result.isPending ? (
@@ -152,6 +162,17 @@ export default function SearchPage() {
         </div>
       </div>
 
+      {twoViews && (
+        <nav className={styles.views} aria-label="What to show">
+          <Link to={searchHref(withChange(state, { view: "priced" }))} aria-current={view === "priced" ? "true" : undefined}>
+            With prices
+          </Link>
+          <Link to={searchHref(withChange(state, { view: "all", minStores: undefined }))} aria-current={view === "all" ? "true" : undefined}>
+            Full catalog
+          </Link>
+        </nav>
+      )}
+
       {chips.length > 0 && (
         <ul role="list" className={styles.chips} aria-label="Applied filters">
           {chips.map(c => (
@@ -175,7 +196,7 @@ export default function SearchPage() {
       <div className={styles.layout} data-filters-hidden={filtersHidden || undefined}>
         {!filtersHidden && (
           <aside className={styles.sidebar} aria-label="Filters">
-            <FilterPanel state={state} onChange={update} onHide={() => setFiltersHidden(true)} />
+            <FilterPanel state={state} sets={sets} onChange={update} onHide={() => setFiltersHidden(true)} />
           </aside>
         )}
 
@@ -189,7 +210,7 @@ export default function SearchPage() {
             </button>
           </div>
           <div className={styles.drawerBody}>
-            <FilterPanel state={state} onChange={update} />
+            <FilterPanel state={state} sets={sets} onChange={update} />
           </div>
           <div className={styles.drawerFoot}>
             <button type="button" className={styles.drawerClear} onClick={reset}>
@@ -214,19 +235,26 @@ export default function SearchPage() {
               ))}
             </ul>
           ) : data.items.length === 0 ? (
-            <EmptyState title={chips.length ? "No cards match these filters" : "No cards found"}>
+            <EmptyState title={chips.length ? "Nothing matches these filters" : view === "priced" ? "No store prices yet" : "Nothing found"}>
               <p>
                 {state.inStock
-                  ? "Only cards with a store offer checked in the last 24 hours are shown."
+                  ? "Only products with a store offer checked in the last 24 hours are shown."
                   : chips.length
                     ? "Try removing a filter."
-                    : "Try a different spelling, a set name or a collector number."}
+                    : view === "priced"
+                      ? "The stores PriceLens covers so far do not list this. The full catalog may still have the card."
+                      : "Try a different spelling, a set name or a collector number."}
               </p>
               <div className={styles.emptyActions}>
                 {state.inStock && (
                   <button type="button" className={styles.primary} onClick={() => update({ inStock: undefined })}>
                     Show all recorded prices
                   </button>
+                )}
+                {view === "priced" && twoViews && !state.inStock && (
+                  <Link className={styles.primary} to={searchHref(withChange(state, { view: "all", minStores: undefined }))}>
+                    Search the full catalog
+                  </Link>
                 )}
                 {chips.length > 0 && (
                   <button type="button" className={styles.secondary} onClick={reset}>
@@ -247,7 +275,7 @@ export default function SearchPage() {
               </ul>
               <div className={styles.footer}>
                 <Pagination
-                onIntent={prefetch} page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
+                  onIntent={prefetch} page={page} totalPages={totalPages} hrefFor={p => searchHref({ ...state, page: p })} />
                 <p className={styles.pageInfo}>
                   <span className="num">{formatCount((page - 1) * PAGE_SIZE + 1)}</span>–
                   <span className="num">{formatCount((page - 1) * PAGE_SIZE + data.items.length)}</span> of{" "}

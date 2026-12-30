@@ -9,6 +9,12 @@
   line-height: 1.5rem;
 }
 
+.note {
+  margin-top: var(--space-3);
+  color: var(--color-ink-3);
+  font-size: var(--text-sm);
+}
+
 .table {
   width: 100%;
   border-collapse: collapse;

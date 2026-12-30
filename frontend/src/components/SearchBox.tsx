@@ -7,7 +7,8 @@ import { formatCents } from "../lib/money";
 import { searchHref } from "../lib/searchState";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { CardImage } from "./CardImage";
-import { PriceStatus, itemHref, setLine } from "./ProductCard";
+import { displayTitle } from "../lib/title";
+import { PriceStatus, itemHref } from "./ProductCard";
 import styles from "./SearchBox.module.css";
 
 interface Props {
@@ -172,11 +173,11 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
       return (
         <div key={optionKey(o)} {...common} className={styles.product}>
           <span className={styles.productImg}>
-            <CardImage src={c.imageUrl} alt="" size="thumb" />
+            <CardImage item={c} size="thumb" />
           </span>
           <span className={styles.productBody}>
-            <span className={styles.optText}>{c.name}</span>
-            <span className={styles.optMeta}>{setLine(c)}</span>
+            <span className={styles.optText}>{displayTitle(c).name}</span>
+            <span className={styles.optMeta}>{displayTitle(c).line}</span>
           </span>
           {price && (
             <span className={styles.productPrice}>
@@ -223,7 +224,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
           autoComplete="off"
           spellCheck={false}
           maxLength={200}
-          placeholder="Card name, set or collector number"
+          placeholder={size === "hero" ? "Card, set or number" : "Search cards or sets"}
           role="combobox"
           aria-label="Search trading cards"
           aria-autocomplete="list"
@@ -258,7 +259,7 @@ export function SearchBox({ initialQuery = "", autoFocus = false, size = "header
           {products.length > 0 && (
             <div role="group" aria-labelledby={`${listId}-g2`} className={styles.groupProducts}>
               <p id={`${listId}-g2`} role="presentation" className={styles.groupHead}>
-                Cards
+                Products
               </p>
               {products.map(renderOption)}
             </div>

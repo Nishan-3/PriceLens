@@ -3,7 +3,7 @@
  * starting. Matching and order follow backend/src/catalog/repository.ts; `npm run static:export` compares the two.
  */
 import type { CatalogItem, CatalogSummary, ItemDetail, OfferGroup, Suggestions } from "../api/types";
-import type { SearchState } from "./searchState";
+import type { Printing, SearchState } from "./searchState";
 
 const DAY_MS = 86_400_000;
 
@@ -44,6 +44,8 @@ interface Row {
   usd: boolean;
   current: boolean;
   stores: number;
+  artwork: string;
+  promo: boolean;
 }
 
 // Must stay identical to normalizeSearchText in backend/src/catalog/text.ts.
@@ -120,6 +122,9 @@ export function ageDetail(detail: ItemDetail, now = Date.now()): ItemDetail {
   return { item: { ...detail.item, price: { ...price, cents, observedAt: recorded?.freshness.observedAt ?? price.observedAt, isCurrent: false, inStockStores: 0 } }, groups };
 }
 
+const ARTWORK: Partial<Record<Printing, string>> = { BORDERLESS: "Borderless", EXTENDED: "Extended art", SHOWCASE: "Showcase", FULL_ART: "Full art", SERIALIZED: "Serialized" };
+const printed = (r: Row, p: Printing) => (p === "PROMO" ? r.promo : p === "FOIL" ? `${r.text} `.includes(" foil ") && !`${r.text} `.includes(" non foil ") : r.artwork.includes(ARTWORK[p]!));
+
 export class SavedCatalog {
   private readonly rows: Row[] = [];
   private readonly details = new Map<string, ItemDetail & { text: string }>();
@@ -137,7 +142,7 @@ export class SavedCatalog {
       this.rows.push({
         order: Number(item.id.replace("s", "-")), text: p.text, name: normalizeText(item.name), item: () => item, game: item.game, domain: item.domain, category: item.category,
         set: item.kind === "CARD" ? normalizeText([item.setName, item.setCode].filter(Boolean).join(" ")) : "", cents: item.price?.cents ?? null, usd: item.price?.currency === "USD",
-        current: item.price?.isCurrent ?? false, stores: item.storeCount,
+        current: item.price?.isCurrent ?? false, stores: item.storeCount, artwork: item.artwork ?? "", promo: item.isPromo,
       });
     }
     const words = cards.words.map(normalizeText);
@@ -148,7 +153,7 @@ export class SavedCatalog {
       const number = cards.number[i];
       this.rows.push({
         order: cards.id[i]!, text: ` ${[name, set, number ? normalizeText(number) : "", cards.year[i] ?? "", words[cards.artwork[i]!] ?? ""].filter(Boolean).join(" ")}`,
-        name, item: () => this.card(i), game: cards.games[cards.game[i]!]!, domain: "TCG", category: cards.sealed[i] ? "SEALED" : "SINGLE", set, cents: null, usd: false, current: false, stores: 0,
+        name, item: () => this.card(i), game: cards.games[cards.game[i]!]!, domain: "TCG", category: cards.sealed[i] ? "SEALED" : "SINGLE", set, cents: null, usd: false, current: false, stores: 0, artwork: cards.words[cards.artwork[i]!] ?? "", promo: cards.promo[i] === 1,
       });
     }
   }
@@ -214,7 +219,7 @@ export class SavedCatalog {
     const set = s.set ? normalizeText(s.set) : null;
     const priced = s.minPriceCents !== undefined || s.maxPriceCents !== undefined;
     const found = nothing ? [] : this.rows.filter(r =>
-      (!game || r.game === game) && (!s.domain || r.domain === s.domain) && (!s.category || r.category === s.category) && (!s.inStock || r.current) && (!s.minStores || r.stores >= s.minStores)
+      (!game || r.game === game) && (!s.domain || r.domain === s.domain) && (!s.category || r.category === s.category) && (!s.inStock || r.current) && (!s.minStores || r.stores >= s.minStores) && (!s.printing || printed(r, s.printing))
       && (!priced || (r.usd && r.cents !== null && r.cents >= (s.minPriceCents ?? 0) && r.cents <= (s.maxPriceCents ?? Infinity)))
       && (set === null || (r.order > 0 && r.set.includes(set))) && tokens.every(t => r.text.includes(t)));
     const usdFirst = (a: Row, b: Row) => Number(!a.usd) - Number(!b.usd);
@@ -263,5 +268,5 @@ export class SavedCatalog {
 export function ageSummary(s: CatalogSummary, now = Date.now()): CatalogSummary {
   const old = (i: CatalogItem) => Boolean(i.price?.isCurrent) && !isCurrentAt(i.price!.observedAt, now);
   const age = (i: CatalogItem) => (old(i) ? { ...i, price: { ...i.price!, isCurrent: false, inStockStores: 0 } } : i);
-  return { ...s, inStock: s.inStock.filter(i => !old(i)), valuable: s.valuable.map(age), shelves: s.shelves.map(x => ({ ...x, items: x.items.map(age) })) };
+  return { ...s, ...(s.shop && { shop: { ...s.shop, premium: s.shop.premium.map(age), singles: s.shop.singles.map(age), sealed: s.shop.sealed.map(age), budget: s.shop.budget.map(age) } }), inStock: s.inStock.filter(i => !old(i)), valuable: s.valuable.map(age), shelves: s.shelves.map(x => ({ ...x, items: x.items.map(age) })) };
 }

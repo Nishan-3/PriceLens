@@ -6,7 +6,7 @@ test.describe("mobile layout", () => {
   test("navigation is visible and reachable without a menu", async ({ page }) => {
     await page.goto("/");
     const nav = page.getByRole("navigation", { name: "Browse" });
-    for (const name of ["TCG", "Sports", "Non-Sports", "Sealed"]) await expect(nav.getByRole("link", { name, exact: true })).toBeVisible();
+    for (const name of ["Singles", "Sealed", "Sports"]) await expect(nav.getByRole("link", { name, exact: true })).toBeVisible();
     await nav.getByRole("link", { name: "Sealed", exact: true }).click();
     await expect(page).toHaveURL(/\/search\?category=SEALED$/);
     await expect(nav.getByRole("link", { name: "Sealed" })).toHaveAttribute("aria-current", "page");

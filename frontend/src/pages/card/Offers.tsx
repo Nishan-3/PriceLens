@@ -63,7 +63,7 @@ export function byStore(offers: Offer[]): { offer: Offer; more: number }[] {
   return [...rows.values()];
 }
 
-function Row({ o, more, current, rec, lowest, language }: { o: Offer; more: number; current: boolean; rec: Recommendation | null; lowest: boolean; language: string | null }) {
+function Row({ o, more, current, rec, lowest, language, shipping, only }: { shipping: boolean; only: boolean; o: Offer; more: number; current: boolean; rec: Recommendation | null; lowest: boolean; language: string | null }) {
   const p = current ? rowPrice(o, rec) : { cents: o.itemPriceCents, delivered: false };
   const ship = describeShipping(o);
   const checked = o.freshness.lastCheckedAt;
@@ -78,9 +78,11 @@ function Row({ o, more, current, rec, lowest, language }: { o: Offer; more: numb
         <span className="num">{formatCents(p.cents, o.currency) ?? "No price"}</span>
         {lowest && <span className={styles.lowest}>{p.delivered ? "Lowest delivered" : "Lowest price"}</span>}
       </td>
-      <td className={styles.shipping} title={ship.detail}>
-        {p.delivered ? `Included (${ship.label.toLowerCase()})` : ship.kind === "unknown" ? "At checkout" : ship.label}
-      </td>
+      {shipping && (
+        <td className={styles.shipping} title={ship.detail}>
+          {p.delivered ? `Included (${ship.label.toLowerCase()})` : ship.kind === "unknown" ? "At checkout" : ship.label}
+        </td>
+      )}
       <td className={styles.stock}>
         <span className={current ? styles.inStock : undefined}>{availability(o, current)}</span>
       </td>
@@ -94,7 +96,7 @@ function Row({ o, more, current, rec, lowest, language }: { o: Offer; more: numb
         )}
       </td>
       <td className={styles.action}>
-        <StoreLink offer={o} primary={current} />
+        <StoreLink offer={o} primary={current || only} />
       </td>
     </tr>
   );
@@ -111,6 +113,9 @@ export function OfferTable({ group, label }: { group: OfferGroup; label: string 
   const lowest = rec?.isCrossRetailer ? lowestListingIds(group, rec) : new Set<string>();
   const stores = new Set([...current, ...recorded].map(o => o.retailer.id)).size;
   if (!stores) return null;
+  // A column that would say "at checkout" on every row says it once below instead.
+  const shipping = [...current, ...recorded].some(o => describeShipping(o).kind !== "unknown");
+  const row = { shipping, only: stores === 1 };
 
   return (
     <section className={styles.offers} aria-labelledby="offers-title">
@@ -123,9 +128,9 @@ export function OfferTable({ group, label }: { group: OfferGroup; label: string 
           <tr>
             <th scope="col">Store</th>
             <th scope="col">Price</th>
-            <th scope="col">Shipping</th>
+            {shipping && <th scope="col">Shipping</th>}
             <th scope="col">Availability</th>
-            <th scope="col">Last checked</th>
+            <th scope="col">Last seen</th>
             <th scope="col">
               <span className="visually-hidden">Link</span>
             </th>
@@ -134,23 +139,24 @@ export function OfferTable({ group, label }: { group: OfferGroup; label: string 
         {current.length > 0 && (
           <tbody aria-label="Current offers">
             {byStore(current).map(({ offer: o, more }) => (
-              <Row key={o.listingId} o={o} more={more} current language={group.compatibility.language} rec={rec} lowest={lowest.has(o.listingId)} />
+              <Row key={o.listingId} {...row} o={o} more={more} current language={group.compatibility.language} rec={rec} lowest={lowest.has(o.listingId)} />
             ))}
           </tbody>
         )}
         {recorded.length > 0 && (
           <tbody aria-label="Past prices">
             <tr className={styles.divider}>
-              <th scope="rowgroup" colSpan={6}>
+              <th scope="rowgroup" colSpan={shipping ? 6 : 5}>
                 Past prices <span>may have changed or sold</span>
               </th>
             </tr>
             {byStore(recorded).map(({ offer: o, more }) => (
-              <Row key={o.listingId} o={o} more={more} current={false} language={group.compatibility.language} rec={null} lowest={false} />
+              <Row key={o.listingId} {...row} o={o} more={more} current={false} language={group.compatibility.language} rec={null} lowest={false} />
             ))}
           </tbody>
         )}
       </table>
+      {!shipping && <p className={styles.note}>Shipping is added at the store's checkout.</p>}
     </section>
   );
 }

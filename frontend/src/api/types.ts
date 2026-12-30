@@ -69,6 +69,15 @@ export interface CatalogSummary {
   inStock: CatalogItem[];
   /** High-priced products, at most two per game. */
   valuable: CatalogItem[];
+  /** Only products with a store price. Absent from older servers and from the local catalog. */
+  shop?: {
+    games: { domain: CollectibleDomain; game: string; priced: number }[];
+    conditions: string[];
+    premium: CatalogItem[];
+    singles: CatalogItem[];
+    sealed: CatalogItem[];
+    budget: CatalogItem[];
+  };
 }
 
 export interface ItemDetail {

@@ -1,10 +1,11 @@
 import { useRef, useState } from "react";
-import { CardImage } from "../../components/CardImage";
+import type { CatalogItem } from "../../api/types";
+import { ProductArt } from "../../components/ProductArt";
 import { sizedImageUrl } from "../../lib/image";
 import styles from "./CardPage.module.css";
 
 /** Large product image with a full-size view; the image is shown whole, never cropped. */
-export function ImageViewer({ src, alt }: { src: string | null | undefined; alt: string }) {
+export function ImageViewer({ item, src, alt }: { item: CatalogItem; src: string | null | undefined; alt: string }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [failed, setFailed] = useState(false);
   const url = sizedImageUrl(src, 1000);
@@ -12,7 +13,12 @@ export function ImageViewer({ src, alt }: { src: string | null | undefined; alt:
   if (!url || failed) {
     return (
       <figure className={styles.gallery}>
-        <CardImage src={null} alt={alt} size="detail" className={styles.noImage} />
+        <div className={styles.stage} data-sealed={item.category === "SEALED" || undefined}>
+          <span role="img" aria-label={`Illustration of ${alt}, not a photo`}>
+            <ProductArt item={item} />
+          </span>
+        </div>
+        <figcaption>PriceLens illustration. No product photo available.</figcaption>
       </figure>
     );
   }

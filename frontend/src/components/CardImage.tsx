@@ -1,49 +1,33 @@
 import { useState } from "react";
+import type { CatalogItem } from "../api/types";
 import { sizedImageUrl } from "../lib/image";
+import { ProductArt } from "./ProductArt";
 import styles from "./CardImage.module.css";
 
-const WIDTHS = { thumb: 160, tile: 520, detail: 1000 } as const;
+const WIDTHS = { thumb: 160, tile: 520 } as const;
 
 interface Props {
-  src: string | null | undefined;
-  alt: string;
-  /** "card" = 63:88 trading card ratio; fixed box prevents layout shift. */
-  size?: "tile" | "detail" | "thumb";
+  item: CatalogItem;
+  size?: keyof typeof WIDTHS;
   eager?: boolean;
-  className?: string;
 }
 
-/** Real retailer/catalog image with a neutral branded fallback; never invents artwork. */
-export function CardImage({ src, alt, size = "tile", eager = false, className = "" }: Props) {
-  const url = sizedImageUrl(src, WIDTHS[size]);
+/**
+ * Picture of a product on a quiet ground, always the same shape so nothing moves while it loads. Decorative: the name is
+ * next to it. A product without a permitted photo gets a PriceLens illustration.
+ */
+export function CardImage({ item, size = "tile", eager = false }: Props) {
+  const url = sizedImageUrl(item.imageUrl, WIDTHS[size]);
   const [failed, setFailed] = useState<string | null>(null);
-  const broken = !url || failed === url;
-
   return (
-    <div className={`${styles.frame} ${styles[size]} ${className}`}>
-      {broken ? (
-        <div
-          className={styles.fallback}
-          {...(alt ? { role: "img", "aria-label": `${alt} (no image available)` } : { "aria-hidden": true })}
-        >
-          <span className={styles.fallbackMark} aria-hidden="true">
-            PL
-          </span>
-          <span className={styles.fallbackText} aria-hidden="true">
-            No image
-          </span>
-        </div>
+    <span className={`${styles.frame} ${styles[size]}`} data-sealed={item.category === "SEALED" || undefined}>
+      {!url || failed === url ? (
+        <span className={styles.art}>
+          <ProductArt item={item} />
+        </span>
       ) : (
-        <img
-          className={styles.img}
-          src={url}
-          alt={alt}
-          loading={eager ? "eager" : "lazy"}
-          decoding="async"
-          referrerPolicy="no-referrer"
-          onError={() => setFailed(url)}
-        />
+        <img className={styles.img} src={url} alt="" loading={eager ? "eager" : "lazy"} decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(url)} />
       )}
-    </div>
+    </span>
   );
 }

@@ -16,8 +16,9 @@
 }
 
 .title {
-  font-size: 1.5rem;
-  line-height: 2rem;
+  font-size: 1.875rem;
+  line-height: 2.25rem;
+  letter-spacing: -0.03em;
   font-weight: var(--weight-heavy);
   overflow-wrap: anywhere;
 }
@@ -110,6 +111,39 @@
   text-decoration: underline;
 }
 
+/* Two ways to browse, as one control. */
+.views {
+  display: inline-flex;
+  gap: 4px;
+  margin-bottom: var(--space-5);
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-muted);
+}
+
+.views a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 var(--space-5);
+  border-radius: var(--radius-pill);
+  color: var(--color-ink-3);
+  font-size: 0.875rem;
+  font-weight: var(--weight-bold);
+  text-decoration: none;
+}
+
+.views a:hover {
+  color: var(--color-ink);
+}
+
+.views a[aria-current] {
+  background: var(--color-surface);
+  color: var(--color-ink);
+  box-shadow: 0 1px 4px rgb(19 28 54 / 0.14);
+}
+
 .layout {
   display: flex;
   align-items: flex-start;
@@ -127,7 +161,7 @@
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
   gap: var(--space-10) var(--space-6);
   list-style: none;
   padding: 0;
@@ -140,7 +174,7 @@
 
 .cardSkeleton {
   display: block;
-  height: 340px;
+  height: 320px;
   border-radius: var(--radius-lg);
 }
 
@@ -183,9 +217,16 @@
   color: #fff;
 }
 
+.primary {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
 .primary:hover,
 .showResults:hover {
   background: var(--color-accent-hover);
+  color: #fff;
 }
 
 .secondary,
@@ -294,8 +335,15 @@
     padding-top: var(--space-4);
   }
   .title {
-    font-size: 1.125rem;
-    line-height: 1.5rem;
+    font-size: 1.375rem;
+    line-height: 1.75rem;
+  }
+  .views {
+    display: flex;
+  }
+  .views a {
+    flex: 1;
+    min-height: var(--touch);
   }
   .grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -1,0 +1,24 @@
+.card,
+.sealed {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.card {
+  aspect-ratio: 63 / 88;
+  border-radius: 5% / 3.6%;
+}
+
+.big,
+.small {
+  fill: #fff;
+  font-family: var(--font-sans);
+  font-weight: var(--weight-heavy);
+  letter-spacing: -0.02em;
+}
+
+.small {
+  font-weight: var(--weight-bold);
+  letter-spacing: 0.02em;
+}

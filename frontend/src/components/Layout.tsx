@@ -10,26 +10,26 @@ import styles from "./Layout.module.css";
 export { Logo };
 
 export const NAV_ITEMS: { key: NavKey; label: string; href: string }[] = [
-  { key: "TCG", label: "TCG", href: searchHref({ domain: "TCG" }) },
-  { key: "SPORTS", label: "Sports", href: searchHref({ domain: "SPORTS" }) },
-  { key: "NON_SPORTS", label: "Non-Sports", href: searchHref({ domain: "NON_SPORTS" }) },
+  { key: "SINGLE", label: "Singles", href: searchHref({ category: "SINGLE" }) },
   { key: "SEALED", label: "Sealed", href: searchHref({ category: "SEALED" }) },
+  { key: "SPORTS", label: "Sports", href: searchHref({ domain: "SPORTS" }) },
 ];
+/** The hosted site opens on products with prices, so the complete card list has its own entry. */
+const CATALOG_ITEM = { key: "ALL", label: "Full catalog", href: "/search?view=all" } as const;
 
 function Footer() {
   return (
     <footer className={styles.footer}>
       <div className={`page-wide ${styles.footerInner}`}>
-        <p>
-          Prices are recorded from independent card stores and can change. The store's checkout has the final price, shipping
-          and stock.
-        </p>
-        {isBeta() && (
-          <p>
-            Magic card list from MTGJSON and Pokémon card list from TCGdex, both under the MIT License (<a href="/licenses.txt">licenses</a>). PriceLens is an
-            independent project, not affiliated with or endorsed by any store, game publisher or card manufacturer.
-          </p>
-        )}
+        <div>
+          <p>Prices were seen at independent stores on the date shown and can change. The store's checkout has the final price, shipping and stock.</p>
+          {isBeta() && (
+            <p>
+              Pictures are PriceLens illustrations, not photos of the products. Card lists from MTGJSON (Magic) and TCGdex (Pokémon), used under the MIT License (
+              <a href="/licenses.txt">licenses</a>). PriceLens is independent and not endorsed by any store, publisher or manufacturer.
+            </p>
+          )}
+        </div>
         <p className={styles.copy}>© {new Date().getFullYear()} PriceLens</p>
       </div>
     </footer>
@@ -55,9 +55,8 @@ export function Layout() {
         </div>
       )}
       {isBeta() && (
-        <aside className={styles.mockBanner} aria-label="Beta notice">
-          Beta: prices come from a few US stores, so most cards have no price yet and this is not a full price comparison. Prices
-          are recorded about once a day.
+        <aside className={styles.beta} aria-label="Beta notice">
+          Beta: a few stores so far, checked about once a day.
           <span role="status">{savedAt && ` The live server is starting, so this page shows a copy saved ${formatRecorded(savedAt)}.`}</span>
         </aside>
       )}
@@ -66,7 +65,7 @@ export function Layout() {
           <Logo />
           <nav aria-label="Browse" className={styles.nav}>
             <ul role="list" className={styles.navList}>
-              {NAV_ITEMS.map(item => (
+              {[...NAV_ITEMS, ...(isBeta() ? [CATALOG_ITEM] : [])].map(item => (
                 <li key={item.key}>
                   <Link to={item.href} className={styles.navLink} aria-current={active.has(item.key) ? "page" : undefined}>
                     {item.label}

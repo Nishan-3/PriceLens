@@ -64,7 +64,7 @@ test("homepage tiles and shelves open real searches and cards", async ({ page })
 test("autocomplete shows matching cards that open the card", async ({ page }) => {
   await page.goto("/search?q=x");
   await page.getByRole("combobox", { name: "Search trading cards" }).fill("lapras");
-  const group = page.getByRole("group", { name: "Cards" });
+  const group = page.getByRole("group", { name: "Products" });
   await group.getByRole("option", { name: /Lapras/ }).click();
   await expect(page).toHaveURL(/\/cards\/152168$/);
 });

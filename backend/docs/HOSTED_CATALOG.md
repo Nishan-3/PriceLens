@@ -56,6 +56,12 @@ Prisma has no read-only logins, so the API's password could change data if it le
 ## Statement limit
 At 200,000 statements in a month Prisma stops the database until the next month (one 24-hour grace period). The API therefore answers repeated requests from memory for 10 minutes and spreads 180,000 statements over the month, about 246 an hour plus a reserve of 3,000. When that is used up, new searches return "busy" (503) while cached pages keep working. The count restarts when the API restarts, so also watch Prisma's dashboard.
 
+## What visitors see first
+- Browsing opens on products with a store price (`minStores=1`); "Full catalog" (`view=all`) shows everything. A typed search always looks at everything, with priced products first.
+- The homepage rows come from `shop` in `/api/catalog/summary`: two extra statements at most every 15 minutes. They leave out products the store showed as sold out.
+- `printing` filters by foil, borderless, extended art, showcase, full art, serialized or promo. Foil is read from the store's title. An older API answers 400 to this filter, so deploy the API before the website.
+- No product photos are published, because no source has clearly given permission. `ProductArt.tsx` draws a PriceLens illustration from the game, number and product type. To use permitted photos later, fill `imageUrl`, change the Content-Security-Policy in `render.yaml` and the photo check in the API.
+
 ## Prices expire after 24 hours
 Only prices checked in the last 24 hours count as in stock. Older ones stay visible with their date. Publish again after each daily store check. The upload is one transaction, so visitors keep the previous catalog until it succeeds, and the running API picks up the new one by itself (within about 15 minutes).
 

@@ -1,74 +1,85 @@
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useSummary } from "../api/queries";
 import type { CatalogItem, CatalogSummary } from "../api/types";
 import { CardImage } from "../components/CardImage";
+import { ProductArt } from "../components/ProductArt";
 import { ProductCard } from "../components/ProductCard";
 import { SearchBox } from "../components/SearchBox";
 import { ErrorState, Skeleton } from "../components/States";
-import { formatCount, gameLabel } from "../lib/format";
+import { formatCount, gameLabel, plural } from "../lib/format";
 import { searchHref } from "../lib/searchState";
 import styles from "./HomePage.module.css";
 
-const TILE_CARDS = 3;
-const SHELF_SIZE = 6;
-/** A small catalog lists every game; a large one leaves the tiny ones to the search filters. */
-const SMALL_CATALOG = 10_000;
+const TILES = 6;
+const ROW = 5;
 
-function Tile({ href, label, count, art }: { href: string; label: string; count: number; art: CatalogItem[] }) {
-  return (
-    <li>
-      <Link to={href} className={styles.tile}>
-        {art.length > 0 && (
-          <span className={styles.tileArt} data-count={art.length}>
-            {art.map(c => (
-              <span key={c.id} className={styles.fanCard}>
-                <CardImage src={c.imageUrl} alt="" size="thumb" />
-              </span>
-            ))}
-          </span>
-        )}
-        <span className={styles.tileName}>{label}</span>
-        <span className={`num ${styles.tileCount}`}>{formatCount(count)}</span>
-      </Link>
-    </li>
-  );
+interface GameEntry {
+  domain: CatalogItem["domain"];
+  game: string;
+  count: number;
+}
+
+/** Games to browse, largest first. In the hosted catalog the count is what can be bought, not every card ever printed. */
+export function browsableGames(s: CatalogSummary): GameEntry[] {
+  const priced = s.shop && new Map(s.shop.games.map(g => [`${g.domain} ${g.game}`, g.priced]));
+  return s.games
+    .map(g => ({ domain: g.domain, game: g.game, products: g.products, count: priced ? (priced.get(`${g.domain} ${g.game}`) ?? 0) : g.products }))
+    .filter(g => g.count > 0)
+    .sort((a, b) => b.products - a.products);
+}
+
+/** A product to picture each game with: a real one from the rows, so the tile shows what is inside. */
+function pictureFor(s: CatalogSummary, game: string): CatalogItem | undefined {
+  const rows = [...s.shelves.flatMap(x => x.items), ...(s.shop ? [...s.shop.singles, ...s.shop.budget, ...s.shop.sealed] : []), ...s.valuable, ...s.inStock];
+  return rows.find(i => i.game === game && i.category === "SINGLE") ?? rows.find(i => i.game === game);
 }
 
 function Games({ summary }: { summary: CatalogSummary }) {
-  const count = (game: string) => summary.games.filter(g => g.game === game).reduce((n, g) => n + g.products, 0);
-  const pictured = summary.shelves.filter(s => s.items.length > 0);
-  // A catalog without photos still gets tiles for its largest games.
-  const featured = pictured.length
-    ? pictured
-    : [...new Set(summary.games.map(g => g.game))].filter(g => g !== "UNKNOWN").sort((a, b) => count(b) - count(a)).slice(0, 6).map(game => ({ game, items: [] }));
-  const shown = new Set(featured.map(s => s.game));
-  // Cards without a price say nothing about how many games the stores really cover.
-  const small = (summary.priced ?? summary.products) < SMALL_CATALOG;
-  const more = summary.games.filter(g => !shown.has(g.game) && (small || (g.game !== "UNKNOWN" && g.products >= 100)));
+  const games = browsableGames(summary);
+  const known = games.filter(g => g.game !== "UNKNOWN");
+  const tiles = known.slice(0, TILES);
+  const more = [...known.slice(TILES), ...games.filter(g => g.game === "UNKNOWN")];
   return (
     <>
       <ul role="list" className={styles.tiles}>
-        {featured.map(s => (
-          <Tile key={s.game} href={searchHref({ game: s.game })} label={gameLabel(s.game)} count={count(s.game)} art={s.items.slice(0, TILE_CARDS)} />
-        ))}
-      </ul>
-      <nav aria-label="More games and sports" className={styles.more}>
-        <ul role="list" className={styles.moreList}>
-          {more.map(g => (
+        {tiles.map(g => {
+          const item = pictureFor(summary, g.game);
+          return (
             <li key={`${g.domain}-${g.game}`}>
-              <Link to={searchHref({ domain: g.domain, game: g.game })} className={styles.moreLink}>
-                {gameLabel(g.game)}
+              <Link to={searchHref({ game: g.game })} className={styles.tile}>
+                <span className={styles.tileText}>
+                  <span className={styles.tileName}>{gameLabel(g.game)}</span>{" "}
+                  <span className={`num ${styles.tileCount}`}>{formatCount(g.count)}</span>
+                </span>
+                {item && (
+                  <span className={styles.tileArt} data-sealed={item.category === "SEALED" || undefined}>
+                    {item.imageUrl ? <CardImage item={item} size="thumb" /> : <ProductArt item={item} />}
+                  </span>
+                )}
               </Link>
             </li>
-          ))}
-        </ul>
-      </nav>
+          );
+        })}
+      </ul>
+      {more.length > 0 && (
+        <nav aria-label="More games and sports" className={styles.more}>
+          <ul role="list" className={styles.moreList}>
+            {more.map(g => (
+              <li key={`${g.domain}-${g.game}`}>
+                <Link to={searchHref({ domain: g.domain, game: g.game })} className={styles.moreLink}>
+                  {gameLabel(g.game)}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      )}
     </>
   );
 }
 
-function Shelf({ id, title, href, items }: { id: string; title: string; href: string; items: CatalogItem[] }) {
+export function Shelf({ id, title, href, items, children }: { id: string; title: string; href?: string; items: CatalogItem[]; children?: ReactNode }) {
   if (!items.length) return null;
   return (
     <section aria-labelledby={id} className={`page ${styles.section}`}>
@@ -76,12 +87,15 @@ function Shelf({ id, title, href, items }: { id: string; title: string; href: st
         <h2 id={id} className="h2">
           {title}
         </h2>
-        <Link to={href} className="link-more">
-          See all<span className="visually-hidden"> {title.toLowerCase()}</span>
-        </Link>
+        {href && (
+          <Link to={href} className="link-more">
+            See all<span className="visually-hidden"> {title.toLowerCase()}</span>
+          </Link>
+        )}
       </div>
+      {children}
       <ul role="list" className={styles.cards}>
-        {items.map(c => (
+        {items.slice(0, ROW).map(c => (
           <li key={c.id}>
             <ProductCard item={c} />
           </li>
@@ -91,12 +105,18 @@ function Shelf({ id, title, href, items }: { id: string; title: string; href: st
   );
 }
 
-/** One card from each game in turn, skipping the ones already shown in the game tiles. */
-export function widelyStocked(summary: CatalogSummary, size = 6): CatalogItem[] {
-  const rows = summary.shelves.map(s => s.items.slice(TILE_CARDS));
+/** One card from each game in turn. */
+export function widelyStocked(summary: CatalogSummary, size = ROW): CatalogItem[] {
+  const rows = summary.shelves.map(s => s.items);
   const out: CatalogItem[] = [];
   for (let i = 0; i < 6 && out.length < size; i++) for (const r of rows) if (r[i] && out.length < size) out.push(r[i]!);
   return out;
+}
+
+/** Three real products from different games beside the search. */
+function heroItems(s: CatalogSummary): CatalogItem[] {
+  const pool = [...(s.shop?.singles ?? []), ...s.shelves.map(x => x.items[0]), ...s.valuable].filter((i): i is CatalogItem => i?.category === "SINGLE");
+  return pool.filter((i, at) => pool.findIndex(x => x.game === i.game) === at).slice(0, 3);
 }
 
 export default function HomePage() {
@@ -106,45 +126,43 @@ export default function HomePage() {
   useEffect(() => {
     document.title = compares ? "PriceLens · Compare trading card prices across stores" : "PriceLens · Trading card prices";
   }, [compares]);
-  const valuable = s?.valuable.slice(0, SHELF_SIZE) ?? [];
-  const leading = new Set(valuable.map(i => i.id));
+  const premium = (s?.shop?.premium ?? s?.valuable ?? []).slice(0, ROW);
+  const leading = new Set(premium.map(i => i.id));
 
   return (
-    <div className={styles.home}>
-      <section className={`page ${styles.hero}`} aria-labelledby="hero-title">
-        <h1 id="hero-title" className={styles.title}>
-          Find your next card.
-        </h1>
-        <div className={styles.search}>
-          <SearchBox size="hero" />
+    <div>
+      <section className={styles.hero} aria-labelledby="hero-title">
+        <div className={`page ${styles.heroInner}`}>
+          <div className={styles.heroText}>
+            <h1 id="hero-title" className={styles.title}>
+              Find your next card.
+            </h1>
+            <div className={styles.search}>
+              <SearchBox size="hero" />
+            </div>
+            <p className={`num ${styles.counts}`} aria-live="polite">
+              {s ? `${formatCount(s.priced ?? s.products)} products with prices from ${plural(s.stores, "store")}` : "\u00a0"}
+            </p>
+          </div>
+          <div className={styles.heroArt} aria-hidden="true">
+            {s && heroItems(s).map(i => <span key={i.id}>{i.imageUrl ? <CardImage item={i} size="thumb" /> : <ProductArt item={i} />}</span>)}
+          </div>
         </div>
-        <p className={`num ${styles.counts}`} aria-live="polite">
-          {s && s.priced !== undefined && s.priced < s.products ? (
-            <>
-              Look up <strong>{formatCount(s.products)}</strong> cards and sealed products. <strong>{formatCount(s.priced)}</strong> have prices, from{" "}
-              <strong>{formatCount(s.stores)}</strong> stores.
-            </>
-          ) : s ? (
-            <>
-              <strong>{formatCount(s.products)}</strong> cards and sealed products from <strong>{formatCount(s.stores)}</strong> stores
-            </>
-          ) : (
-            "\u00a0"
-          )}
-        </p>
       </section>
 
-      <section aria-labelledby="games-title" className="page">
-        <h2 id="games-title" className={`h2 ${styles.gamesTitle}`}>
-          Browse by game
-        </h2>
+      <section aria-labelledby="games-title" className={`page ${styles.section}`}>
+        <div className={styles.sectionHead}>
+          <h2 id="games-title" className="h2">
+            Shop by game
+          </h2>
+        </div>
         {summary.isError ? (
           <ErrorState error={summary.error} onRetry={() => void summary.refetch()} compact />
         ) : s ? (
           <Games summary={s} />
         ) : (
           <ul role="list" className={styles.tiles}>
-            {Array.from({ length: 6 }, (_, i) => (
+            {Array.from({ length: TILES }, (_, i) => (
               <li key={i}>
                 <Skeleton className={styles.tileSkeleton} />
               </li>
@@ -155,9 +173,12 @@ export default function HomePage() {
 
       {s && (
         <>
-          <Shelf id="valuable-title" title="High-value picks" href={searchHref({ sort: "price_desc" })} items={valuable} />
+          <Shelf id="singles-title" title="Singles" href={searchHref({ category: "SINGLE" })} items={s.shop?.singles ?? []} />
           <Shelf id="widely-title" title="Widely stocked" href={searchHref({ minStores: 2 })} items={widelyStocked(s)} />
-          <Shelf id="stock-title" title="In stock today" href={searchHref({ inStock: true })} items={s.inStock.filter(i => !leading.has(i.id)).slice(0, SHELF_SIZE)} />
+          <Shelf id="sealed-title" title="Sealed products" href={searchHref({ category: "SEALED" })} items={s.shop?.sealed ?? []} />
+          <Shelf id="premium-title" title="Premium collectibles" href={searchHref({ sort: "price_desc" })} items={premium} />
+          <Shelf id="budget-title" title="$5 and under" href={searchHref({ category: "SINGLE", maxPriceCents: 500 })} items={s.shop?.budget ?? []} />
+          {!s.shop && <Shelf id="stock-title" title="In stock today" href={searchHref({ inStock: true })} items={s.inStock.filter(i => !leading.has(i.id))} />}
         </>
       )}
     </div>

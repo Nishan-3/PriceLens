@@ -1,4 +1,4 @@
-import type { QueryParams } from "../api/client";
+import { isBeta, type QueryParams } from "../api/client";
 
 /**
  * URL ⇄ search-state mapping. Keys are exactly the catalog API's parameter names, so the URL is
@@ -8,10 +8,16 @@ import type { QueryParams } from "../api/client";
 
 export const DOMAINS = ["TCG", "SPORTS", "NON_SPORTS"] as const;
 export const CATEGORIES = ["SINGLE", "SEALED"] as const;
-export const CONDITIONS = ["NM", "LP", "MP", "HP", "DMG"] as const;
+export const CONDITIONS = ["NM", "LP", "MP", "HP", "DMG", "UNKNOWN"] as const;
 export const GRADERS = ["PSA", "BGS", "CGC", "SGC"] as const;
+/** How a copy was printed; names used by the API. */
+export const PRINTINGS = ["FOIL", "BORDERLESS", "EXTENDED", "SHOWCASE", "FULL_ART", "SERIALIZED", "PROMO"] as const;
+/** Two ways to browse the hosted catalog, where most cards have no store price yet. */
+export const VIEWS = ["priced", "all"] as const;
 export const SORTS = ["relevance", "popular", "price_asc", "price_desc", "name_asc"] as const;
 
+export type Printing = (typeof PRINTINGS)[number];
+export type View = (typeof VIEWS)[number];
 export type Sort = (typeof SORTS)[number];
 export type ConditionFilter = (typeof CONDITIONS)[number] | (typeof GRADERS)[number];
 
@@ -31,6 +37,9 @@ export interface SearchState {
   set?: string;
   /** A raw condition, or a grading company for graded copies. */
   condition?: ConditionFilter;
+  printing?: Printing;
+  /** Left out when it is the default for the page. */
+  view?: View;
   /** 2 = only cards listed by two or more stores. */
   minStores?: number;
   /** Only cards with an in-stock offer checked in the last 24 hours. */
@@ -43,6 +52,15 @@ export interface SearchState {
 
 export const PAGE_SIZE = 24;
 const MAX_PAGE = 1_000_000;
+
+/** Browsing starts with what can be bought. A search looks everywhere, with priced products ranked first. */
+export function defaultView(s: SearchState): View {
+  return isBeta() && !s.q ? "priced" : "all";
+}
+
+export function viewOf(s: SearchState): View {
+  return s.view ?? defaultView(s);
+}
 
 function oneOf<T extends string>(values: readonly T[], raw: string | null): T | undefined {
   return raw !== null && (values as readonly string[]).includes(raw) ? (raw as T) : undefined;
@@ -71,6 +89,9 @@ export function parseSearchParams(sp: URLSearchParams): SearchState {
   assign("category", oneOf(CATEGORIES, sp.get("category")));
   assign("set", text(sp.get("set")));
   assign("condition", oneOf<ConditionFilter>([...CONDITIONS, ...GRADERS], sp.get("condition")));
+  assign("printing", oneOf(PRINTINGS, sp.get("printing")));
+  const view = oneOf(VIEWS, sp.get("view"));
+  if (view && view !== defaultView(s)) s.view = view;
   assign("minStores", int(sp.get("minStores"), 2, 1000));
   if (sp.get("inStock") === "true") s.inStock = true;
   assign("minPriceCents", int(sp.get("minPriceCents"), 0, Number.MAX_SAFE_INTEGER));
@@ -84,7 +105,7 @@ export function parseSearchParams(sp: URLSearchParams): SearchState {
 }
 
 const ORDER: (keyof SearchState)[] = [
-  "q", "domain", "game", "category", "set", "condition", "minStores", "inStock", "minPriceCents", "maxPriceCents", "sort", "page",
+  "q", "domain", "game", "category", "set", "condition", "printing", "minStores", "inStock", "minPriceCents", "maxPriceCents", "sort", "view", "page",
 ];
 
 /** Canonical, stable URL query string for a state (used for links and history). */
@@ -105,7 +126,8 @@ export function searchHref(s: SearchState): string {
 
 /** Parameters sent to GET /api/catalog/search. */
 export function toApiParams(s: SearchState, limit: number = PAGE_SIZE): QueryParams {
-  return { ...s, page: s.page ?? 1, limit };
+  const { view, ...filters } = s;
+  return { ...filters, ...((view ?? defaultView(s)) === "priced" && !s.minStores && { minStores: 1 }), page: s.page ?? 1, limit };
 }
 
 /** Changing any filter resets pagination; changing only `page` keeps the rest. */
@@ -115,6 +137,7 @@ export function withChange(s: SearchState, patch: Partial<SearchState>): SearchS
     if (patch[k] === undefined) delete next[k];
   }
   if (!("page" in patch)) delete next.page;
+  if (next.view === defaultView(next)) delete next.view;
   if (next.sort === "relevance" && !next.q) delete next.sort;
   return next;
 }
@@ -124,15 +147,13 @@ export function effectiveSort(s: SearchState, multiStore = true): Sort {
   return s.sort ?? (s.q ? "relevance" : multiStore ? "popular" : "price_desc");
 }
 
-export type NavKey = "TCG" | "SPORTS" | "NON_SPORTS" | "SEALED";
+export type NavKey = "SINGLE" | "SEALED" | "SPORTS" | "ALL";
 
-/**
- * Active top-level nav entries. Domains and Sealed are independent dimensions, so
- * `domain=TCG&category=SEALED` marks both TCG and Sealed as active.
- */
+/** Active top-level entries. Sports and Sealed are independent, so sealed sports products mark both. */
 export function activeNav(s: SearchState): NavKey[] {
   const keys: NavKey[] = [];
-  if (s.domain) keys.push(s.domain);
-  if (s.category === "SEALED") keys.push("SEALED");
+  if (s.domain === "SPORTS") keys.push("SPORTS");
+  if (s.category) keys.push(s.category);
+  if (!keys.length && s.view === "all" && !s.q) keys.push("ALL");
   return keys;
 }

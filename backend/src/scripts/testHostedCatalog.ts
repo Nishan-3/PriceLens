@@ -18,7 +18,7 @@ if (!url) throw new Error("TEST_DATABASE_URL is required");
 process.env.DATABASE_URL = url;
 process.env.PRICELENS_PUBLIC_CATALOG = "1";
 process.env.API_RATE_LIMIT_PER_MINUTE = "0";
-const { pickValuable } = await import("../catalog/repository.js");
+const { pickValuable, inTurn, pickShop } = await import("../catalog/repository.js");
 const passed = (s: string) => console.log(`ok  ${s}`);
 
 {
@@ -37,6 +37,11 @@ const passed = (s: string) => console.log(`ok  ${s}`);
   const list = [item("a", "X", 900_000), item("b", "Y", 900_000), item("c", "X", 500_000), item("d", "X", 400_000), item("e", "X", 300_000), item("f", "Y", 5_000, true), item("g", "Y", 5_000)];
   assert.deepEqual(pickValuable(list, false).map(i => i.id), ["c", "d", "f", "g"]);
   assert.equal(pickValuable(list, true)[0]!.id, "f");
+  assert.deepEqual(inTurn(list, 5).map(i => i.id), ["a", "b", "c", "f", "d"]);
+  const single = (id: string, game: string, cents: number, category = "SINGLE") => ({ ...item(id, game, cents), category, kind: "STORE_ITEM", name: id === "set" ? "Boxed Set (GD06)" : `${id} #1` }) as CatalogItem;
+  const shop = pickShop([single("top", "X", 90_000), single("top2", "X", 80_000), single("t3", "Y", 70_000), single("t4", "Y", 65_000), single("t5", "Z", 60_000), single("p1", "X", 15_999), single("p2", "Y", 15_999), single("m", "X", 2_000), single("set", "Y", 3_000), single("box", "X", 9_000, "SEALED"), single("b", "Y", 100), single("o", "UNKNOWN", 700)]);
+  assert.deepEqual(shop.premium.map(i => i.id), ["top", "top2", "t3", "t4", "t5"]);
+  assert.deepEqual([shop.singles, shop.sealed, shop.budget].map(r => r.map(i => i.id)), [["m"], ["box"], ["b"]]);
   passed("high-value picks skip repeated placeholder prices and keep two per game");
 }
 
@@ -81,6 +86,8 @@ try {
 
   const summary = (await get("/api/catalog/summary")).body.data;
   assert.deepEqual(summary.valuable.map((i: CatalogItem) => i.id), ["s2", "s1"]);
+  assert.deepEqual(summary.shop.games, [{ domain: "TCG", game: "POKEMON", priced: 2 }]);
+  assert.deepEqual(summary.shop.conditions, ["NM"]);
   assert.deepEqual((await get("/api/catalog/search")).body.data.map((i: CatalogItem) => i.id), ["s2", "s1"]);
   assert.equal((await get("/api/catalog/search?condition=NM")).body.data[0].price.cents, 9900);
   assert.equal((await get("/api/catalog/suggestions?q=test")).body.data.suggestions.length, 2);
@@ -94,6 +101,16 @@ try {
   const mixed = (await get("/api/catalog/search?q=test")).body.data;
   assert.deepEqual(mixed.map((i: CatalogItem) => [i.id, i.price?.cents ?? null]), [["s2", 9900], ["s1", 500], ["1000000001", null]]);
   assert.deepEqual((await get("/api/catalog/items/1000000001")).body.data.groups, []);
+  // Two ways to browse: products with a price, or the complete catalog.
+  assert.deepEqual((await get("/api/catalog/search?minStores=1")).body.data.map((i: CatalogItem) => i.id), ["s2", "s1"]);
+  assert.equal((await get("/api/catalog/search?q=test&minStores=1")).body.pagination.total, 2);
+  await admin.query("UPDATE product SET artwork = 'Borderless, Showcase', promo = true WHERE id = 1000000001; UPDATE product SET search_text = ' test alpha r foil' WHERE id = -1; UPDATE product SET search_text = ' test beta non foil' WHERE id = -2");
+  for (const [printing, ids] of [["BORDERLESS", ["1000000001"]], ["SHOWCASE", ["1000000001"]], ["PROMO", ["1000000001"]], ["EXTENDED", []], ["FOIL", ["s1"]]] as const) {
+    const r = (await get(`/api/catalog/search?printing=${printing}`)).body;
+    assert.deepEqual([r.data.map((i: CatalogItem) => i.id), r.pagination.total], [ids, ids.length], printing);
+  }
+  assert.equal((await get("/api/catalog/search?printing=SHINY")).status, 400);
+  await admin.query("UPDATE product SET search_text = ' test alpha' WHERE id = -1; UPDATE product SET search_text = ' test beta' WHERE id = -2");
   await admin.query("DELETE FROM product WHERE id > 0");
   passed("a card without a store price is findable, says so, and ranks after priced ones");
 

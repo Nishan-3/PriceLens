@@ -16,6 +16,12 @@ export function GroupPicker({ variants, selected, onSelect }: Props) {
   const selectedKey = variantKeyOf(selected.compatibility);
   const groups = sortGroupsForPicker(variants.find(v => v.key === selectedKey)?.groups ?? [selected]);
 
+  // One printing in one condition is a fact, not a choice.
+  if (variants.length <= 1 && groups.length <= 1) {
+    const { finish, language } = selected.compatibility;
+    return <p className={styles.only}>{[conditionKeyLabel(selected.compatibility), finish, language].filter(Boolean).join(" · ")}</p>;
+  }
+
   return (
     <div className={styles.picker}>
       {variants.length > 1 && (
